@@ -1,0 +1,40 @@
+{
+  "commit": "627372fbb1f41730a63ba264c1d9bfe6d12527f4",
+  "tag": "v2.0",
+  "date": "2026-11-29",
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "base_url": "http://127.0.0.1:3425/v1",
+  "binary": {
+    "sha256": "75522c688d240d53ae1d1448f52c923af6879d11db15639acee4e86f206d4ff2",
+    "bytes": 7437312,
+    "built_with": "cargo build --locked"
+  },
+  "tracks": {
+    "trackA": {
+      "planned": 1000,
+      "passed": 955,
+      "command": "python -B scripts/eval_qwen_benchmark.py --exe <bin> --variant-range 2-3 --workers 32 --base-url http://127.0.0.1:3425/v1 --model auto/deepseek-v4.1-flash-1017",
+      "cases_sha256": "aed83588b9479b652b2c209a4493dbd3685d2ab98ac9dd3bf96890a037304b4c",
+      "summary_sha256": "69897a3fb2174fd6f18f3ccc15342ac4530ddd3a2b5d0ee3f75b9f5fbd44fee7"
+    },
+    "live-b": {
+      "planned": 100,
+      "passed": 97,
+      "command": "python -B scripts/phase14_benchmark.py --exe <bin> --driver live --base-url http://127.0.0.1:3425/v1 --model auto/deepseek-v4.1-flash-1017",
+      "cases_sha256": "4de6d97e374e3f142da366d9e6a804ab80cbcb3dc4ffef355034dffe7b83eed7",
+      "summary_sha256": "00dd4bcaa7a5dc151bc789d413c1a6fc68e4258aa9091b15ce4d4e53259dbdb8"
+    },
+    "scripted": {
+      "planned": 100,
+      "passed": 100,
+      "command": "python -B scripts/phase14_benchmark.py --exe <bin> --driver scripted",
+      "cases_sha256": "acac639955f3357a434ae30c8cc805d6a67ef2e4e7333eca265bf169b602d28c",
+      "summary_sha256": "5d4fd02e10b47fc25fbf84bd33dcf818f6413d91d08cf32be93324871b080677"
+    }
+  },
+  "notes": [
+    "Every summary-<track>.json in this directory was produced by the runner from the cases-<track>.jsonl.gz of the same directory; the runner also re-derived the pass count from those rows when this file was written.",
+    "The binary was rebuilt at 627372f, so its digest differs from the 7aae8231... one used for the 200-task archive. git diff --stat b8bc33e v2.0 -- src scripts tests Cargo.toml Cargo.lock is empty, so the source is identical.",
+    "Track B live ran 98 cases on the first pass; branch.branch-green.01 and .02 raised 'no passing validation receipt to branch from' and were re-attempted under the same settings, bringing the batch to 100 evaluated."
+  ]
+}

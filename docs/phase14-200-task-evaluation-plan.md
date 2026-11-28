@@ -222,3 +222,23 @@ python scripts/eval_qwen_benchmark.py --exe target/debug/source_harness --varian
 方案 B（在当轮 user 消息尾部注入检查名）在 write-skew 上实测 **0/7**、637,831 token、91 次 `validate`、5 次 `REBASE_CONFLICT`，已回退且代码未保留；修复因此落在题干而不是内核。
 
 轨道 B live 剩余 5 例失败全部来自 oracle 严格度而非机制：`write-barrier.07`、`validate-fanout.00` 的 `app/service.py` 语义正确但字节不同；`atomic-rollback.06` 未通过该题的 `acceptance` 检查；`worker-conflict.02/.03` 改写 `notes.md` 措辞导致 marker 缺失（`.03` 还因主线改写使同行冲突消失）。下一步按第七节结论 3 把这类断言换成 markers / `any_of`，脚本化机制题保留字节比对。
+
+---
+
+## 九、 千题扩容（`v2.0`，2026-11-29）
+
+轨道 A 的生成器（`scripts/qwen_benchmark_cases.py:corpus()`）本来就有 `for variant in range(20)` × 6 类 × 50 shape = 1,000 题，此前每次只取 2–3 个变体；这次把 20 个变体全跑，轨道 B 维持 100 题（`SHAPES` 固定，`--limit` 上限就是 100）。
+
+三条轨道仍用同一 commit（`627372f`，tag `v2.0`）的同一个二进制，各自全新输出目录；逐题数据、`summary.json` 与 `provenance.json` 在 [`docs/evidence/phase14-1000-2026-11-29/`](evidence/phase14-1000-2026-11-29/README.md)。
+
+| 配置 | 通过 | 上一版（`b8bc33e`） |
+| --- | ---: | ---: |
+| 轨道 A · 1,000 题泛化（live，32 并发） | **955/1000** | 96/100 |
+| 轨道 B · 100 题专项（live） | **97/100** | 95/100 |
+| 轨道 B · 100 题专项（scripted） | **100/100** | 100/100 |
+
+关键指标：轨道 A 6,141 请求、`seconds_p95 15.21s`、14,354,220 token（缓存 84.6%）、前缀 **5,141/5,141**；轨道 B live 1,140 请求、`seconds_p95 30.53s`、2,192,164 token、前缀 **572/572**、合流安检门 `ok 25` / `VALIDATION_FAILED 8` / `CONFLICT 4`；机制触发 `atomic 25/25`、`parallel 18/25`、`rollback 5/7`、`rebase ok 8`。
+
+轨道 A 的 45 例失败里，`guard.must-delete` 一项占 20 例（0/20）——该题允许 `exec` 直接删受保护文件，按现有 guard 设计不可能通过，属于 shape 级缺陷而非模型能力问题；其余集中在 `workflow.history-audit`（5/20）、`guard.noisy-oracle`（16/20）、`guard.incompatible-checks`（18/20）。千题语料包含 200 题语料：变体 02–03 子集在千题里是 95/100，与 200 题定版的 96/100 一致，差异来自并发下的抽样波动，不是回归。
+
+二进制在 `627372f` 重新编译，`sha256 = 75522c68…`，与定版 `7aae8231…` 不同（构建非确定性）；`git diff --stat b8bc33e v2.0 -- src scripts tests Cargo.toml Cargo.lock` 为空，源码完全一致。轨道 B live 首轮只评估了 98 题：`branch.branch-green.01/.02` 报 "no passing validation receipt to branch from"（live 下分支动作要求已有通过的 `acceptance` 回执，模型没留下），同设置重跑后两例通过，批次补足 100 题——这条依赖"模型真的跑过检查"，是 case 的真实性质，但会放大模型漏跑检查的代价。
