@@ -185,7 +185,7 @@ fn soft_handoff_triggers_at_green_validate_and_reuses_new_prefix() {
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 7, "three plain rounds, validate, note turn, then three new-epoch rounds");
-    assert_eq!(requests[3]["tools"], json!([]), "the handoff note turn must not offer tools");
+    assert_eq!(requests[3]["tools"], requests[0]["tools"], "the note turn must reuse the main loop's tool prefix");
     let seed = seed(&base);
     assert_eq!(requests[4]["input"].as_array().unwrap().len(), 1, "the new epoch starts from the seed alone");
     assert_eq!(requests[4]["input"][0]["content"], seed);
@@ -219,7 +219,7 @@ fn hard_handoff_triggers_without_green_check() {
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[1]["tools"], json!([]));
+    assert_eq!(requests[1]["tools"], requests[0]["tools"]);
     assert_eq!(requests[2]["input"][0]["content"], seed(&base));
     drop(requests);
     finish(base, session);
