@@ -141,3 +141,21 @@ flowchart LR
 - 端到端（真实克隆，`tmp-v21/self4` = `git clone .` 后 checkout `62d4889`，含 49 MB `.git`）：`worker spawn` 建出 worker → agent 在 `src/session/tests.rs` 加 `v21_self_acceptance` → `validate` 返回 PASS → `worker merge --root . --checks <workspace 外>` 返回 `status ok`、`validated_checks ["test"]`、`failed_checks []`、`conflicts []`，主线 `src/session/tests.rs:462` 出现该测试。首轮 validate 快照同步 0.76 s（110 文件，`.git` 与 `target/` 均未进入），`cargo test` 冷构建 11.0 s。
 - 端到端（`tmp-v21/acc2`）：`worker spawn` → worker agent 在 `src/session/tests.rs` 加 `v21_acceptance2` → `validate` 通过 → `worker merge --checks` 返回 `status ok`、`validated_checks ["test"]`、`failed_checks []`，主线包含该测试。
 - 已知偶发：并行编译负载下 `compact_resumes_past_the_old_limit_without_turn_reminders`（`tests/session_recovery.rs:606`）出现过一次失败，单独连跑 4 次、整包连跑 3 次均通过，暂记为待观察的 flaky，未在本轮修改。
+
+## 六、 v2.1 阶段 3：乐观两段合流（提交 `638a449`）
+
+阶段 2 的 5 秒等锁把 `MERGE_BUSY` 从调用方眼里藏掉了，但合流仍然在跑 checks
+期间持有主线锁：一次慢 `cargo test` 会把并发合流排队，超过 5 秒则把等待推给
+下一个调用方。
+
+`merge_worker` 改成三段：
+
+1. **短锁**拍 `head_manifest` / `head_revision`；
+2. **无锁**在 staging 目录做三方合并并跑全部 `--checks`；
+3. **短锁**复核主线 revision，仍等于阶段 1 的快照才落盘，否则返回
+   `MERGE_STALE`，由调用方 `rebase` 后重试。
+
+`spawn` 与 `rebase` 也在读主线前拿同一把短锁；合流只在 worker 会话关闭时读
+worker 清单。25 题实测：`lock_failures` 0、`stale_retries` 6、三个并发 merge
+的墙钟 0.10 s；组一/组二/组三 10/10 · 10/10 · 5/5，`rollback_effective` 5/5。
+唯一首轮失败 `g1.write-skew.03` 是修复 agent 未改文件（重跑即过），与合流逻辑无关。

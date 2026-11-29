@@ -1,0 +1,28 @@
+{
+  "commit": "638a44917bf55e954cb2749735dbe7ccdd36fd0d",
+  "commit_short": "638a449",
+  "branch": "v2.1-bootstrap",
+  "binary": {
+    "path": "target/debug/source_harness.exe",
+    "sha256": "c59f30f4944a61d842609a630bee1993cbbcdb37256dfc8a476d5ce4dad50f78"
+  },
+  "run": {
+    "script": "scripts/eval_live_concurrency_timeline.py",
+    "model": "auto/deepseek-v4.1-flash-1017",
+    "base_url": "http://127.0.0.1:3425/v1"
+  },
+  "files": {
+    "cases.jsonl.gz": {
+      "bytes": 1011,
+      "sha256": "427813dd878f4ed199bcaab1a631d82d371f273db7d5b29dd8cd0bcb845c9f55"
+    },
+    "rerun-write-skew-03.json": {
+      "bytes": 356,
+      "sha256": "bfe2808a2c5c6fdbef2192d35d0cfebf32755a0fc6963ea8a6e6fd18b89c8cc6"
+    },
+    "summary.json": {
+      "bytes": 1031,
+      "sha256": "bed89c44247d8427dddf7aa14564034e7004cdadc4a8486a4d5b3b2240b47adf"
+    }
+  }
+}

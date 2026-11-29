@@ -1,0 +1,19 @@
+{
+  "case": "g1.write-skew.03",
+  "failures": [],
+  "group": "write-skew",
+  "metrics": {
+    "agent_wall_s": 8.208,
+    "final_merge_exit": 0,
+    "lock_failures": 0,
+    "merge_statuses": [
+      "validation_failed",
+      "ok"
+    ],
+    "rebase_status": "ok",
+    "stale_retries": 1,
+    "wall_speedup": 1.96
+  },
+  "passed": true,
+  "seconds": 12.5
+}

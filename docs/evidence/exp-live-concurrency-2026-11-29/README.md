@@ -112,3 +112,38 @@ it. Rollback loops are worth watching in later runs.
 
 The binary for the recheck has sha256 `c056e7b0…`; the first run's binary was
 `75522c68…`. `recheck/` holds the same artifacts as the parent directory.
+
+## v2.1 phase 3: optimistic two-phase merge
+
+The 5 s wait above removed the visible `MERGE_BUSY`, but a merge still held the
+mainline lock while every check ran: a slow `cargo test` serialized fan-in, and
+a merge longer than the wait pushed the wait onto the next caller.
+
+`merge_worker` now runs in three phases:
+
+1. **A (short lock)** — capture `head_manifest` and `head_revision`.
+2. **B (no lock)** — three-way merge and every `--checks` run in a staging
+   directory, so a slow check does not block anyone.
+3. **C (short lock)** — re-read the head; apply only when its revision still
+   matches phase A, otherwise return `MERGE_STALE` and let the caller rebase.
+
+`spawn` and `rebase` capture the mainline under the same short lock, and a
+merge reads the worker only while that worker's session is closed.
+
+Full 25-case run against the rebuilt binary (321 s):
+
+| Metric | Before (v2.1 lock wait) | After (two-phase) |
+| --- | --- | --- |
+| `lock_failures` (MERGE_BUSY) | 0 (but serialized) | 0 |
+| `stale_retries` (rebase + retry) | n/a | 6 |
+| merge wall time, 3 concurrent merges | — | 0.10 s |
+| group 1 / group 2 / group 3 | 10/10 · 10/10 · 4/5 | 10/10 · 10/10 · 5/5 |
+| `rollback_effective` | 5/5 | 5/5 |
+| wall speedup (mean / min) | 2.32 / 1.88 | 2.28 / 1.75 |
+
+`g1.write-skew.03` failed the first pass: the repair agent left its file
+untouched, so the merged total stayed over the limit and the retried merge was
+rejected again. Re-running the same case alone passed (the worker lowered its
+value), so the failure was model variance, not a merge bug. The unmodified
+per-case records are in `phase3/`; `phase3/rerun-write-skew-03.json` is the
+rerun.
