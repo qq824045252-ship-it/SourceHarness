@@ -1,0 +1,50 @@
+{
+  "binary": {
+    "path": "target/debug/source_harness.exe",
+    "sha256": "75522c688d240d53ae1d1448f52c923af6879d11db15639acee4e86f206d4ff2"
+  },
+  "branch": "exp/live-concurrency-timeline",
+  "cases": {
+    "count": 25,
+    "sha256": "87c031f790ba6fe13113d68e48904a15204d4dbbddfb7f235e27af7b79500cb7"
+  },
+  "commit": "c4e1e2dcdd96afb58b29c83eb2566072021a0c70",
+  "groups": {
+    "guard": {
+      "evaluated": 4,
+      "passed": 4
+    },
+    "parallel-3": {
+      "evaluated": 4,
+      "passed": 4
+    },
+    "pollution": {
+      "evaluated": 6,
+      "passed": 6
+    },
+    "same-line": {
+      "evaluated": 2,
+      "passed": 2
+    },
+    "timeline": {
+      "evaluated": 5,
+      "passed": 5
+    },
+    "write-skew": {
+      "evaluated": 4,
+      "passed": 4
+    }
+  },
+  "settings": {
+    "base_url": "http://127.0.0.1:3425/v1",
+    "checker": "scripts/live_concurrency_checker.py",
+    "corpus": "scripts/eval_live_concurrency_timeline.py",
+    "kernel_changes": false,
+    "model": "auto/deepseek-v4.1-flash-1017"
+  },
+  "summary": {
+    "evaluated": 25,
+    "passed": 25,
+    "sha256": "df52d8ade260024003b76d567e08ec93723160cc2a1fba66eb75fa63ef0b413a"
+  }
+}

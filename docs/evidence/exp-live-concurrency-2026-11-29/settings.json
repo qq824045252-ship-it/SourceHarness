@@ -1,0 +1,9 @@
+{
+  "base_url": "http://127.0.0.1:3425/v1",
+  "checker": "scripts/live_concurrency_checker.py",
+  "commit": "c4e1e2dcdd96afb58b29c83eb2566072021a0c70",
+  "exe": "target/debug/source_harness.exe",
+  "kernel_changes": false,
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "runner": "scripts/eval_live_concurrency_timeline.py"
+}
