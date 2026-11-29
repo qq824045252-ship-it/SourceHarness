@@ -24,7 +24,6 @@ fn load_manifest_from(dir: &Path, hash: &str) -> Result<Manifest, String> {
 fn checkpoint(event: &Event) -> Option<&str> {
     match event.kind.as_str() {
         "user" => event.data["workspace_revision_at_start"].as_str(),
-        "handoff" => event.data["workspace_revision"].as_str(),
         "validation_receipt" if event.data["passed"] == true && event.data["workspace_changed_during_check"] == false => {
             event.data["workspace_revision"].as_str()
         }

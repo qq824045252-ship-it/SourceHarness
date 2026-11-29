@@ -161,6 +161,9 @@ fn apply_gateway_flags(mut cfg: GatewayConfig, args: &[String]) -> Result<Gatewa
         }
         cfg.max_turns = parsed;
     }
+    if let Some(raw) = parse_flag(args, "--context-window")? {
+        cfg.context_window = raw.parse().map_err(|_| format!("Invalid --context-window `{raw}`"))?;
+    }
     Ok(cfg)
 }
 
@@ -282,8 +285,8 @@ impl RunObserver for StreamingTerminalObserver {
 fn print_usage() {
     println!(
         "Usage:\n  \
-         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]\n  \
-         source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]\n  \
+         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>]\n  \
+         source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>]\n  \
          source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq>]\n  \
          source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>\n  \
          source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \

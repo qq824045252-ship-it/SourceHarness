@@ -2,6 +2,7 @@ use super::journal::{Event, Journal};
 use super::validation;
 use super::{Checkpoint, Options, Session};
 use crate::budget::truncate_utf8_bytes;
+use crate::transport::{extract_final_text, GatewayConfig, NoopRunObserver, ResponsesClient, RunObserver};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -12,6 +13,17 @@ use std::path::Path;
 const MAX_SEED_BYTES: usize = 12 * 1024;
 /// Above this many changed files only the first entries are rendered; the full list becomes an artifact.
 const MAX_TOUCHED_FILES: usize = 40;
+/// Automatic handoffs allowed inside a single run before the run is paused instead.
+const MAX_HANDOFFS_PER_RUN: usize = 6;
+/// Soft handoffs wait this many rounds after the previous handoff; hard handoffs never wait.
+const MIN_ROUNDS_BETWEEN_HANDOFFS: usize = 3;
+/// The out-of-band turn asks for one compact JSON note and no tool calls.
+const HANDOFF_NOTE_PROMPT: &str = "Checkpoint for the next context window. Do not call tools. Reply with a single JSON object and nothing else: \
+{\"completed\":[\"...\"],\"in_progress\":\"...\",\"remaining\":[\"...\"],\"decisions\":[\"...\"],\"dead_ends\":[\"...\"],\"next_reads\":[\"...\"]}. \
+Keep every string short and factual.";
+/// Bounds applied to model-written note fields so a runaway answer cannot flood the seed.
+const MAX_NOTE_ITEMS: usize = 12;
+const MAX_NOTE_TEXT: usize = 500;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +31,16 @@ pub enum HandoffTrigger {
     Manual,
     SoftMilestone,
     HardBudget,
+}
+
+impl HandoffTrigger {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::SoftMilestone => "soft_milestone",
+            Self::HardBudget => "hard_budget",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,12 +112,18 @@ pub struct AnchorRef {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SemanticNote {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub in_progress: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dead_ends: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub next_steps: Vec<String>,
+    pub next_reads: Vec<String>,
 }
 
 /// Hand the active run over to a fresh epoch. Refuses finished runs and runs with unresolved calls.
@@ -115,19 +143,26 @@ fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, Str
     if !cp.pending.is_empty() {
         return Err("Cannot hand off while tool calls are pending. Resume or continue first.".to_owned());
     }
+    let semantics = note.map(|text| SemanticNote { in_progress: text.to_owned(), ..SemanticNote::default() });
+    record(session, &cp, HandoffTrigger::Manual, semantics, false).map(|(info, _)| info)
+}
+
+fn record(
+    session: &mut Session, cp: &Checkpoint, trigger: HandoffTrigger, semantics: Option<SemanticNote>, degraded: bool,
+) -> Result<(HandoffInfo, serde_json::Value), String> {
     let epoch = cp.epoch + 1;
     let from_event = session.journal.events.len();
-    let kernel = kernel_facts(session, &cp, from_event)?;
+    let kernel = kernel_facts(session, cp, from_event)?;
     let touched_files = kernel.touched_files.len();
     let workspace_revision = kernel.workspace_revision.clone();
     let packet = HandoffPacket {
         epoch,
         run: cp.run,
         from_event,
-        trigger: HandoffTrigger::Manual,
+        trigger: trigger.clone(),
         pre_handoff_input_tokens: pre_handoff_input_tokens(&session.journal, cp.run),
         kernel,
-        semantics: note.map(|text| SemanticNote { in_progress: text.to_owned(), ..SemanticNote::default() }),
+        semantics,
     };
     let packet_hash = session.journal.store_json(&serde_json::to_value(&packet).map_err(|e| e.to_string())?)?;
     let seed = render_seed(&packet);
@@ -137,26 +172,27 @@ fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, Str
     let data = json!({
         "epoch": epoch,
         "from_event": from_event,
-        "trigger": "manual",
+        "trigger": trigger.as_str(),
         "workspace_revision": workspace_revision,
         "packet": packet_hash,
         "seed_input": seed_hash,
         "seed_bytes": seed_bytes,
         "pre_handoff_input_tokens": packet.pre_handoff_input_tokens,
+        "degraded": degraded,
     });
     let event_seq = session.journal.append(cp.run, "handoff", data)?;
-    Ok(HandoffInfo {
+    Ok((HandoffInfo {
         session: session_name(&session.journal),
         run: cp.run,
         epoch,
         event_seq,
-        trigger: HandoffTrigger::Manual,
+        trigger,
         workspace_revision,
         packet_hash,
         seed_hash,
         seed_bytes,
         touched_files,
-    })
+    }, seed_input))
 }
 
 /// Derive the session label from the journal directory without re-parsing CLI arguments.
@@ -168,6 +204,145 @@ fn pre_handoff_input_tokens(journal: &Journal, run: usize) -> Option<u64> {
     journal.events.iter().rev()
         .filter(|e| e.run == run && e.kind == "model_response")
         .find_map(|e| e.data["usage"]["input_tokens"].as_u64())
+}
+
+/// Decides whether the active run needs a new epoch at this turn boundary.
+pub(super) fn should_handoff(config: &GatewayConfig, cp: &Checkpoint, journal: &Journal) -> Option<HandoffTrigger> {
+    let window = config.context_window;
+    if window == 0 || cp.round == 0 || !cp.pending.is_empty() {
+        return None;
+    }
+    let tokens = effective_input_tokens(cp);
+    let hard = (window.saturating_mul(config.handoff_hard_pct) / 100) as u64;
+    if tokens >= hard {
+        return Some(HandoffTrigger::HardBudget);
+    }
+    let soft = (window.saturating_mul(config.handoff_soft_pct) / 100) as u64;
+    if tokens >= soft
+        && cp.round.saturating_sub(cp.last_handoff_round) >= MIN_ROUNDS_BETWEEN_HANDOFFS
+        && green_since_last_request(journal, cp.run)
+    {
+        return Some(HandoffTrigger::SoftMilestone);
+    }
+    None
+}
+
+fn effective_input_tokens(cp: &Checkpoint) -> u64 {
+    if cp.last_input_tokens > 0 {
+        return cp.last_input_tokens;
+    }
+    serde_json::to_string(&cp.input).map(|text| text.len() as u64 / 3).unwrap_or(0)
+}
+
+fn green_since_last_request(journal: &Journal, run: usize) -> bool {
+    for event in journal.events.iter().rev() {
+        if event.run != run {
+            continue;
+        }
+        if event.kind == "model_request" {
+            return false;
+        }
+        if event.kind == "validation_receipt"
+            && event.data["passed"] == true
+            && event.data["workspace_changed_during_check"] == false
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Deserialize, Default)]
+struct RawNote {
+    #[serde(default)]
+    completed: Vec<String>,
+    #[serde(default)]
+    in_progress: String,
+    #[serde(default)]
+    remaining: Vec<String>,
+    #[serde(default)]
+    decisions: Vec<String>,
+    #[serde(default)]
+    dead_ends: Vec<String>,
+    #[serde(default)]
+    next_reads: Vec<String>,
+}
+
+fn parse_semantic_note(text: &str) -> Option<SemanticNote> {
+    let trimmed = text.trim();
+    let body = if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest.split_once('\n').map(|(_, rest)| rest).unwrap_or(rest);
+        rest.strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    };
+    let (start, end) = (body.find('{')?, body.rfind('}')?);
+    if end < start {
+        return None;
+    }
+    let raw: RawNote = serde_json::from_str(&body[start..=end]).ok()?;
+    Some(SemanticNote {
+        completed: clean_items(raw.completed),
+        in_progress: clean_text(&raw.in_progress),
+        next_steps: clean_items(raw.remaining),
+        decisions: clean_items(raw.decisions),
+        dead_ends: clean_items(raw.dead_ends),
+        next_reads: clean_items(raw.next_reads),
+    })
+}
+
+fn clean_text(text: &str) -> String {
+    truncate_utf8_bytes(text.trim(), MAX_NOTE_TEXT).0.to_owned()
+}
+
+fn clean_items(items: Vec<String>) -> Vec<String> {
+    items.into_iter().take(MAX_NOTE_ITEMS).map(|item| clean_text(&item)).filter(|item| !item.is_empty()).collect()
+}
+
+impl Session {
+    /// Runs the out-of-band handoff turn at a clean round boundary and swaps the in-memory prefix.
+    pub(super) fn maybe_handoff(
+        &mut self, client: &ResponsesClient, cp: &mut Checkpoint, _observer: &mut dyn RunObserver,
+    ) -> Result<(), String> {
+        let Some(trigger) = should_handoff(client.config(), cp, &self.journal) else {
+            return Ok(());
+        };
+        if cp.handoff_count >= MAX_HANDOFFS_PER_RUN {
+            self.journal.append(cp.run, "paused", json!({
+                "reason":"HANDOFF_LIMIT_REACHED","round":cp.round,"handoffs":cp.handoff_count
+            }))?;
+            return Err(format!(
+                "Handoff limit reached ({MAX_HANDOFFS_PER_RUN} per run). Continue the task with a correction or start a new run."
+            ));
+        }
+        let (semantics, degraded) = self.request_semantic_note(client, cp);
+        let (_, seed_input) = record(self, cp, trigger, semantics, degraded)?;
+        cp.input = seed_input.as_array().cloned().unwrap_or_default();
+        cp.epoch += 1;
+        cp.handoff_count += 1;
+        cp.last_handoff_round = cp.round;
+        cp.last_input_tokens = 0;
+        cp.attached_steering.clear();
+        cp.queued_steering.clear();
+        cp.guard_pause = None;
+        Ok(())
+    }
+
+    fn request_semantic_note(&self, client: &ResponsesClient, cp: &Checkpoint) -> (Option<SemanticNote>, bool) {
+        let mut input = cp.input.clone();
+        input.push(json!({"role":"user","content":HANDOFF_NOTE_PROMPT}));
+        let body = client.request_body(&input, Some(super::compact::INSTRUCTIONS), &[]);
+        match client.send_turn(&body, &mut NoopRunObserver) {
+            Ok(response) => {
+                let text = extract_final_text(&response.output_items);
+                match parse_semantic_note(&text) {
+                    Some(note) => (Some(note), false),
+                    None => (None, true),
+                }
+            }
+            Err(_) => (None, true),
+        }
+    }
 }
 
 fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: usize) -> Result<KernelFacts, String> {
@@ -308,7 +483,8 @@ fn key_refs(journal: &Journal, run: usize, touched: Option<AnchorRef>) -> Vec<An
         });
     }
     let failure = journal.events.iter().rev().find(|e| {
-        e.run == run && (e.kind == "exec_receipt" || (e.kind == "validation_receipt" && e.data["passed"] == false))
+        e.run == run && ((e.kind == "exec_receipt" && e.data["status"] != "ok")
+            || (e.kind == "validation_receipt" && e.data["passed"] == false))
     });
     if let Some(event) = failure {
         refs.push(AnchorRef {
@@ -406,23 +582,26 @@ fn compose(
         out.push('\n');
     }
     out.push_str("\n# Progress & Notes\n");
-    match semantics {
-        Some(note) if !note.in_progress.trim().is_empty() => {
+    let mut noted = false;
+    if let Some(note) = semantics {
+        noted |= render_items(&mut out, "Completed", &note.completed);
+        if !note.in_progress.trim().is_empty() {
+            out.push_str("In progress:\n");
             out.push_str(note.in_progress.trim());
             out.push('\n');
+            noted = true;
         }
-        _ => out.push_str("(none)\n"),
+        noted |= render_items(&mut out, "Next steps", &note.next_steps);
+        noted |= render_items(&mut out, "Read next", &note.next_reads);
+        noted |= render_items(&mut out, "Decisions", &note.decisions);
+    }
+    if !noted {
+        out.push_str("(none)\n");
     }
     out.push_str("\n# Dead Ends\n");
-    match semantics {
-        Some(note) if !note.dead_ends.is_empty() => {
-            for dead_end in &note.dead_ends {
-                out.push_str("- ");
-                out.push_str(dead_end.trim());
-                out.push('\n');
-            }
-        }
-        _ => out.push_str("(none)\n"),
+    let dead = semantics.is_some_and(|note| render_items(&mut out, "Dead ends", &note.dead_ends));
+    if !dead {
+        out.push_str("(none)\n");
     }
     out.push_str("\n# Anchors\n");
     if packet.kernel.key_refs.is_empty() {
@@ -438,6 +617,21 @@ fn compose(
         out.push_str(")\n");
     }
     out
+}
+
+fn render_items(out: &mut String, label: &str, items: &[String]) -> bool {
+    let items: Vec<&str> = items.iter().map(|item| item.trim()).filter(|item| !item.is_empty()).collect();
+    if items.is_empty() {
+        return false;
+    }
+    out.push_str(label);
+    out.push_str(":\n");
+    for item in items {
+        out.push_str("- ");
+        out.push_str(item);
+        out.push('\n');
+    }
+    true
 }
 
 fn file_line(file: &TouchedFile) -> String {
@@ -673,5 +867,53 @@ mod tests {
         assert_eq!(third["kind"], "VALIDATION_OSCILLATION");
         assert_eq!(third["count"], 3);
         assert_eq!(third["state"], "pause");
+    }
+
+    fn gateway_config(context_window: usize) -> GatewayConfig {
+        GatewayConfig {
+            base_url: "http://127.0.0.1:1/v1".to_owned(),
+            api_key: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            reasoning_effort: None,
+            max_turns: 5,
+            timeout_secs: 1,
+            context_window,
+            handoff_soft_pct: 65,
+            handoff_hard_pct: 82,
+        }
+    }
+
+    #[test]
+    fn zero_context_window_disables_auto_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let session = open(root.path());
+        let cp = Checkpoint { round: 9, last_input_tokens: 1_000_000, ..Checkpoint::default() };
+        assert_eq!(should_handoff(&gateway_config(0), &cp, &session.journal), None);
+        assert_eq!(
+            should_handoff(&gateway_config(1000), &cp, &session.journal),
+            Some(HandoffTrigger::HardBudget)
+        );
+    }
+
+    #[test]
+    fn handoff_limit_pauses_run_instead_of_looping() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Do the task.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+        let mut cp = session.checkpoint().unwrap();
+        cp.round = 5;
+        cp.handoff_count = MAX_HANDOFFS_PER_RUN;
+        cp.last_input_tokens = 10_000;
+        let client = ResponsesClient::new(gateway_config(1000));
+        let mut observer = NoopRunObserver;
+        let error = session.maybe_handoff(&client, &mut cp, &mut observer).unwrap_err();
+        assert!(error.contains("Handoff limit reached"), "{error}");
+        assert_eq!(session.journal.events.iter().filter(|e| e.kind == "handoff").count(), 0);
+        let paused = session.journal.events.iter().rev().find(|e| e.kind == "paused").unwrap();
+        assert_eq!(paused.data["reason"], "HANDOFF_LIMIT_REACHED");
     }
 }

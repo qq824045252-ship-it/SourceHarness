@@ -37,6 +37,9 @@ pub struct GatewayConfig {
     pub reasoning_effort: Option<String>,
     pub max_turns: usize,
     pub timeout_secs: u64,
+    pub context_window: usize,
+    pub handoff_soft_pct: usize,
+    pub handoff_hard_pct: usize,
 }
 
 impl Default for GatewayConfig {
@@ -55,6 +58,10 @@ impl GatewayConfig {
             reasoning_effort: Some(env_or("OPENAI_REASONING_EFFORT", "low")),
             max_turns: 50,
             timeout_secs: 120,
+            context_window: std::env::var("OPENAI_CONTEXT_WINDOW").ok()
+                .and_then(|value| value.trim().parse().ok()).unwrap_or(128_000),
+            handoff_soft_pct: 65,
+            handoff_hard_pct: 82,
         }
     }
 }

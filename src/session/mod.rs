@@ -261,6 +261,7 @@ impl Session {
             }
             if step == turn_budget { break; }
 
+            self.maybe_handoff(client, &mut cp, observer)?;
             cp.attach_steering();
             let round = cp.round + 1;
             let turn_start = Instant::now();
@@ -273,6 +274,7 @@ impl Session {
             observer.on_model_response_usage(response.usage_reported.then_some(&response.usage));
             let (output, raw_response) = (self.journal.store_json(&json!(response.output_items))?, self.journal.store_json(&response.response)?);
             cp.round = round;
+            cp.last_input_tokens = if response.usage_reported { response.usage.input_tokens } else { 0 };
             let calls = match calls_from(&response.output_items, run, round) {
                 Ok(calls) => calls,
                 Err(error) => {
@@ -414,6 +416,7 @@ impl Session {
                     cp.epoch = event.data["epoch"].as_u64().ok_or("Handoff has no epoch")? as usize;
                     cp.handoff_count += 1;
                     cp.last_handoff_round = cp.round;
+                    cp.last_input_tokens = 0;
                 }
                 "tool_result" | "tool_skipped" | "tool_reconciled" => {
                     let idx = cp.pending.iter().position(|c| event.data["operation"] == c.operation).ok_or("Receipt has no matching pending operation")?;
@@ -444,6 +447,10 @@ impl Session {
         }
         cp.run = run;
         cp.round = 0;
+        cp.epoch = 0;
+        cp.handoff_count = 0;
+        cp.last_handoff_round = 0;
+        cp.last_input_tokens = 0;
         cp.profile = data["profile"].clone();
         cp.final_text = None;
         cp.guard_pause = None;
