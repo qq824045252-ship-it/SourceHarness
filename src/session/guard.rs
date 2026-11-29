@@ -46,7 +46,7 @@ pub(super) fn compact_signal(
     let mut stalled = exact.clone();
     let (mut same_exact, mut same_stall) = (true, stall.is_some());
     for event in journal.events.iter().rev().take_while(|e| e.run == run) {
-        if matches!(event.kind.as_str(), "steer" | "paused" | "edit_receipt")
+        if matches!(event.kind.as_str(), "steer" | "paused" | "edit_receipt" | "handoff")
             || (event.kind == "rollback_receipt" && event.data["from"] != event.data["target"])
             || (event.kind == "validation_receipt" && event.data["passed"] == true)
         {
@@ -116,6 +116,7 @@ fn validation_signal(journal: &Journal, run: usize, round: usize, result: &Value
     for event in journal.events.iter().rev().take_while(|e| e.run == run) {
         match event.kind.as_str() {
             "steer" | "paused" => break,
+            "handoff" => same_diag = false,
             "rollback_receipt" if event.data["from"] != event.data["target"] => same_diag = false,
             "validation_receipt" if event.data["passed"] == true
                 && event.data["workspace_changed_during_check"] != true

@@ -2,6 +2,7 @@ mod branch;
 mod compact;
 mod exec;
 mod guard;
+mod handoff;
 mod ignore;
 mod inbox;
 mod journal;
@@ -14,6 +15,7 @@ mod tools;
 mod validation;
 
 pub use branch::{branch_session, read_branch_info, BranchInfo};
+pub use handoff::{handoff_session, HandoffInfo};
 pub use inbox::InputInbox;
 pub use merge::{merge_worker, rebase_worker, spawn_worker, FailedCheck, MergeReport, RebaseReport, WorkerInfo};
 pub use validation::Commands;
@@ -55,6 +57,10 @@ struct Checkpoint {
     attached_steering: Vec<(usize, usize)>,
     claimed_inputs: HashSet<usize>,
     guard_pause: Option<Value>,
+    epoch: usize,
+    handoff_count: usize,
+    last_handoff_round: usize,
+    last_input_tokens: u64,
 }
 
 impl Checkpoint {
@@ -390,7 +396,24 @@ impl Session {
                     cp.pending = calls_from(items, event.run, cp.round)?;
                     cp.input.extend(items.iter().cloned());
                     cp.final_text = event.data["final_text"].as_str().map(str::to_owned);
+                    if let Some(tokens) = event.data["usage"]["input_tokens"].as_u64() { cp.last_input_tokens = tokens; }
                     cp.attached_steering.clear();
+                }
+                "handoff" => {
+                    if !cp.pending.is_empty() { return Err("Handoff recorded with tool calls still pending".to_owned()); }
+                    let seed = self.journal.load_json(&event.data["seed_input"])?;
+                    let items = seed.as_array().ok_or("Handoff seed has no input array")?;
+                    let bytes: usize = items.iter().filter_map(|i| i["content"].as_str()).map(str::len).sum();
+                    if event.data["seed_bytes"].as_u64() != Some(bytes as u64) {
+                        return Err("Handoff seed length does not match the recorded size".to_owned());
+                    }
+                    cp.input = items.clone();
+                    cp.queued_steering.clear();
+                    cp.attached_steering.clear();
+                    cp.guard_pause = None;
+                    cp.epoch = event.data["epoch"].as_u64().ok_or("Handoff has no epoch")? as usize;
+                    cp.handoff_count += 1;
+                    cp.last_handoff_round = cp.round;
                 }
                 "tool_result" | "tool_skipped" | "tool_reconciled" => {
                     let idx = cp.pending.iter().position(|c| event.data["operation"] == c.operation).ok_or("Receipt has no matching pending operation")?;
@@ -680,6 +703,7 @@ pub fn inspect(root: &Path, name: &str, reference: Option<&str>, event: Option<u
             "tool_result" | "tool_skipped" | "tool_reconciled" => entry.data["output"].as_str(),
             "model_request" => entry.data["input"].as_str(),
             "model_response" => entry.data["raw_response"].as_str(),
+            "handoff" => entry.data["packet"].as_str(),
             _ => None,
         };
         if let Some(hash) = payload {
@@ -711,6 +735,11 @@ pub fn inspect(root: &Path, name: &str, reference: Option<&str>, event: Option<u
                 "{} {} {}", entry.data["operation"], entry.data["name"], entry.data.get("status").unwrap_or(&Value::Null)
             ),
             "model_request" | "model_response" => format!("round {}", entry.data["round"]),
+            "handoff" => format!(
+                "epoch={} trigger={} seed={}B rev={}",
+                entry.data["epoch"], entry.data["trigger"].as_str().unwrap_or("?"), entry.data["seed_bytes"],
+                entry.data["workspace_revision"].as_str().unwrap_or("").chars().take(8).collect::<String>()
+            ),
             "artifact" => format!("{} {}", entry.data["result_ref"], entry.data["source"]),
             _ => entry.data.to_string(),
         };

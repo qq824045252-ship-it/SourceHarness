@@ -24,6 +24,7 @@ fn load_manifest_from(dir: &Path, hash: &str) -> Result<Manifest, String> {
 fn checkpoint(event: &Event) -> Option<&str> {
     match event.kind.as_str() {
         "user" => event.data["workspace_revision_at_start"].as_str(),
+        "handoff" => event.data["workspace_revision"].as_str(),
         "validation_receipt" if event.data["passed"] == true && event.data["workspace_changed_during_check"] == false => {
             event.data["workspace_revision"].as_str()
         }
@@ -32,7 +33,7 @@ fn checkpoint(event: &Event) -> Option<&str> {
 }
 
 fn is_state_event(kind: &str) -> bool {
-    matches!(kind, "user" | "validation_receipt" | "exec_receipt" | "edit_receipt" | "changeset_receipt" | "rollback_receipt")
+    matches!(kind, "user" | "validation_receipt" | "exec_receipt" | "edit_receipt" | "changeset_receipt" | "rollback_receipt" | "handoff")
 }
 
 pub(super) fn reconstruct_manifest_at(
@@ -63,6 +64,7 @@ pub(super) fn reconstruct_manifest_at(
     let direct_hash = match target_ev.kind.as_str() {
         "user" => target_ev.data["workspace_revision_at_start"].as_str(),
         "validation_receipt" => target_ev.data["workspace_revision"].as_str(),
+        "handoff" => target_ev.data["workspace_revision"].as_str(),
         "exec_receipt" => if before_event { target_ev.data["before_workspace_revision"].as_str() } else { target_ev.data["workspace_revision"].as_str() },
         "changeset_receipt" => if before_event { target_ev.data["before_workspace_revision"].as_str() } else { target_ev.data["workspace_revision"].as_str() },
         "rollback_receipt" if !before_event && target_ev.data["paths"].is_null() => target_ev.data["target"].as_str(),
@@ -75,6 +77,7 @@ pub(super) fn reconstruct_manifest_at(
     let base = events[..stop_exclusive.saturating_sub(1)].iter().rev().find_map(|e| {
         let hash = match e.kind.as_str() {
             "user" => e.data["workspace_revision_at_start"].as_str(),
+            "handoff" => e.data["workspace_revision"].as_str(),
             "exec_receipt" | "changeset_receipt" | "merge_receipt" => e.data["workspace_revision"].as_str(),
             "validation_receipt" if e.data["workspace_changed_during_check"] == false => e.data["workspace_revision"].as_str(),
             _ => None,
@@ -146,7 +149,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         let (entry_seq, target, original, scan_start) = match args.to_event {
             Some(seq) => {
                 let Some(ev) = journal.events.iter().find(|e| e.seq == seq && is_state_event(&e.kind)) else {
-                    return Ok(rejected("INVALID_ARGUMENT", "to_event must reference a user, edit_receipt, changeset_receipt, exec_receipt, validation_receipt, or rollback_receipt event in this session."));
+                    return Ok(rejected("INVALID_ARGUMENT", "to_event must reference a user, edit_receipt, changeset_receipt, exec_receipt, validation_receipt, rollback_receipt, or handoff event in this session."));
                 };
                 let before_event = matches!(ev.kind.as_str(), "exec_receipt" | "edit_receipt" | "changeset_receipt");
                 let (eff_seq, manifest) = reconstruct_manifest_at(&journal.events, journal.dir(), seq, before_event)?;

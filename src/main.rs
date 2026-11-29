@@ -85,6 +85,14 @@ fn run_cli() -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
             Ok(())
         }
+        "handoff" => {
+            let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+            let name = parse_flag(&args[1..], "--session")?.ok_or("Missing --session <name>")?;
+            let note = parse_flag(&args[1..], "--note")?;
+            let info = session::handoff_session(&root, &name, note.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         "worker" => match args.get(1).map(String::as_str) {
             Some("spawn") => {
                 let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
@@ -279,6 +287,7 @@ fn print_usage() {
          source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq>]\n  \
          source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>\n  \
          source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \
+         source_harness handoff --root <dir> --session <name> [--note <text>]\n  \
          source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>\n  \
          source_harness worker rebase --root <main-dir> --worker <worker-dir>\n  \
          source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]"

@@ -1,0 +1,677 @@
+use super::journal::{Event, Journal};
+use super::validation;
+use super::{Checkpoint, Options, Session};
+use crate::budget::truncate_utf8_bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
+
+/// Hard ceiling for the rendered seed. Deterministic truncation keeps replays byte-identical.
+const MAX_SEED_BYTES: usize = 12 * 1024;
+/// Above this many changed files only the first entries are rendered; the full list becomes an artifact.
+const MAX_TOUCHED_FILES: usize = 40;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffTrigger {
+    Manual,
+    SoftMilestone,
+    HardBudget,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HandoffInfo {
+    pub session: String,
+    pub run: usize,
+    pub epoch: usize,
+    pub event_seq: usize,
+    pub trigger: HandoffTrigger,
+    pub workspace_revision: String,
+    pub packet_hash: String,
+    pub seed_hash: String,
+    pub seed_bytes: usize,
+    pub touched_files: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HandoffPacket {
+    pub epoch: usize,
+    pub run: usize,
+    pub from_event: usize,
+    pub trigger: HandoffTrigger,
+    pub pre_handoff_input_tokens: Option<u64>,
+    pub kernel: KernelFacts,
+    pub semantics: Option<SemanticNote>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KernelFacts {
+    pub original_prompt: String,
+    pub steering_history: Vec<String>,
+    pub workspace_revision: String,
+    pub touched_files: Vec<TouchedFile>,
+    pub touched_files_complete: bool,
+    pub check_states: Vec<CheckState>,
+    pub key_refs: Vec<AnchorRef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TouchedFile {
+    pub path: String,
+    pub change: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eol: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CheckState {
+    pub check: String,
+    pub passed: bool,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<String>,
+    pub event_seq: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnchorRef {
+    pub label: String,
+    pub kind: String,
+    pub event_seq: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SemanticNote {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub in_progress: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_ends: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+}
+
+/// Hand the active run over to a fresh epoch. Refuses finished runs and runs with unresolved calls.
+pub fn handoff_session(root: &Path, name: &str, note: Option<&str>) -> Result<HandoffInfo, String> {
+    let mut session = Session::open(root, name, Options::default())?;
+    perform(&mut session, note)
+}
+
+fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, String> {
+    let cp = session.checkpoint()?;
+    if cp.run == 0 {
+        return Err("No active run to hand off.".to_owned());
+    }
+    if cp.final_text.is_some() {
+        return Err("The latest run is already finished.".to_owned());
+    }
+    if !cp.pending.is_empty() {
+        return Err("Cannot hand off while tool calls are pending. Resume or continue first.".to_owned());
+    }
+    let epoch = cp.epoch + 1;
+    let from_event = session.journal.events.len();
+    let kernel = kernel_facts(session, &cp, from_event)?;
+    let touched_files = kernel.touched_files.len();
+    let workspace_revision = kernel.workspace_revision.clone();
+    let packet = HandoffPacket {
+        epoch,
+        run: cp.run,
+        from_event,
+        trigger: HandoffTrigger::Manual,
+        pre_handoff_input_tokens: pre_handoff_input_tokens(&session.journal, cp.run),
+        kernel,
+        semantics: note.map(|text| SemanticNote { in_progress: text.to_owned(), ..SemanticNote::default() }),
+    };
+    let packet_hash = session.journal.store_json(&serde_json::to_value(&packet).map_err(|e| e.to_string())?)?;
+    let seed = render_seed(&packet);
+    let seed_bytes = seed.len();
+    let seed_input = json!([{"role":"user","content":seed}]);
+    let seed_hash = session.journal.store_json(&seed_input)?;
+    let data = json!({
+        "epoch": epoch,
+        "from_event": from_event,
+        "trigger": "manual",
+        "workspace_revision": workspace_revision,
+        "packet": packet_hash,
+        "seed_input": seed_hash,
+        "seed_bytes": seed_bytes,
+        "pre_handoff_input_tokens": packet.pre_handoff_input_tokens,
+    });
+    let event_seq = session.journal.append(cp.run, "handoff", data)?;
+    Ok(HandoffInfo {
+        session: session_name(&session.journal),
+        run: cp.run,
+        epoch,
+        event_seq,
+        trigger: HandoffTrigger::Manual,
+        workspace_revision,
+        packet_hash,
+        seed_hash,
+        seed_bytes,
+        touched_files,
+    })
+}
+
+/// Derive the session label from the journal directory without re-parsing CLI arguments.
+fn session_name(journal: &Journal) -> String {
+    journal.dir().file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned()
+}
+
+fn pre_handoff_input_tokens(journal: &Journal, run: usize) -> Option<u64> {
+    journal.events.iter().rev()
+        .filter(|e| e.run == run && e.kind == "model_response")
+        .find_map(|e| e.data["usage"]["input_tokens"].as_u64())
+}
+
+fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: usize) -> Result<KernelFacts, String> {
+    let start = session.journal.events.iter().rev()
+        .find(|e| e.kind == "user" && e.run == cp.run)
+        .ok_or("The active run has no recorded user prompt")?;
+    let original_prompt = original_prompt(&session.journal.events, start);
+    let baseline = start.data["workspace_revision_at_start"].as_str()
+        .ok_or("The active run has no recorded workspace baseline")?.to_owned();
+    let steering_history: Vec<String> = session.journal.events.iter()
+        .filter(|e| e.run == cp.run && e.kind == "steer")
+        .filter_map(|e| e.data["text"].as_str().map(str::to_owned))
+        .collect();
+    let workspace_revision = validation::save_workspace(&session.ctx, &session.journal)?;
+    let (touched_files, touched_files_complete, touched_anchor) = touched_files(
+        &mut session.journal, session.ctx.root(), &baseline, &workspace_revision, cp.run, from_event,
+    )?;
+    let check_states = check_states(&session.journal, cp.run, &workspace_revision);
+    let key_refs = key_refs(&session.journal, cp.run, touched_anchor);
+    Ok(KernelFacts {
+        original_prompt,
+        steering_history,
+        workspace_revision,
+        touched_files,
+        touched_files_complete,
+        check_states,
+        key_refs,
+    })
+}
+
+/// Follow `continuation.run` back to the root prompt so repeated `--continue` runs keep the task.
+fn original_prompt(events: &[Event], start: &Event) -> String {
+    let mut event = start;
+    let mut hops = 0;
+    while let Some(previous_run) = event.data["continuation"]["run"].as_u64() {
+        hops += 1;
+        if hops > events.len() {
+            break;
+        }
+        let Some(found) = events.iter().rev().find(|e| e.kind == "user" && e.run as u64 == previous_run) else {
+            break;
+        };
+        event = found;
+    }
+    event.data["text"].as_str().unwrap_or_default().to_owned()
+}
+
+fn touched_files(
+    journal: &mut Journal, root: &Path, baseline: &str, current: &str, run: usize, from_event: usize,
+) -> Result<(Vec<TouchedFile>, bool, Option<AnchorRef>), String> {
+    let before: BTreeMap<String, String> = serde_json::from_slice(&journal.get(baseline)?).map_err(|e| e.to_string())?;
+    let after: BTreeMap<String, String> = serde_json::from_slice(&journal.get(current)?).map_err(|e| e.to_string())?;
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut files = Vec::new();
+    for name in names {
+        let change = match (before.get(name), after.get(name)) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            (Some(old), Some(new)) if old != new => "modified",
+            _ => continue,
+        };
+        let mut file = TouchedFile { path: name.clone(), change: change.to_owned(), lines: None, bytes: None, eol: None };
+        if after.contains_key(name) {
+            if let Ok(bytes) = fs::read(root.join(name.as_str())) {
+                file.lines = Some(line_count(&bytes));
+                file.bytes = Some(bytes.len() as u64);
+                file.eol = Some(eol_of(&bytes).to_owned());
+            }
+        }
+        files.push(file);
+    }
+    let complete = files.len() <= MAX_TOUCHED_FILES;
+    let anchor = if complete {
+        None
+    } else {
+        let bytes = serde_json::to_vec(&files).map_err(|e| e.to_string())?;
+        let artifact = journal.artifact(
+            run,
+            json!({"kind":"touched_files","from_event":from_event,"workspace_revision":current}),
+            &bytes,
+        )?;
+        Some(AnchorRef {
+            label: "touched_files".to_owned(),
+            kind: "artifact".to_owned(),
+            event_seq: journal.events.len(),
+            result_ref: Some(artifact.result_ref),
+        })
+    };
+    files.truncate(MAX_TOUCHED_FILES);
+    Ok((files, complete, anchor))
+}
+
+/// Match the line count `read` reports: trailing newline terminates the final line instead of adding one.
+fn line_count(bytes: &[u8]) -> usize {
+    let newlines = bytes.iter().filter(|b| **b == b'\n').count();
+    if bytes.is_empty() || bytes.ends_with(b"\n") { newlines } else { newlines + 1 }
+}
+
+fn eol_of(bytes: &[u8]) -> &'static str {
+    let lf = bytes.iter().filter(|b| **b == b'\n').count();
+    if lf == 0 {
+        return "none";
+    }
+    let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
+    if crlf == 0 { "lf" } else if crlf == lf { "crlf" } else { "mixed" }
+}
+
+fn check_states(journal: &Journal, run: usize, current: &str) -> Vec<CheckState> {
+    let mut seen = HashSet::new();
+    let mut states = Vec::new();
+    for event in journal.events.iter().rev().filter(|e| e.run == run && e.kind == "validation_receipt") {
+        let Some(check) = event.data["check"].as_str() else { continue };
+        if !seen.insert(check.to_owned()) {
+            continue;
+        }
+        states.push(CheckState {
+            check: check.to_owned(),
+            passed: event.data["passed"] == true,
+            stale: event.data["workspace_revision"].as_str() != Some(current),
+            result_ref: event.data["result_ref"].as_str().map(str::to_owned),
+            event_seq: event.seq,
+        });
+    }
+    states.reverse();
+    states
+}
+
+fn key_refs(journal: &Journal, run: usize, touched: Option<AnchorRef>) -> Vec<AnchorRef> {
+    let mut refs = Vec::new();
+    if let Some(event) = journal.events.iter().rev()
+        .find(|e| e.run == run && e.kind == "validation_receipt" && e.data["passed"] == true)
+    {
+        refs.push(AnchorRef {
+            label: "last_green_check".to_owned(),
+            kind: "validation_receipt".to_owned(),
+            event_seq: event.seq,
+            result_ref: event.data["result_ref"].as_str().map(str::to_owned),
+        });
+    }
+    let failure = journal.events.iter().rev().find(|e| {
+        e.run == run && (e.kind == "exec_receipt" || (e.kind == "validation_receipt" && e.data["passed"] == false))
+    });
+    if let Some(event) = failure {
+        refs.push(AnchorRef {
+            label: "last_failure".to_owned(),
+            kind: event.kind.clone(),
+            event_seq: event.seq,
+            result_ref: event.data["result_ref"].as_str().map(str::to_owned),
+        });
+    }
+    if let Some(anchor) = touched {
+        refs.push(anchor);
+    }
+    refs
+}
+
+/// Render the deterministic handoff seed. Everything here is derived from the packet, never from the clock.
+fn render_seed(packet: &HandoffPacket) -> String {
+    let mut prompt = packet.kernel.original_prompt.clone();
+    let mut steering = packet.kernel.steering_history.clone();
+    let mut files = packet.kernel.touched_files.clone();
+    let mut semantics = packet.semantics.as_ref();
+    loop {
+        let text = compose(packet, &prompt, &steering, &files, semantics);
+        if text.len() <= MAX_SEED_BYTES {
+            return text;
+        }
+        if semantics.is_some() {
+            semantics = None;
+            continue;
+        }
+        if !files.is_empty() {
+            files.truncate(files.len() / 2);
+            continue;
+        }
+        if steering.len() > 1 {
+            steering.truncate(steering.len() / 2);
+            continue;
+        }
+        if prompt.len() > 1024 {
+            prompt = truncate_utf8_bytes(&prompt, prompt.len() / 2).0.to_owned();
+            continue;
+        }
+        if !steering.is_empty() {
+            steering.clear();
+            continue;
+        }
+        return truncate_utf8_bytes(&text, MAX_SEED_BYTES).0.to_owned();
+    }
+}
+
+fn compose(
+    packet: &HandoffPacket, prompt: &str, steering: &[String], files: &[TouchedFile], semantics: Option<&SemanticNote>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# Original Task\n");
+    out.push_str(prompt.trim_end());
+    out.push_str("\n\n# User Corrections\n");
+    if steering.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for text in steering {
+        out.push_str("- ");
+        out.push_str(text.trim());
+        out.push('\n');
+    }
+    out.push_str("\n# Verified Workspace State\n");
+    out.push_str("revision: ");
+    out.push_str(&packet.kernel.workspace_revision);
+    out.push('\n');
+    if files.is_empty() {
+        out.push_str("(no changed files)\n");
+    }
+    for file in files {
+        out.push_str("- ");
+        out.push_str(&file_line(file));
+        out.push('\n');
+    }
+    if !packet.kernel.touched_files_complete {
+        out.push_str("- (more files changed than shown)\n");
+    }
+    out.push_str("\n# Check Status\n");
+    if packet.kernel.check_states.is_empty() {
+        out.push_str("(no checks recorded)\n");
+    }
+    for state in &packet.kernel.check_states {
+        out.push_str("- ");
+        out.push_str(&state.check);
+        out.push_str(if state.passed { ": passed" } else { ": failed" });
+        out.push_str(if state.stale { " (stale)" } else { "" });
+        if let Some(reference) = &state.result_ref {
+            out.push_str(" [");
+            out.push_str(reference);
+            out.push(']');
+        }
+        out.push('\n');
+    }
+    out.push_str("\n# Progress & Notes\n");
+    match semantics {
+        Some(note) if !note.in_progress.trim().is_empty() => {
+            out.push_str(note.in_progress.trim());
+            out.push('\n');
+        }
+        _ => out.push_str("(none)\n"),
+    }
+    out.push_str("\n# Dead Ends\n");
+    match semantics {
+        Some(note) if !note.dead_ends.is_empty() => {
+            for dead_end in &note.dead_ends {
+                out.push_str("- ");
+                out.push_str(dead_end.trim());
+                out.push('\n');
+            }
+        }
+        _ => out.push_str("(none)\n"),
+    }
+    out.push_str("\n# Anchors\n");
+    if packet.kernel.key_refs.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for anchor in &packet.kernel.key_refs {
+        out.push_str("- ");
+        out.push_str(&anchor.label);
+        out.push_str(": ");
+        out.push_str(anchor.result_ref.as_deref().unwrap_or("no result_ref"));
+        out.push_str(" (event ");
+        out.push_str(&anchor.event_seq.to_string());
+        out.push_str(")\n");
+    }
+    out
+}
+
+fn file_line(file: &TouchedFile) -> String {
+    let mut line = format!("{} ({})", file.path, file.change);
+    if let Some(lines) = file.lines {
+        line.push_str(&format!(", {lines} lines"));
+    }
+    if let Some(bytes) = file.bytes {
+        line.push_str(&format!(", {bytes} bytes"));
+    }
+    if let Some(eol) = &file.eol {
+        line.push_str(&format!(", {eol}"));
+    }
+    line
+}
+
+/// Test-only access to the packet blob stored by a handoff event.
+#[cfg(test)]
+fn stored_packet(session: &Session) -> serde_json::Value {
+    let event = session.journal.events.iter().rev().find(|e| e.kind == "handoff").unwrap();
+    session.journal.load_json(&event.data["packet"]).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{guard, rollback};
+    use super::super::{compact, validation};
+    use super::*;
+    use std::path::Path;
+
+    fn open(root: &Path) -> Session {
+        Session::open(root, "work", Options::default()).unwrap()
+    }
+
+    fn seed_text(session: &Session) -> String {
+        let event = session.journal.events.iter().rev().find(|e| e.kind == "handoff").unwrap();
+        let seed = session.journal.load_json(&event.data["seed_input"]).unwrap();
+        seed[0]["content"].as_str().unwrap().to_owned()
+    }
+
+    fn handoff_count(session: &Session) -> usize {
+        session.journal.events.iter().filter(|e| e.kind == "handoff").count()
+    }
+
+    #[test]
+    fn handoff_builds_deterministic_seed_and_resets_cp_input() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Original task: fix the parser.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+        let steer = session.journal.append(1, "steer", json!({"text":"Use the streaming approach."})).unwrap();
+        session.journal.append(1, "model_request", json!({"round":1,"steer_events":[steer]})).unwrap();
+        let call = session.journal.store_json(&json!([
+            {"type":"function_call","call_id":"c1","name":"edit","arguments":"{}"}
+        ])).unwrap();
+        session.journal.append(1, "model_response", json!({"round":1,"output":call})).unwrap();
+        fs::write(root.path().join("a.txt"), "v2\n").unwrap();
+        let receipt = session.journal.store_json(&json!({"status":"ok"})).unwrap();
+        session.journal.append(1, "tool_result", json!({
+            "operation":"1.1.1","name":"edit","round":1,"output":receipt,"model_output":receipt,
+        })).unwrap();
+        let after = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "validation_receipt", json!({
+            "check":"unit","passed":true,"workspace_revision":after,
+            "workspace_changed_during_check":false,"result_ref":"r7",
+        })).unwrap();
+
+        let info = perform(&mut session, Some("Halfway through the parser rewrite.")).unwrap();
+        let cp = session.checkpoint().unwrap();
+        assert_eq!(cp.input.len(), 1);
+        assert_eq!(cp.epoch, 1);
+        assert_eq!(cp.handoff_count, 1);
+        assert_eq!(info.run, 1);
+        assert_eq!(info.epoch, 1);
+        assert_eq!(info.touched_files, 1);
+        let timeline = crate::session::inspect(root.path(), "work", None, None).unwrap();
+        assert!(timeline.contains("epoch=1 trigger=manual"));
+        let detail = crate::session::inspect(root.path(), "work", None, Some(info.event_seq)).unwrap();
+        assert!(detail.contains("Original task: fix the parser."));
+        assert_eq!(info.session, "work");
+        let seed = seed_text(&session);
+        assert!(seed.contains("Original task: fix the parser."));
+        assert!(seed.contains("Use the streaming approach."));
+        assert!(seed.contains("a.txt (modified), 1 lines, 3 bytes, lf"));
+        assert!(seed.contains("unit: passed"));
+        assert!(seed.contains("r7"));
+        assert!(seed.contains("Halfway through the parser rewrite."));
+        let packet = stored_packet(&session);
+        assert_eq!(packet["kernel"]["touched_files_complete"], true);
+        assert_eq!(packet["kernel"]["original_prompt"], "Original task: fix the parser.");
+    }
+
+    #[test]
+    fn handoff_rejects_pending_tool_calls_and_finished_runs() {
+        let empty = tempfile::tempdir().unwrap();
+        let mut session = open(empty.path());
+        assert_eq!(perform(&mut session, None).unwrap_err(), "No active run to hand off.");
+        assert_eq!(handoff_count(&session), 0);
+
+        let finished = tempfile::tempdir().unwrap();
+        let mut session = open(finished.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({"text":"Task","profile":{},"workspace_revision_at_start":base})).unwrap();
+        let empty_output = session.journal.store_json(&json!([])).unwrap();
+        session.journal.append(1, "model_response", json!({"round":1,"output":empty_output,"final_text":"Done."})).unwrap();
+        assert_eq!(perform(&mut session, None).unwrap_err(), "The latest run is already finished.");
+        assert_eq!(handoff_count(&session), 0);
+
+        let pending = tempfile::tempdir().unwrap();
+        let mut session = open(pending.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({"text":"Task","profile":{},"workspace_revision_at_start":base})).unwrap();
+        let calls = session.journal.store_json(&json!([
+            {"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a.txt\"}"}
+        ])).unwrap();
+        session.journal.append(1, "model_response", json!({"round":1,"output":calls})).unwrap();
+        assert_eq!(
+            perform(&mut session, None).unwrap_err(),
+            "Cannot hand off while tool calls are pending. Resume or continue first."
+        );
+        assert_eq!(handoff_count(&session), 0);
+    }
+
+    #[test]
+    fn handoff_replay_is_byte_identical_across_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({"text":"Keep the exact task.","profile":{},"workspace_revision_at_start":base})).unwrap();
+        fs::write(root.path().join("a.txt"), "v2\n").unwrap();
+        perform(&mut session, None).unwrap();
+        let before = serde_json::to_vec(&session.checkpoint().unwrap().input).unwrap();
+        let epoch_after = session.checkpoint().unwrap().epoch;
+        drop(session);
+
+        let session = open(root.path());
+        let cp = session.checkpoint().unwrap();
+        assert_eq!(serde_json::to_vec(&cp.input).unwrap(), before);
+        assert_eq!(cp.epoch, epoch_after);
+        let text = seed_text(&session);
+        assert!(text.contains("Keep the exact task."));
+        assert!(text.contains("a.txt (modified), 1 lines, 3 bytes, lf"));
+    }
+
+    #[test]
+    fn observed_revision_stops_at_handoff_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({"text":"Read a.txt","profile":{},"workspace_revision_at_start":base})).unwrap();
+        let calls = session.journal.store_json(&json!([
+            {"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a.txt\"}"}
+        ])).unwrap();
+        session.journal.append(1, "model_response", json!({"round":1,"output":calls})).unwrap();
+        let observed = compact::read(&session.ctx, &mut session.journal, 1, &json!({"path":"a.txt"})).unwrap();
+        let revision = observed["revision"].clone();
+        let payload = session.journal.store_json(&observed).unwrap();
+        session.journal.append(1, "tool_result", json!({
+            "operation":"1.1.1","name":"read","round":1,"output":payload,"model_output":payload,
+            "live_observation":true,"source":{"path":"a.txt"},"revision":revision,
+        })).unwrap();
+        assert_eq!(compact::observed_revision(&session.journal, "a.txt"), Some(revision.as_str()));
+
+        perform(&mut session, None).unwrap();
+        assert_eq!(compact::observed_revision(&session.journal, "a.txt"), None);
+    }
+
+    #[test]
+    fn rollback_and_read_ref_cross_handoff_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let v1 = session.journal.put(b"v1\n").unwrap();
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({"text":"Edit a.txt","profile":{},"workspace_revision_at_start":base})).unwrap();
+        let snapshot = compact::read(&session.ctx, &mut session.journal, 1, &json!({"path":"a.txt"})).unwrap();
+        let snapshot_ref = snapshot["result_ref"].as_str().unwrap().to_owned();
+        fs::write(root.path().join("a.txt"), "v2\n").unwrap();
+        let v2 = session.journal.put(b"v2\n").unwrap();
+        session.journal.append(1, "edit_receipt", json!({
+            "operation":"1.1.1","status":"ok","source":{"path":"a.txt"},"before_revision":v1,"revision":v2,
+        })).unwrap();
+        let info = perform(&mut session, None).unwrap();
+
+        fs::write(root.path().join("a.txt"), "v3\n").unwrap();
+        let v3 = session.journal.put(b"v3\n").unwrap();
+        session.journal.append(1, "edit_receipt", json!({
+            "operation":"1.1.2","status":"ok","source":{"path":"a.txt"},"before_revision":v2,"revision":v3,
+        })).unwrap();
+
+        let historical = compact::read(&session.ctx, &mut session.journal, 1, &json!({
+            "result_ref": snapshot_ref,
+        })).unwrap();
+        assert_eq!(historical["content"], "v1\n");
+
+        let rollback_result = rollback::run(&session.ctx, &mut session.journal, 1, "1.2.1", &json!({
+            "to_event": info.event_seq,
+        })).unwrap();
+        assert_eq!(rollback_result["status"], "ok");
+        assert_eq!(rollback_result["paths"], json!(["a.txt"]));
+        assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "v2\n");
+    }
+
+    #[test]
+    fn validation_oscillation_persists_across_handoff_on_same_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({"text":"Make the check pass","profile":{},"workspace_revision_at_start":base})).unwrap();
+        let failed = json!({
+            "check":"test","program_revision":"runner","passed":false,"exit_code":1,
+            "streams":{"stderr":session.journal.put(b"same diagnostic").unwrap()},
+        });
+        for (round, expected) in [(1, "observe"), (2, "warn")] {
+            let signal = guard::compact_signal(&session.journal, 1, round, "validate", &json!({}), &failed, "ws-a");
+            assert_eq!(signal["state"], expected);
+            session.journal.append(1, "tool_result", json!({
+                "name":"validate","round":round,"guard":signal,
+            })).unwrap();
+        }
+        let seed = session.journal.store_json(&json!([{"role":"user","content":"resume"}])).unwrap();
+        session.journal.append(1, "handoff", json!({
+            "epoch":1,"from_event":session.journal.events.len(),"trigger":"manual",
+            "workspace_revision":base,"packet":"p","seed_input":seed,"seed_bytes":6,
+            "pre_handoff_input_tokens":null,
+        })).unwrap();
+        let third = guard::compact_signal(&session.journal, 1, 3, "validate", &json!({}), &failed, "ws-a");
+        assert_eq!(third["kind"], "VALIDATION_OSCILLATION");
+        assert_eq!(third["count"], 3);
+        assert_eq!(third["state"], "pause");
+    }
+}

@@ -182,8 +182,9 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
     Ok(result)
 }
 
-fn observed_revision<'a>(journal: &'a Journal, path: &str) -> Option<Option<&'a str>> {
+pub(super) fn observed_revision<'a>(journal: &'a Journal, path: &str) -> Option<Option<&'a str>> {
     for event in journal.events.iter().rev() {
+        if event.kind == "handoff" { break; }
         if event.kind == "rollback_receipt" && event.data["paths"].as_array().is_some_and(|p| p.iter().any(|s| s == path)) {
             break;
         }
