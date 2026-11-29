@@ -1,0 +1,58 @@
+{
+  "planned_pairs": 1,
+  "elapsed_seconds": 162.316,
+  "arm_a_no_handoff": {
+    "passed": 1,
+    "planned": 1,
+    "total_input_tokens": 2675996,
+    "cached_input_tokens": 2562048,
+    "cache_hit_pct": 95.74,
+    "total_tokens": 2677943,
+    "note_input_tokens": 0,
+    "note_cached_input_tokens": 0,
+    "note_total_tokens": 0,
+    "input_tokens_with_notes": 2675996,
+    "total_tokens_with_notes": 2677943,
+    "peak_input_tokens_max": 112539,
+    "mean_requests": 46.0,
+    "mean_wall_seconds": 86.36,
+    "epoch_prefix_exact_pairs": 45,
+    "epoch_prefix_pairs": 45,
+    "total_handoffs": 0,
+    "degraded_handoffs": 0,
+    "amnesia_protected_violations": 0,
+    "post_handoff_regressions": 0
+  },
+  "arm_b_handoff": {
+    "passed": 1,
+    "planned": 1,
+    "total_input_tokens": 1269973,
+    "cached_input_tokens": 1154944,
+    "cache_hit_pct": 90.94,
+    "total_tokens": 1272541,
+    "note_input_tokens": 114822,
+    "note_cached_input_tokens": 109568,
+    "note_total_tokens": 115090,
+    "input_tokens_with_notes": 1384795,
+    "total_tokens_with_notes": 1387631,
+    "peak_input_tokens_max": 54932,
+    "mean_requests": 49.0,
+    "mean_wall_seconds": 75.69,
+    "epoch_prefix_exact_pairs": 46,
+    "epoch_prefix_pairs": 46,
+    "total_handoffs": 2,
+    "degraded_handoffs": 0,
+    "amnesia_protected_violations": 0,
+    "post_handoff_regressions": 0
+  },
+  "b_vs_a_input_token_saving_pct": 52.54,
+  "b_vs_a_input_token_saving_pct_incl_handoff_notes": 48.25,
+  "shapes": {
+    "endurance-chain": {
+      "planned": 1,
+      "a_passed": 1,
+      "b_passed": 1,
+      "b_handoffs": 2
+    }
+  }
+}

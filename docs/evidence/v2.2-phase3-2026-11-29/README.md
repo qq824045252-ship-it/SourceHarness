@@ -162,9 +162,67 @@ would have been paid round after round, and the arithmetic above says it breaks
 even after about four rounds.
 
 The one change worth making before wide use is the note turn's cache strategy:
-send the note turn with the same `tools` array as the main loop plus
-`tool_choice: "none"`, and treat a tool call in the reply as a degraded note.
-That keeps the static prefix identical, and the note turn should then ride the
-main conversation prefix at roughly the main loop's ~85% cache hit instead of
-~25%, cutting its effective price by about 3-4x. At 128k this is the difference
-between a handoff note costing ~4 normal rounds and ~1.
+send the note turn with the same `tools` array as the main loop and without
+`tool_choice`. That keeps the static prefix identical, and the note turn then
+rides the main conversation prefix at the main loop's ~90% cache hit instead of
+~25%, cutting its effective price by about 4x. The addendum below measures that
+change and a 64K endurance run where the feature finally pays.
+
+
+## Addendum: cache-friendly note turn and a 64K endurance run
+
+The paragraph above was measured on 2026-11-29, after the first report.
+
+### Note turn
+
+`tools: []` was replaced with the main loop's own definitions. The first
+variant also set `tool_choice: "none"`, but a direct probe showed this gateway
+drops the tools array upstream when that flag is present: the same prompt
+reports 307 input tokens with tools and 53 without, and `tool_choice: "none"`
+returned the 53-token form. The prefix missed anyway, so the flag was dropped
+and the prompt's "do not call tools" instruction is the only guard.
+
+| note turn | note input | note cached | note hit | effective delta vs A |
+| --- | --- | --- | --- | --- |
+| `tools: []` (4 pooled 7K runs) | 316,344 | 84,464 | 26.7% | +28.5% |
+| `tools` + `tool_choice: none` | 85,180 | 28,032 | 32.9% | +26.1% |
+| `tools` only | 85,857 | 80,128 | 93.3% | +0.9% |
+
+The last row is one 20-pair 7K round (`summary-ab-7000-tools.json`): A 720,924
+input tokens, B 530,182, 14 handoffs, 0 degraded, 20/20 in both arms with the
+same checks and protected files as every earlier round. Effective spend at 7K
+moves from +28.5% to within noise of zero; a 7K window is too small for the
+feature to win, which is what the endurance case tests.
+
+### Endurance case at 64K
+
+`scripts/v22_endurance_case.py` builds 44 modules of about 4.9 KB. Every module
+opens with `# NEXT:` and `# CODE:`; the chain forces one sequential read per
+module, so context growth is measured rather than assumed. Arm A never hands
+off and peaks at 112,539 input tokens (slightly above the 60-100K target). Arm
+B runs the same task with `--context-window 64000`, i.e. hard handoff at 52.5K.
+
+| metric | A no handoff | B 64K |
+| --- | --- | --- |
+| passed | 1/1 | 1/1 |
+| input tokens | 2,675,996 | 1,269,973 |
+| peak input tokens | 112,539 | 54,932 |
+| handoffs | 0 | 2 (0 degraded) |
+| note input / cached | - | 114,822 / 109,568 (95.4%) |
+| cache hit | 95.7% | 90.9% |
+| epoch prefix exact | - | 46/46 |
+| wall seconds | 86.4 | 75.7 |
+| effective spend | 370,153 | 246,734 (-33.3%) |
+
+Token saving is 52.5% (48.3% counting the handoff notes). With the note turn
+fixed, the endurance run is where the feature pays: a cache read costs one
+tenth of a miss, and even though each epoch restarts the prefix, arm B's second
+epoch never re-reads the first half of the chain. No exec calls were used, no
+protected files were touched, and every post-handoff check still passed.
+
+Reproduce:
+
+```bash
+python -B scripts/v22_endurance_ab.py --exe target/debug/source_harness.exe \
+  --context-window 64000 --max-turns 70 --out ./tmp-v22-endurance-64k
+```

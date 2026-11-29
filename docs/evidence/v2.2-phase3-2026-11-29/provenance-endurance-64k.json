@@ -1,0 +1,15 @@
+{
+  "generated_at": "2026-11-29T11:57:50Z",
+  "case_id": "v22.endurance.chain-44",
+  "modules": 44,
+  "context_window": 64000,
+  "max_turns": 70,
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "base_url": "http://127.0.0.1:3425/v1",
+  "exe": "C:\\Users\\servi\\Documents\\GitHub\\SourceHarness\\target\\debug\\source_harness.exe",
+  "exe_sha256": "3f880b2b00243a891770350b66c2b2114ed21651bd4eb257a146bf1a8cf375ef",
+  "exec_calls": {
+    "a": 0,
+    "b": 0
+  }
+}
