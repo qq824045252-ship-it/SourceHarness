@@ -1,0 +1,75 @@
+{
+  "data": {
+    "degraded": false,
+    "epoch": 1,
+    "from_event": 23,
+    "packet": "6aa60df7d0124917ea73711ecc3790f054cc84e3564debb4fe2d515e4f26e202",
+    "pre_handoff_input_tokens": 1724,
+    "seed_bytes": 790,
+    "seed_input": "b9b7f7c66130effb0a203cf9424a5abdde3dd50c466d5f1fefa1900587d216f5",
+    "trigger": "soft_milestone",
+    "workspace_revision": "8a25830e1882f8ec2de810420d969cf27ecbf882bef64eb8f47fd0f65861c257"
+  },
+  "detail": {
+    "epoch": 1,
+    "from_event": 23,
+    "kernel": {
+      "check_states": [
+        {
+          "check": "unit",
+          "event_seq": 22,
+          "passed": true,
+          "result_ref": "r21",
+          "stale": false
+        }
+      ],
+      "key_refs": [
+        {
+          "event_seq": 22,
+          "kind": "validation_receipt",
+          "label": "last_green_check",
+          "result_ref": "r21"
+        }
+      ],
+      "original_prompt": "Create a.txt with the single line: alpha. Then read a.txt. Then run the unit check. Then create b.txt with the single line: beta. Then read b.txt. Reply with exactly: FINISHED",
+      "steering_history": [],
+      "touched_files": [
+        {
+          "bytes": 5,
+          "change": "added",
+          "eol": "none",
+          "lines": 1,
+          "path": "a.txt"
+        }
+      ],
+      "touched_files_complete": true,
+      "workspace_revision": "8a25830e1882f8ec2de810420d969cf27ecbf882bef64eb8f47fd0f65861c257"
+    },
+    "pre_handoff_input_tokens": 1724,
+    "run": 1,
+    "semantics": {
+      "completed": [
+        "Created a.txt containing 'alpha'",
+        "Read a.txt confirming 'alpha'",
+        "Ran unit check: PASS"
+      ],
+      "decisions": [
+        "Used write for new files, read to verify contents"
+      ],
+      "in_progress": "none",
+      "next_reads": [
+        "b.txt after creation"
+      ],
+      "next_steps": [
+        "Create b.txt with 'beta'",
+        "Read b.txt to confirm",
+        "Reply exactly: FINISHED"
+      ]
+    },
+    "trigger": "soft_milestone"
+  },
+  "kind": "handoff",
+  "ms": 1795942950836,
+  "run": 1,
+  "seq": 24
+}

@@ -1,0 +1,21 @@
+{
+  "binary": "target\\debug\\source_harness.exe",
+  "binary_sha256": "6e1b36821caebd21bc589d63df058c243bd67b4e9c2021c6c64854f89d403889",
+  "checker_sha256": "49fec40ea2dea1f3e9bc7cc29ca1b1571dc9c21da9a65d9cd19ba2555d3a9524",
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "smoke": false,
+  "track": "all",
+  "tracks": {
+    "live": {
+      "passed": 100,
+      "planned": 100,
+      "seconds": 174.536
+    },
+    "scripted": {
+      "passed": 100,
+      "planned": 100,
+      "seconds": 54.019
+    }
+  },
+  "workers": 8
+}

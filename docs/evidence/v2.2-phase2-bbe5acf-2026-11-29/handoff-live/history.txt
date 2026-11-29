@@ -1,0 +1,74 @@
+    1 run     1 user                 Create a.txt with the single line: alpha. Then read a.txt. Then run the unit check. Then create b.txt with the single line: beta. Then read b.txt. Reply with exactly: FINISHED
+    2 run     1 model_request        round 1
+    3 run     1 model_response       round 1
+    4 run     1 tool_attempt         "1.1.1" "write" null
+    5 run     1 edit_intent          {"after":"8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8","before":null,"operation":"1.1.1","path":"a.txt"}
+    6 run     1 artifact             "r6" {"after":"8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8","before":null,"kind":"diff","path":"a.txt"}
+    7 run     1 edit_receipt         {"before_revision":null,"bytes":5,"diff":"--- original\n+++ modified\n@@ -0,0 +1 @@\n+alpha\n\\ No newline at end of file\n","diff_complete":true,"eol":"none","lines":1,"operation":"1.1.1","outcome":"committed","revision
+    8 run     1 tool_result          "1.1.1" "write" "ok"
+    9 run     1 tool_attempt         "1.1.2" "read" null
+   10 run     1 artifact             "r10" {"kind":"directory","path":"."}
+   11 run     1 tool_result          "1.1.2" "read" "ok"
+   12 run     1 model_request        round 2
+   13 run     1 model_response       round 2
+   14 run     1 tool_attempt         "1.2.1" "read" null
+   15 run     1 artifact             "r15" {"kind":"workspace","path":"a.txt"}
+   16 run     1 tool_result          "1.2.1" "read" "ok"
+   17 run     1 model_request        round 3
+   18 run     1 model_response       round 3
+   19 run     1 tool_attempt         "1.3.1" "validate" null
+   20 run     1 validation_intent    {"check":"unit","config":{"args":["-c","print(\"check ok\")"],"artifacts":[],"description":"","program":"C:\\Users\\servi\\AppData\\Roaming\\uv\\python\\cpython-3.14.5-windows-x86_64-none\\python.exe","timeout_seconds":n
+   21 run     1 artifact             "r21" {"check":"unit","kind":"validation","operation":"1.3.1","workspace_revision":"8a25830e1882f8ec2de810420d969cf27ecbf882bef64eb8f47fd0f65861c257"}
+   22 run     1 validation_receipt   {"artifacts":{},"check":"unit","exit_code":0,"launch_error":null,"operation":"1.3.1","output_complete":true,"output_truncated":false,"passed":true,"preview":"check ok\r\n","program_revision":"5353e232b064a5b6957a9534e100
+   23 run     1 tool_result          "1.3.1" "validate" "ok"
+   24 run     1 handoff              epoch=1 trigger=soft_milestone seed=790B rev=8a25830e
+   25 run     1 model_request        round 4
+   26 run     1 model_response       round 4
+   27 run     1 tool_attempt         "1.4.1" "exec" null
+   28 run     1 exec_intent          {"before_workspace_revision":"8a25830e1882f8ec2de810420d969cf27ecbf882bef64eb8f47fd0f65861c257","command":"echo alpha> a.txt && type a.txt","operation":"1.4.1","stdin_bytes":0,"timeout_seconds":60}
+   29 run     1 artifact             "r29" {"kind":"exec","operation":"1.4.1"}
+   30 run     1 exec_receipt         {"before_workspace_revision":"8a25830e1882f8ec2de810420d969cf27ecbf882bef64eb8f47fd0f65861c257","delivery":"inline","exit_code":0,"operation":"1.4.1","output_complete":true,"preview":"alpha \r\n","result_ref":"r29","stat
+   31 run     1 tool_result          "1.4.1" "exec" "ok"
+   32 run     1 tool_attempt         "1.4.2" "read" null
+   33 run     1 tool_result          "1.4.2" "read" "ok"
+   34 run     1 model_request        round 5
+   35 run     1 model_response       round 5
+   36 run     1 tool_attempt         "1.5.1" "write" null
+   37 run     1 edit_intent          {"after":"8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8","before":"36505a33e771dbdf3f78496d2353c55e3a46f6a9f47a158d1f7f108679aacfa0","operation":"1.5.1","path":"a.txt"}
+   38 run     1 artifact             "r38" {"after":"8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8","before":"36505a33e771dbdf3f78496d2353c55e3a46f6a9f47a158d1f7f108679aacfa0","kind":"diff","path":"a.txt"}
+   39 run     1 edit_receipt         {"before_revision":"36505a33e771dbdf3f78496d2353c55e3a46f6a9f47a158d1f7f108679aacfa0","bytes":5,"diff":"--- original\n+++ modified\n@@ -1 +1 @@\n-alpha \r\n+alpha\n\\ No newline at end of file\n","diff_complete":true,"dr
+   40 run     1 tool_result          "1.5.1" "write" "ok"
+   41 run     1 model_request        round 6
+   42 run     1 model_response       round 6
+   43 run     1 tool_attempt         "1.6.1" "read" null
+   44 run     1 tool_result          "1.6.1" "read" "ok"
+   45 run     1 model_request        round 7
+   46 run     1 model_response       round 7
+   47 run     1 tool_attempt         "1.7.1" "validate" null
+   48 run     1 validation_intent    {"check":"unit","config":{"args":["-c","print(\"check ok\")"],"artifacts":[],"description":"","program":"C:\\Users\\servi\\AppData\\Roaming\\uv\\python\\cpython-3.14.5-windows-x86_64-none\\python.exe","timeout_seconds":n
+   49 run     1 artifact             "r49" {"check":"unit","kind":"validation","operation":"1.7.1","workspace_revision":"8a25830e1882f8ec2de810420d969cf27ecbf882bef64eb8f47fd0f65861c257"}
+   50 run     1 validation_receipt   {"artifacts":{},"check":"unit","exit_code":0,"launch_error":null,"operation":"1.7.1","output_complete":true,"output_truncated":false,"passed":true,"preview":"check ok\r\n","program_revision":"5353e232b064a5b6957a9534e100
+   51 run     1 tool_result          "1.7.1" "validate" "ok"
+   52 run     1 handoff              epoch=2 trigger=hard_budget seed=894B rev=8a25830e
+   53 run     1 model_request        round 8
+   54 run     1 model_response       round 8
+   55 run     1 tool_attempt         "1.8.1" "write" null
+   56 run     1 edit_intent          {"after":"f44e64e75f3948e9f73f8dfa94721c4ce8cbb4f265c4790c702b2d41cfbf2753","before":null,"operation":"1.8.1","path":"b.txt"}
+   57 run     1 artifact             "r57" {"after":"f44e64e75f3948e9f73f8dfa94721c4ce8cbb4f265c4790c702b2d41cfbf2753","before":null,"kind":"diff","path":"b.txt"}
+   58 run     1 edit_receipt         {"before_revision":null,"bytes":4,"diff":"--- original\n+++ modified\n@@ -0,0 +1 @@\n+beta\n\\ No newline at end of file\n","diff_complete":true,"eol":"none","lines":1,"operation":"1.8.1","outcome":"committed","revision"
+   59 run     1 tool_result          "1.8.1" "write" "ok"
+   60 run     1 tool_attempt         "1.8.2" "read" null
+   61 run     1 artifact             "r61" {"kind":"directory","path":"."}
+   62 run     1 tool_result          "1.8.2" "read" "ok"
+   63 run     1 model_request        round 9
+   64 run     1 model_response       round 9
+   65 run     1 tool_attempt         "1.9.1" "read" null
+   66 run     1 artifact             "r66" {"kind":"workspace","path":"b.txt"}
+   67 run     1 tool_result          "1.9.1" "read" "ok"
+   68 run     1 handoff              epoch=3 trigger=hard_budget seed=877B rev=83f25ab7
+   69 run     1 model_request        round 10
+   70 run     1 model_response       round 10
+   71 run     1 tool_attempt         "1.10.1" "read" null
+   72 run     1 tool_result          "1.10.1" "read" "ok"
+   73 run     1 model_request        round 11
+   74 run     1 model_response       round 11
