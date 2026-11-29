@@ -157,6 +157,32 @@ fn create_parents(ctx: &WorkspaceContext, parent: &Path) -> Result<(), Value> {
     Ok(())
 }
 
+pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ignore) -> Result<(Vec<PathBuf>, bool), String> {
+    if root.is_file() { return Ok((vec![root.to_path_buf()], true)); }
+    let (mut files, mut pending) = (Vec::new(), vec![root.to_path_buf()]);
+    while let Some(dir) = pending.pop() {
+        let mut children = fs::read_dir(dir).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if walk_ignored(&name) { continue; }
+            let path = entry.path();
+            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                if ignore.ignored(&rel, true) { continue; }
+                pending.push(path);
+            } else if kind.is_file() {
+                if ignore.ignored(&rel, false) { continue; }
+                if files.len() >= limit { return Ok((files, false)); }
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok((files, true))
+}
+
 pub(crate) fn walk(root: &Path, limit: usize) -> Result<(Vec<PathBuf>, bool), String> {
     if root.is_file() { return Ok((vec![root.to_path_buf()], true)); }
     let (mut files, mut pending) = (Vec::new(), vec![root.to_path_buf()]);

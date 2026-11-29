@@ -1,0 +1,146 @@
+//! Root `.gitignore` support for workspace capture (snapshots, workers, merges).
+//!
+//! Model-facing tools keep reading every path that is not reserved; only capture
+//! skips what the repository's own ignore file excludes, so a build tree that is
+//! not in the built-in reserved list does not enter every snapshot. Only the
+//! workspace-root `.gitignore` is read: nested ignore files are not consulted.
+
+use regex::Regex;
+
+pub(super) struct Ignore {
+    rules: Vec<Rule>,
+}
+
+struct Rule {
+    regex: Regex,
+    negated: bool,
+    directory_only: bool,
+}
+
+const BUILT_IN: [&str; 16] = [
+    ".git", ".sourceharness", "target", ".env", ".env.local", "node_modules", "__pycache__", ".venv", "venv", "dist", "build",
+    ".pytest_cache", ".mypy_cache", ".next", "coverage", ".idea",
+];
+
+impl Ignore {
+    pub(super) fn read(root: &std::path::Path) -> Self {
+        let mut rules = Vec::new();
+        let text = std::fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+        for line in text.lines() {
+            if let Some(rule) = Rule::parse(line) { rules.push(rule); }
+        }
+        Self { rules }
+    }
+
+    /// True when the relative path is excluded from capture.
+    pub(super) fn ignored(&self, relative: &str, directory: bool) -> bool {
+        if relative.split('/').any(|part| BUILT_IN.iter().any(|reserved| part.eq_ignore_ascii_case(reserved))) {
+            return true;
+        }
+        let mut ignored = false;
+        for rule in &self.rules {
+            if rule.matches(relative, directory) { ignored = !rule.negated; }
+        }
+        ignored
+    }
+}
+
+impl Rule {
+    fn parse(line: &str) -> Option<Self> {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') { return None; }
+        let (negated, line) = match line.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        let (anchored, line) = match line.strip_prefix('/') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        let (directory_only, line) = match line.strip_suffix('/') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        if line.is_empty() { return None; }
+        let slashed = line.contains('/');
+        let body = translate(line);
+        let pattern = if anchored || slashed { format!("^{body}$") } else { format!("^(?:.*/)?{body}$") };
+        let regex = Regex::new(&pattern).ok()?;
+        Some(Self { regex, negated, directory_only })
+    }
+
+    fn matches(&self, relative: &str, directory: bool) -> bool {
+        let parts: Vec<&str> = relative.split('/').collect();
+        let mut end = 0;
+        for (index, part) in parts.iter().enumerate() {
+            end += part.len() + 1;
+            let prefix = &relative[..end - 1];
+            let directory_here = index + 1 < parts.len() || directory;
+            if self.directory_only && !directory_here { continue; }
+            // A rule that matches a directory also covers everything below it.
+            if self.regex.is_match(prefix) { return true; }
+        }
+        false
+    }
+}
+
+fn translate(pattern: &str) -> String {
+    let bytes: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            '*' if bytes.get(i + 1) == Some(&'*') => {
+                let slash = bytes.get(i + 2) == Some(&'/');
+                if slash { out.push_str("(?:.*/)?"); i += 3; } else { out.push_str(".*"); i += 2; }
+            }
+            '*' => { out.push_str("[^/]*"); i += 1; }
+            '?' => { out.push_str("[^/]"); i += 1; }
+            other => { push_escaped(&mut out, other); i += 1; }
+        }
+    }
+    out
+}
+
+fn push_escaped(out: &mut String, c: char) {
+    if "\\.+()[]{}|^$".contains(c) { out.push('\\'); }
+    out.push(c);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ignore(text: &str) -> Ignore {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join(".gitignore"), text).unwrap();
+        Ignore::read(temp.path())
+    }
+
+    #[test]
+    fn patterns_follow_the_common_gitignore_shapes() {
+        let rules = ignore("# comment\n\n*.log\n/tmp\ndocs/build/\n!keep.log\n**/generated/*.rs\n");
+        assert!(rules.ignored("a.log", false));
+        assert!(rules.ignored("nested/dir/b.log", false));
+        assert!(!rules.ignored("keep.log", false));
+        assert!(rules.ignored("tmp", true));
+        assert!(rules.ignored("tmp/x", false));
+        assert!(!rules.ignored("src/tmp", true));
+        assert!(rules.ignored("docs/build", true));
+        assert!(rules.ignored("docs/build/out.js", false));
+        assert!(rules.ignored("crates/a/generated/model.rs", false));
+        assert!(!rules.ignored("crates/a/generated/readme.md", false));
+        assert!(rules.ignored("target", true));
+        assert!(rules.ignored("TARGET", true));
+    }
+
+    #[test]
+    fn missing_ignore_file_keeps_built_in_reserved_directories_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let rules = Ignore::read(temp.path());
+        assert!(rules.ignored("target/debug/x", false));
+        assert!(rules.ignored("node_modules/pkg/index.js", false));
+        assert!(!rules.ignored("src/main.rs", false));
+    }
+}

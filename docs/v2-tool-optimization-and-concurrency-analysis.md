@@ -102,3 +102,41 @@ flowchart LR
 - `cargo clippy --all-targets -- -D warnings`：**0 警告**。
 - `scripts/eval_compact_adversarial.py`：`--verify` **14/14** 通过，`--session-check` `passed=True`。
 - `scripts/test_qwen_benchmark.py`：**6/6** 通过。
+
+## 五、 v2.1：真实代码仓自举（提交 `v2.1-bootstrap` 分支）
+
+目标：让 harness 直接打开一个真实的 Rust 仓库（本仓库自身 103 个源文件 / 2.2 MB，`target/` 741 MB），并在其中完成一次「改代码 → 跑 `cargo test` → 绿灯合流」。v2.0 的流程在这个尺度上有三处硬伤：每次 `validate` 都复制整棵工作树、`spawn` 复制全部 blob、构建缓存无法跨校验复用。v2.1 只动这三处，不引入新工具。
+
+### 1. 检查可以声明环境变量
+
+`checks.json` 的每个检查新增可选 `env` 映射（`src/session/validation.rs:31`），在 spawn 检查进程时注入（`:206`、`:334`）。值是字符串，key 不能为空、不能含 `=`、不能是 `OPENAI_API_KEY`。常见用法是把构建缓存放到工作区外，使校验快照与 worker 共享同一份编译产物：
+
+```json
+{
+  "test": {
+    "program": "/abs/path/cargo",
+    "args": ["test", "-q", "--offline"],
+    "env": { "CARGO_TARGET_DIR": "/abs/cache/cargo-target" },
+    "timeout_seconds": 600
+  }
+}
+```
+
+### 2. 校验快照跨轮复用
+
+`validate` 的执行目录此前是每次新建的临时目录并整树复制。现在按检查名固定在 `.sourceharness/check-<name>/`，配 `check-<name>.json` 清单与 `check-<name>.lock`（`prepare_detached`、`sync_snapshot`）。下一轮只重写哈希变化的文件、删除已消失的文件（`walk_capture` + `hash_cached_file`）。同一检查被并发触发时拿不到锁，退回原来的临时目录 + 整树复制，因此不会破坏并发校验的语义。
+
+### 3. 捕获尊重 `.gitignore` 与内建忽略目录
+
+新增 `src/session/ignore.rs`：解析工作区根目录的 `.gitignore`（`!` 取反、`/` 锚定、尾部 `/` 仅目录、`**`/`*`/`?` 通配），并按路径段匹配 16 个内建名字（`.git`、`target`、`node_modules`、`.venv`、`dist`、`build`、`coverage`、`.idea` 等，大小写不敏感），内建规则优先于文件。`walk_capture` 取代 `walk` 供校验快照、worker `spawn`、`rebase`/`merge` 清单共用，三处看到的文件集合因此一致。限制：只解析根 `.gitignore`，嵌套忽略文件尚不支持（文件头注释已写明）。
+
+### 4. Worker 克隆只共享不可变 blob
+
+`spawn_worker` 把主线的 blob 以硬链接交给 worker（失败再复制）。blob 按内容寻址且从不改写（`put_blob` 用 `persist_noclobber`），所以硬链接安全。工作区文件仍逐份写出——`exec` 可能就地改写文件，硬链接会把改动串回主线。
+
+### 5. 实测与验收
+
+- 快照同步：103 文件 / 2.2 MB 约 0.6–0.7 s；`target/` 741 MB 不再被哈希或复制。
+- `cargo test` 在新材料化的工作区：冷编译 10 s；共享 `CARGO_TARGET_DIR` 后 5.6 s；缓存热时单次校验 6.6 s（3.8 s 同步 + 2.9 s 构建），此前整树复制 + 冷编译约 8.3–9.2 s。
+- 端到端（`tmp-v21/acc2`）：`worker spawn` → worker agent 在 `src/session/tests.rs` 加 `v21_acceptance2` → `validate` 通过 → `worker merge --checks` 返回 `status ok`、`validated_checks ["test"]`、`failed_checks []`，主线包含该测试。
+- 已知偶发：并行编译负载下 `compact_resumes_past_the_old_limit_without_turn_reminders`（`tests/session_recovery.rs:606`）出现过一次失败，单独连跑 4 次、整包连跑 3 次均通过，暂记为待观察的 flaky，未在本轮修改。

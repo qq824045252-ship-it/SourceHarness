@@ -95,7 +95,8 @@ struct ThreeWayOutcome {
 }
 
 fn capture_manifest(ctx: &WorkspaceContext, blobs_dir: &Path) -> Result<(Manifest, String), String> {
-    let (files, all) = tools::walk(ctx.root(), ctx.config().max_list_entries)?;
+    let ignore = super::ignore::Ignore::read(ctx.root());
+    let (files, all) = tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
     if !all { return Err("Workspace exceeds manifest file limit".to_owned()); }
     let mut manifest = BTreeMap::new();
     for path in files {
@@ -164,9 +165,16 @@ pub fn spawn_worker(main_root: &Path, worker_name: &str, worker_dir: &Path) -> R
 
     let worker_blobs = worker_canonical.join(".sourceharness/blobs");
     put_blob(&worker_blobs, &serde_json::to_vec(&base_manifest).map_err(|e| e.to_string())?)?;
+    fs::create_dir_all(&worker_blobs).map_err(|e| e.to_string())?;
     for hash in base_manifest.values() {
-        let bytes = read_blob_from(&main_blobs, None, hash)?;
-        put_blob(&worker_blobs, &bytes)?;
+        // Blobs are immutable (content addressed), so a hard link shares the bytes
+        // without letting either side observe a change through the other.
+        let target = worker_blobs.join(hash);
+        if target.exists() { continue; }
+        if fs::hard_link(main_blobs.join(hash), &target).is_err() {
+            let bytes = read_blob_from(&main_blobs, None, hash)?;
+            put_blob(&worker_blobs, &bytes)?;
+        }
     }
 
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;

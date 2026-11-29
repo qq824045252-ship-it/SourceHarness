@@ -2,6 +2,7 @@ mod branch;
 mod compact;
 mod exec;
 mod guard;
+mod ignore;
 mod inbox;
 mod journal;
 mod merge;

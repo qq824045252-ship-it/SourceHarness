@@ -341,7 +341,7 @@ fn multi_worker_concurrent_merge_write_skew_and_text_conflict() {
             program: std::path::PathBuf::from(std::env::var("COMSPEC").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_owned())),
             args: vec!["/C".to_owned(), script.to_string_lossy().into_owned()],
             description: "Signature consistency check".to_owned(),
-            artifacts: vec![], inputs: vec![], timeout_seconds: Some(15),
+            artifacts: vec![], inputs: vec![], env: Default::default(), timeout_seconds: Some(15),
         });
         super::Commands(map)
     };
@@ -361,7 +361,7 @@ fn multi_worker_concurrent_merge_write_skew_and_text_conflict() {
         let mut map = std::collections::BTreeMap::new();
         map.insert("sig".to_owned(), super::validation::Validation {
             program: script, args: vec![], description: "Signature consistency check".to_owned(),
-            artifacts: vec![], inputs: vec![], timeout_seconds: Some(15),
+            artifacts: vec![], inputs: vec![], env: Default::default(), timeout_seconds: Some(15),
         });
         super::Commands(map)
     };

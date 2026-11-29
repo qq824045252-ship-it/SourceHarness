@@ -1,5 +1,4 @@
 use super::journal::{revision, Journal};
-use super::tools::walk;
 use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{Deserialize, Serialize};
@@ -29,6 +28,8 @@ pub struct Validation {
     pub artifacts: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     pub timeout_seconds: Option<u64>,
 }
 
@@ -63,6 +64,12 @@ impl Commands {
                 return Err(format!("{name} artifact paths must stay inside the workspace"));
             }
             if cmd.inputs.iter().any(|p| !p.is_absolute()) { return Err(format!("{name} inputs must be absolute file paths")); }
+            for (key, value) in &cmd.env {
+                if key.is_empty() || key.contains(['=', '\0']) || key.eq_ignore_ascii_case("OPENAI_API_KEY") || key.contains(['\0']) {
+                    return Err(format!("{name} env keys must be non-empty names, not OPENAI_API_KEY"));
+                }
+                if value.contains('\0') { return Err(format!("{name} env values must not contain NUL bytes")); }
+            }
             if !matches!(cmd.timeout_seconds.unwrap_or(120), 1..=900) { return Err(format!("{name} timeout_seconds must be in 1..=900")); }
         }
         Ok(commands)
@@ -97,7 +104,8 @@ impl Commands {
 }
 
 fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool) -> Result<String, String> {
-    let (files, all) = walk(ctx.root(), ctx.config().max_list_entries)?;
+    let ignore = super::ignore::Ignore::read(ctx.root());
+    let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
     if !all { return Err("Workspace exceeds validation manifest file limit".to_owned()); }
     let mut entries = BTreeMap::new();
     for path in files {
@@ -171,7 +179,9 @@ pub(super) struct PreparedValidation {
     check: String,
     operation: String,
     config: Validation,
-    snapshot: tempfile::TempDir,
+    snapshot: PathBuf,
+    _lock: Option<fs::File>,
+    _temporary: Option<tempfile::TempDir>,
     before: String,
     program_revision: String,
     input_revisions: Option<InputRevisions>,
@@ -193,7 +203,7 @@ pub(super) struct ExecutedValidation {
 pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool, Option<i32>, bool, String), String> {
     let (mut stdout, mut stderr) = (tempfile::tempfile().map_err(|e| e.to_string())?, tempfile::tempfile().map_err(|e| e.to_string())?);
     let mut cmd = Command::new(&config.program);
-    cmd.args(&config.args).current_dir(dir).stdin(Stdio::null()).env_remove("OPENAI_API_KEY")
+    cmd.args(&config.args).current_dir(dir).stdin(Stdio::null()).env_remove("OPENAI_API_KEY").envs(&config.env)
         .stdout(stdout.try_clone().map_err(|e| e.to_string())?).stderr(stderr.try_clone().map_err(|e| e.to_string())?);
     super::exec::configure_process_group(&mut cmd);
     let (status, timed_out, launch_error) = match cmd.spawn() {
@@ -225,6 +235,59 @@ pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool,
     Ok((status == Some(0), status, timed_out, preview.to_owned()))
 }
 
+fn snapshot_dir_name(check: &str) -> String {
+    check.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect()
+}
+
+fn snapshot_manifest(ctx: &WorkspaceContext, journal: &Journal) -> Result<BTreeMap<String, String>, String> {
+    let ignore = super::ignore::Ignore::read(ctx.root());
+    let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
+    if !all { return Err("Workspace exceeds validation manifest file limit".to_owned()); }
+    let mut entries = BTreeMap::new();
+    for path in files {
+        let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
+        if path.canonicalize().map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
+            return Err("Workspace snapshot path changed or is unavailable".to_owned());
+        }
+        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_file() { return Err("Workspace snapshot requires regular files".to_owned()); }
+        let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
+        entries.insert(name, journal.hash_cached_file(&path, &meta, true)?);
+    }
+    Ok(entries)
+}
+
+fn write_snapshot_record(record: &Path, entries: &BTreeMap<String, String>) -> Result<(), String> {
+    let parent = record.parent().ok_or("Missing snapshot record parent")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    temp.write_all(&serde_json::to_vec(entries).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    temp.persist(record).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: &Path) -> Result<String, String> {
+    let entries = snapshot_manifest(ctx, journal)?;
+    let previous: BTreeMap<String, String> = match fs::read(record) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => { if dir.exists() { fs::remove_dir_all(dir).map_err(|e| e.to_string())?; } BTreeMap::new() }
+    };
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for name in previous.keys().filter(|name| !entries.contains_key(*name)) {
+        let path = dir.join(name);
+        if path.is_file() { fs::remove_file(&path).map_err(|e| e.to_string())?; }
+    }
+    for (name, hash) in &entries {
+        let dest = dir.join(name);
+        if previous.get(name) == Some(hash) && dest.is_file() { continue; }
+        let bytes = journal.get(hash)?;
+        if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+        fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+    }
+    write_snapshot_record(record, &entries)?;
+    journal.store_json(&json!(entries))
+}
+
 pub(super) fn prepare_detached(
     ctx: &WorkspaceContext, journal: &Journal, operation: &str, commands: &Commands, check: &str,
 ) -> Result<Result<PreparedValidation, Value>, String> {
@@ -240,15 +303,27 @@ pub(super) fn prepare_detached(
             "reason": "No completed receipt exists. Start a new validation if a fresh result is needed."
         })));
     }
-    let snapshot = tempfile::Builder::new().prefix("check-").tempdir_in(ctx.root().join(".sourceharness")).map_err(|e| e.to_string())?;
-    let before = copy_workspace(ctx, journal, snapshot.path())?;
+    let state = ctx.root().join(".sourceharness");
+    fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let folder = state.join(format!("check-{}", snapshot_dir_name(check)));
+    let record = state.join(format!("check-{}.json", snapshot_dir_name(check)));
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(state.join(format!("check-{}.lock", snapshot_dir_name(check)))).map_err(|e| e.to_string())?;
+    let (snapshot, _temporary, before) = match lock.try_lock() {
+        Ok(()) => { let before = sync_snapshot(ctx, journal, &folder, &record)?; (folder, None, before) }
+        Err(_) => {
+            let temp = tempfile::Builder::new().prefix("check-run-").tempdir_in(&state).map_err(|e| e.to_string())?;
+            let before = copy_workspace(ctx, journal, temp.path())?;
+            (temp.path().to_path_buf(), Some(temp), before)
+        }
+    };
     let program_revision = revision(&fs::read(&config.program).map_err(|e| e.to_string())?);
     let input_revisions = match config.input_revisions() {
         Ok(rev) => rev,
         Err(reason) => return Ok(Err(json!({"status": "error", "code": "VALIDATION_INPUT_UNAVAILABLE", "check": check, "reason": reason}))),
     };
     Ok(Ok(PreparedValidation {
-        check: check.to_owned(), operation: operation.to_owned(), config, snapshot, before, program_revision, input_revisions,
+        check: check.to_owned(), operation: operation.to_owned(), config, snapshot, _lock: Some(lock), _temporary, before, program_revision, input_revisions,
     }))
 }
 
@@ -256,8 +331,16 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
     let started = Instant::now();
     let (mut stdout, mut stderr) = (tempfile::tempfile().map_err(|e| e.to_string())?, tempfile::tempfile().map_err(|e| e.to_string())?);
     let mut cmd = Command::new(&prep.config.program);
-    cmd.args(&prep.config.args).current_dir(prep.snapshot.path()).stdin(Stdio::null()).env_remove("OPENAI_API_KEY")
+    cmd.args(&prep.config.args).current_dir(&prep.snapshot).stdin(Stdio::null()).env_remove("OPENAI_API_KEY").envs(&prep.config.env)
         .stdout(stdout.try_clone().map_err(|e| e.to_string())?).stderr(stderr.try_clone().map_err(|e| e.to_string())?);
+    // The snapshot survives between runs, so a declared artifact must be gone
+    // before the check starts; otherwise a passing check that writes nothing
+    // would be reported with a previous run's bytes.
+    for rel in &prep.config.artifacts {
+        let path = prep.snapshot.join(rel);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&path);
+    }
     super::exec::configure_process_group(&mut cmd);
     let (status, timed_out, launch_error) = match cmd.spawn() {
         Ok(mut child) => {
@@ -290,8 +373,8 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
     let stderr_bytes = read_stream(&mut stderr)?;
     let mut artifact_files = BTreeMap::new();
     for rel in &prep.config.artifacts {
-        if let Ok(path) = prep.snapshot.path().join(rel).canonicalize() {
-            if path.starts_with(prep.snapshot.path()) && path.is_file() {
+        if let Ok(path) = prep.snapshot.join(rel).canonicalize() {
+            if path.starts_with(&prep.snapshot) && path.is_file() {
                 artifact_files.insert(rel.clone(), fs::read(path).map_err(|e| e.to_string())?);
             }
         }
@@ -304,7 +387,7 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
 
 pub(super) fn finalize_executed(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, exec: ExecutedValidation, record_intent: bool) -> Result<(Value, u128), String> {
     let ExecutedValidation { prep, status, timed_out, launch_error, input_revisions_after, stdout_bytes, stderr_bytes, output_complete, artifact_files, elapsed_ms } = exec;
-    let PreparedValidation { check, operation, config, snapshot: _snapshot, before, program_revision, input_revisions } = prep;
+    let PreparedValidation { check, operation, config, snapshot: _, _lock: _, _temporary: _, before, program_revision, input_revisions } = prep;
     if record_intent {
         let mut intent = json!({"check": check, "workspace_revision": before, "program_revision": program_revision, "config": config, "operation": operation});
         if let Some(rev) = &input_revisions { intent["input_revisions"] = json!(rev); }

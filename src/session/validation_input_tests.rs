@@ -56,3 +56,67 @@ fn external_rule_content_changes_the_validation_and_its_provenance() {
     assert_eq!(changed["input_revisions_stable"], false);
     assert_eq!(changed["input_revisions_after"][rule.to_str().unwrap()], revision(b"deny"));
 }
+
+#[test]
+#[ignore = "subprocess fixture for incremental validation snapshots"]
+fn run_snapshot_probe() {
+    assert_eq!(std::env::var("SOURCEHARNESS_PROBE").as_deref(), Ok("on"));
+    let counter = Path::new(".probe-counter");
+    let next = fs::read_to_string(counter).ok().and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(0) + 1;
+    fs::write(counter, next.to_string()).unwrap();
+}
+
+#[test]
+fn check_env_and_snapshot_state_survive_a_rerun() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), "one").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(&root)).unwrap();
+    let mut journal = Journal::open(&root.join(".sourceharness/sessions/work")).unwrap();
+    let child = format!("{}::run_snapshot_probe", module_path!().split_once("::").unwrap().1);
+    let config = json!({"probe": {
+        "program": std::env::current_exe().unwrap(),
+        "args": ["--exact", child, "--ignored"],
+        "env": {"SOURCEHARNESS_PROBE": "on"},
+    }});
+    let commands: Commands = serde_json::from_value(config.clone()).unwrap();
+    journal.append(1, "user", json!({"profile": json!({"validation": commands})})).unwrap();
+    let args = json!({"check": "probe"});
+    assert_eq!(run(&ctx, &mut journal, 1, "1.1.1", &commands, &args).unwrap()["passed"], true);
+    assert_eq!(run(&ctx, &mut journal, 2, "2.1.1", &commands, &args).unwrap()["passed"], true);
+    let snapshot = root.join(".sourceharness/check-probe");
+    assert_eq!(fs::read_to_string(snapshot.join(".probe-counter")).unwrap(), "2");
+    fs::remove_file(root.join("a.txt")).unwrap();
+    assert_eq!(run(&ctx, &mut journal, 3, "3.1.1", &commands, &args).unwrap()["passed"], true);
+    assert!(!snapshot.join("a.txt").exists(), "a tracked file removed from the workspace must leave the snapshot");
+}
+
+#[test]
+#[ignore = "subprocess fixture for capture ignore rules"]
+fn run_ignore_probe() {
+    assert!(Path::new("src/keep.txt").is_file(), "tracked source must be captured");
+    assert!(!Path::new("out/generated.bin").exists(), "a git-ignored directory must not enter the snapshot");
+}
+
+#[test]
+fn ignored_directories_stay_out_of_the_validation_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("out")).unwrap();
+    fs::write(root.join(".gitignore"), "out/\n").unwrap();
+    fs::write(root.join("src/keep.txt"), "keep").unwrap();
+    fs::write(root.join("out/generated.bin"), "junk").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(&root)).unwrap();
+    let mut journal = Journal::open(&root.join(".sourceharness/sessions/work")).unwrap();
+    let child = format!("{}::run_ignore_probe", module_path!().split_once("::").unwrap().1);
+    let commands: Commands = serde_json::from_value(json!({"probe": {
+        "program": std::env::current_exe().unwrap(),
+        "args": ["--exact", child, "--ignored"],
+    }})).unwrap();
+    journal.append(1, "user", json!({"profile": json!({"validation": commands})})).unwrap();
+    let result = run(&ctx, &mut journal, 1, "1.1.1", &commands, &json!({"check": "probe"})).unwrap();
+    assert_eq!(result["passed"], true);
+    assert!(!root.join(".sourceharness/check-probe/out/generated.bin").exists());
+}
