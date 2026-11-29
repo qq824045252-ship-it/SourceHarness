@@ -5,10 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type InputRevisions = BTreeMap<PathBuf, String>;
 
@@ -201,38 +199,29 @@ pub(super) struct ExecutedValidation {
 }
 
 pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool, Option<i32>, bool, String), String> {
-    let (mut stdout, mut stderr) = (tempfile::tempfile().map_err(|e| e.to_string())?, tempfile::tempfile().map_err(|e| e.to_string())?);
-    let mut cmd = Command::new(&config.program);
-    cmd.args(&config.args).current_dir(dir).stdin(Stdio::null()).env_remove("OPENAI_API_KEY").envs(&config.env)
-        .stdout(stdout.try_clone().map_err(|e| e.to_string())?).stderr(stderr.try_clone().map_err(|e| e.to_string())?);
-    super::exec::configure_process_group(&mut cmd);
-    let (status, timed_out, launch_error) = match cmd.spawn() {
-        Ok(mut child) => {
-            let deadline = Instant::now() + Duration::from_secs(config.timeout_seconds.unwrap_or(120));
-            loop {
-                if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? { break (exit.code(), false, None); }
-                if Instant::now() >= deadline {
-                    super::exec::kill_process_tree(&mut child);
-                    child.wait().map_err(|e| e.to_string())?;
-                    break (None, true, None);
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-        }
-        Err(err) => (None, false, Some(err.to_string())),
-    };
-    let mut out = Vec::new();
-    for file in [&mut stdout, &mut stderr] {
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        file.take(64 * 1024).read_to_end(&mut out).map_err(|e| e.to_string())?;
-    }
+    let env = env_pairs(&config.env);
+    let outcome = super::runner::run(&super::runner::RunSpec {
+        launch: super::runner::Launch::Direct { program: &config.program, args: &config.args },
+        cwd: dir,
+        timeout: Duration::from_secs(config.timeout_seconds.unwrap_or(120)),
+        poll_interval: Duration::from_millis(40),
+        stdin: None,
+        stream_limit: 64 * 1024,
+        env_overrides: &env,
+    })?;
+    let mut out = outcome.stdout;
+    out.extend_from_slice(&outcome.stderr);
     let mut text = String::from_utf8_lossy(&out).into_owned();
-    if let Some(err) = launch_error {
+    if let Some(error) = outcome.launch_error {
         if !text.is_empty() { text.push('\n'); }
-        text.push_str(&err);
+        text.push_str(&error);
     }
     let (preview, _) = truncate_utf8_bytes(&text, 2048);
-    Ok((status == Some(0), status, timed_out, preview.to_owned()))
+    Ok((outcome.exit_code == Some(0), outcome.exit_code, outcome.timed_out, preview.to_owned()))
+}
+
+fn env_pairs(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    env.iter().map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
 fn snapshot_dir_name(check: &str) -> String {
@@ -328,11 +317,6 @@ pub(super) fn prepare_detached(
 }
 
 pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValidation, String> {
-    let started = Instant::now();
-    let (mut stdout, mut stderr) = (tempfile::tempfile().map_err(|e| e.to_string())?, tempfile::tempfile().map_err(|e| e.to_string())?);
-    let mut cmd = Command::new(&prep.config.program);
-    cmd.args(&prep.config.args).current_dir(&prep.snapshot).stdin(Stdio::null()).env_remove("OPENAI_API_KEY").envs(&prep.config.env)
-        .stdout(stdout.try_clone().map_err(|e| e.to_string())?).stderr(stderr.try_clone().map_err(|e| e.to_string())?);
     // The snapshot survives between runs, so a declared artifact must be gone
     // before the check starts; otherwise a passing check that writes nothing
     // would be reported with a previous run's bytes.
@@ -341,36 +325,17 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(&path);
     }
-    super::exec::configure_process_group(&mut cmd);
-    let (status, timed_out, launch_error) = match cmd.spawn() {
-        Ok(mut child) => {
-            let deadline = Instant::now() + Duration::from_secs(prep.config.timeout_seconds.unwrap_or(120));
-            loop {
-                if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? { break (exit.code(), false, None); }
-                if Instant::now() >= deadline {
-                    super::exec::kill_process_tree(&mut child);
-                    child.wait().map_err(|e| e.to_string())?;
-                    break (None, true, None);
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-        }
-        Err(err) => (None, false, Some(err.to_string())),
-    };
+    let env = env_pairs(&prep.config.env);
+    let outcome = super::runner::run(&super::runner::RunSpec {
+        launch: super::runner::Launch::Direct { program: &prep.config.program, args: &prep.config.args },
+        cwd: &prep.snapshot,
+        timeout: Duration::from_secs(prep.config.timeout_seconds.unwrap_or(120)),
+        poll_interval: Duration::from_millis(40),
+        stdin: None,
+        stream_limit: 8 * 1024 * 1024,
+        env_overrides: &env,
+    })?;
     let input_revisions_after = prep.config.input_revisions();
-    let mut output_complete = true;
-    let mut read_stream = |file: &mut fs::File| -> Result<Vec<u8>, String> {
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        let mut buf = Vec::new();
-        file.take(8 * 1024 * 1024 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        if buf.len() > 8 * 1024 * 1024 {
-            buf.truncate(8 * 1024 * 1024);
-            output_complete = false;
-        }
-        Ok(buf)
-    };
-    let stdout_bytes = read_stream(&mut stdout)?;
-    let stderr_bytes = read_stream(&mut stderr)?;
     let mut artifact_files = BTreeMap::new();
     for rel in &prep.config.artifacts {
         if let Ok(path) = prep.snapshot.join(rel).canonicalize() {
@@ -380,8 +345,10 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
         }
     }
     Ok(ExecutedValidation {
-        prep, status, timed_out, launch_error, input_revisions_after, stdout_bytes, stderr_bytes, output_complete, artifact_files,
-        elapsed_ms: started.elapsed().as_millis(),
+        prep, status: outcome.exit_code, timed_out: outcome.timed_out, launch_error: outcome.launch_error,
+        input_revisions_after, stdout_bytes: outcome.stdout, stderr_bytes: outcome.stderr,
+        output_complete: !outcome.stdout_clipped && !outcome.stderr_clipped, artifact_files,
+        elapsed_ms: outcome.elapsed_ms,
     })
 }
 

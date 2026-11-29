@@ -592,6 +592,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "ureq",
+ "windows-sys",
 ]
 
 [[package]]

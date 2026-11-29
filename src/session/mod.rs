@@ -7,6 +7,7 @@ mod inbox;
 mod journal;
 mod merge;
 mod rollback;
+mod runner;
 #[cfg(test)]
 mod tests;
 mod tools;

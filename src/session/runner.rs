@@ -1,0 +1,433 @@
+//! Process execution shared by `exec` and `validate`.
+//!
+//! Every child is owned by a [`ChildGuard`] that terminates the whole process
+//! tree when it drops: a job object with `KILL_ON_JOB_CLOSE` on Windows, and a
+//! dedicated process group on Unix. A shell that exits successfully therefore
+//! cannot leave a background grandchild behind.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const SCRUB_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("CI", "true"),
+    ("NO_COLOR", "1"),
+];
+
+pub(super) enum Launch<'a> {
+    Shell(&'a str),
+    Direct { program: &'a Path, args: &'a [String] },
+}
+
+pub(super) struct RunSpec<'a> {
+    pub launch: Launch<'a>,
+    pub cwd: &'a Path,
+    pub timeout: Duration,
+    pub poll_interval: Duration,
+    pub stdin: Option<&'a [u8]>,
+    pub stream_limit: u64,
+    pub env_overrides: &'a [(String, String)],
+}
+
+pub(super) struct RunOutcome {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub launch_error: Option<String>,
+    pub stdout: Vec<u8>,
+    pub stdout_clipped: bool,
+    pub stderr: Vec<u8>,
+    pub stderr_clipped: bool,
+    pub elapsed_ms: u128,
+}
+
+pub(super) fn run(spec: &RunSpec<'_>) -> Result<RunOutcome, String> {
+    let started = Instant::now();
+    let mut stdout_file = tempfile::tempfile().map_err(|e| e.to_string())?;
+    let mut stderr_file = tempfile::tempfile().map_err(|e| e.to_string())?;
+
+    let stdin_cfg = match spec.stdin {
+        Some(input) => {
+            let mut input_file = tempfile::tempfile().map_err(|e| e.to_string())?;
+            input_file.write_all(input).map_err(|e| e.to_string())?;
+            input_file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            Stdio::from(input_file)
+        }
+        None => Stdio::null(),
+    };
+
+    let mut cmd = match spec.launch {
+        Launch::Shell(command) => shell_command(command),
+        Launch::Direct { program, args } => {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd
+        }
+    };
+    cmd.current_dir(spec.cwd)
+        .stdin(stdin_cfg)
+        .stdout(stdout_file.try_clone().map_err(|e| e.to_string())?)
+        .stderr(stderr_file.try_clone().map_err(|e| e.to_string())?);
+    for key in SCRUB_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    for (key, value) in NON_INTERACTIVE_ENV {
+        cmd.env(key, value);
+    }
+    for (key, value) in spec.env_overrides {
+        cmd.env(key, value);
+    }
+
+    let (exit_code, timed_out, launch_error) = match ChildGuard::spawn(cmd) {
+        Ok(mut guard) => {
+            let deadline = Instant::now() + spec.timeout;
+            let outcome = loop {
+                match guard.try_wait() {
+                    Ok(Some(code)) => break (code, false, None),
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(spec.poll_interval),
+                    Ok(None) => break (None, true, None),
+                    Err(err) => return Err(err.to_string()),
+                }
+            };
+            // Kill and reap the whole tree before reading the streams, so no
+            // surviving grandchild can write into them while we copy.
+            drop(guard);
+            outcome
+        }
+        Err(err) => (None, false, Some(err.to_string())),
+    };
+
+    let (stdout, stdout_clipped) = read_stream(&mut stdout_file, spec.stream_limit).map_err(|e| e.to_string())?;
+    let (stderr, stderr_clipped) = read_stream(&mut stderr_file, spec.stream_limit).map_err(|e| e.to_string())?;
+    Ok(RunOutcome {
+        exit_code,
+        timed_out,
+        launch_error,
+        stdout,
+        stdout_clipped,
+        stderr,
+        stderr_clipped,
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
+fn shell_command(command: &str) -> Command {
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/S", "/C"]);
+        cmd.raw_arg(format!("\"{command}\""));
+        cmd
+    }
+}
+
+fn read_stream(file: &mut File, limit: u64) -> io::Result<(Vec<u8>, bool)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    let clipped = bytes.len() > limit as usize;
+    bytes.truncate(limit as usize);
+    Ok((bytes, clipped))
+}
+
+struct ChildGuard {
+    child: Child,
+    exited: bool,
+    #[cfg(windows)]
+    job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl ChildGuard {
+    #[cfg_attr(unix, allow(unused_mut))]
+    fn spawn(mut cmd: Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+            #[cfg(target_os = "linux")]
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn()?;
+            Ok(Self { child, exited: false })
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+            use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+            let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::addr_of!(info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                unsafe { CloseHandle(job) };
+                return Err(err);
+            }
+
+            // A suspended child cannot fork before it joins the job, so the
+            // tree is owned from the first instruction.
+            cmd.creation_flags(CREATE_SUSPENDED);
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    unsafe { CloseHandle(job) };
+                    return Err(err);
+                }
+            };
+            let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) };
+            if assigned == 0 {
+                let err = io::Error::last_os_error();
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe { CloseHandle(job) };
+                return Err(err);
+            }
+            if let Err(err) = resume_process_threads(child.id()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe { CloseHandle(job) };
+                return Err(err);
+            }
+            Ok(Self { child, exited: false, job })
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
+        match self.child.try_wait()? {
+            Some(status) => {
+                self.exited = true;
+                Ok(Some(status.code()))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let pgid = self.child.id() as libc::pid_t;
+            if pgid > 0 {
+                // The shell may have exited long ago; the group still owns any
+                // background children it started.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            }
+            if !self.exited {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            if !self.job.is_null() {
+                // Closing the last handle to the job terminates every process
+                // still in it, including grandchildren.
+                unsafe { CloseHandle(self.job) };
+                self.job = std::ptr::null_mut();
+            }
+            if !self.exited {
+                let _ = self.child.wait();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn resume_process_threads(pid: u32) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    let mut resumed = 0usize;
+    let mut next = unsafe { Thread32First(snapshot, std::ptr::addr_of_mut!(entry)) } != 0;
+    while next {
+        if entry.th32OwnerProcessID == pid {
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if !thread.is_null() {
+                if unsafe { ResumeThread(thread) } != u32::MAX {
+                    resumed += 1;
+                }
+                unsafe { CloseHandle(thread) };
+            }
+        }
+        next = unsafe { Thread32Next(snapshot, std::ptr::addr_of_mut!(entry)) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    if resumed == 0 {
+        return Err(io::Error::other("Failed to resume the suspended child thread"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_up_a_background_grandchild_after_a_clean_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) {
+            "start /B ping -n 30 127.0.0.1 > held.txt & echo done"
+        } else {
+            "sleep 30 > held.txt & echo pid=$!"
+        };
+        let out = run(&RunSpec {
+            launch: Launch::Shell(command),
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+        })
+        .unwrap();
+        assert_eq!(out.launch_error, None);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.timed_out, "a clean exit must not report a timeout");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("done"), "{text}");
+        #[cfg(unix)]
+        {
+            let pid = text
+                .lines()
+                .find_map(|line| line.strip_prefix("pid="))
+                .and_then(|pid| pid.trim().parse::<i32>().ok())
+                .expect("the shell reports the background pid");
+            let mut alive = true;
+            for _ in 0..40 {
+                alive = unsafe { libc::kill(pid, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!alive, "the background grandchild must be dead");
+        }
+        // On Windows the background ping still holds held.txt open; removal
+        // only succeeds once the job object terminated it.
+        let path = dir.path().to_path_buf();
+        dir.close()
+            .unwrap_or_else(|err| panic!("workspace must be removable right after run: {err}"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn timeout_kills_the_tree_and_keeps_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) {
+            "echo before_hang && ping -n 30 127.0.0.1 > nul"
+        } else {
+            "echo before_hang; sleep 30"
+        };
+        let out = run(&RunSpec {
+            launch: Launch::Shell(command),
+            cwd: dir.path(),
+            timeout: Duration::from_millis(600),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+        })
+        .unwrap();
+        assert!(out.timed_out);
+        assert_eq!(out.exit_code, None);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("before_hang"));
+    }
+
+    #[test]
+    fn injects_a_non_interactive_env_and_scrubs_api_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) {
+            "echo CI=%CI% GIT=%GIT_TERMINAL_PROMPT% NC=%NO_COLOR% OVER=%SH_TEST_VAR% KEY=%OPENAI_API_KEY%"
+        } else {
+            "printf 'CI=%s GIT=%s NC=%s OVER=%s KEY=%s' \"$CI\" \"$GIT_TERMINAL_PROMPT\" \"$NO_COLOR\" \"$SH_TEST_VAR\" \"$OPENAI_API_KEY\""
+        };
+        std::env::set_var("OPENAI_API_KEY", "secret");
+        let overrides = vec![("SH_TEST_VAR".to_owned(), "ok".to_owned())];
+        let out = run(&RunSpec {
+            launch: Launch::Shell(command),
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &overrides,
+        })
+        .unwrap();
+        std::env::remove_var("OPENAI_API_KEY");
+        assert_eq!(out.exit_code, Some(0));
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("CI=true"), "{text}");
+        assert!(text.contains("GIT=0"), "{text}");
+        assert!(text.contains("NC=1"), "{text}");
+        assert!(text.contains("OVER=ok"), "{text}");
+        assert!(text.contains("KEY=%") || text.contains("KEY= "), "api key must be scrubbed: {text}");
+    }
+
+    #[test]
+    fn runs_a_quoted_shell_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) {
+            "echo \"hello world\" | findstr \"hello\""
+        } else {
+            "printf '%s\\n' \"hello world\" | grep \"hello\""
+        };
+        let out = run(&RunSpec {
+            launch: Launch::Shell(command),
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+        })
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hello world"));
+    }
+}
