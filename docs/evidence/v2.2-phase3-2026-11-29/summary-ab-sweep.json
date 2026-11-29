@@ -1,0 +1,305 @@
+{
+  "run_date": "2026-11-29",
+  "binary_sha256": "0b2f70e86a6681f225794586e3a7a3b20d5a64a5cf05fb30d15668613081e615",
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "base_url": "http://127.0.0.1:3425/v1",
+  "workers": 4,
+  "pairs_per_run": 20,
+  "shapes": [
+    "bug-hunt-with-logs",
+    "deadend-recovery-long",
+    "multi-module-pipeline",
+    "schema-migration-chain"
+  ],
+  "variants": 5,
+  "note": "Original fields are unchanged from the shipped analyzer; *_incl_notes adds the out-of-band semantic-note turn, which the analyzer reads from handoff.note_usage.",
+  "windows": {
+    "6000": {
+      "runs": [
+        "tmp-v22-ab-6000"
+      ],
+      "n_runs": 1,
+      "arm_a_passed": 20,
+      "arm_b_passed": 20,
+      "arm_a_input_tokens": 858291,
+      "arm_b_input_tokens": 564430,
+      "arm_b_input_tokens_incl_notes": 663577,
+      "pooled_saving_pct": 34.24,
+      "pooled_saving_incl_notes_pct": 22.69,
+      "per_run_saving_incl_notes_pct": [
+        22.69
+      ],
+      "handoffs": 19,
+      "degraded": 1,
+      "note_input_tokens": 99147,
+      "note_cached_input_tokens": 20224,
+      "cache_hit_a_pct": 89.69,
+      "cache_hit_b_pct": 79.46,
+      "peak_a_max": 8103,
+      "peak_b_max": 8745,
+      "mean_wall_a_s": 12.95,
+      "mean_wall_b_s": 25.05,
+      "amnesia_a": 0,
+      "amnesia_b": 0,
+      "regressions_b": 0,
+      "prefix_exact_b": 158,
+      "prefix_pairs_b": 158,
+      "failures": []
+    },
+    "7000": {
+      "runs": [
+        "tmp-v22-ab-7000",
+        "tmp-v22-ab-7000-r2",
+        "tmp-v22-ab-7000-r3",
+        "tmp-v22-ab-7000-r4"
+      ],
+      "n_runs": 4,
+      "arm_a_passed": 80,
+      "arm_b_passed": 80,
+      "arm_a_input_tokens": 3245060,
+      "arm_b_input_tokens": 2165312,
+      "arm_b_input_tokens_incl_notes": 2481656,
+      "pooled_saving_pct": 33.27,
+      "pooled_saving_incl_notes_pct": 23.53,
+      "per_run_saving_incl_notes_pct": [
+        29.2,
+        22.95,
+        24.39,
+        17.18
+      ],
+      "handoffs": 62,
+      "degraded": 0,
+      "note_input_tokens": 316344,
+      "note_cached_input_tokens": 84352,
+      "cache_hit_a_pct": 89.32,
+      "cache_hit_b_pct": 81.47,
+      "peak_a_max": 14052,
+      "peak_b_max": 9238,
+      "mean_wall_a_s": 11.46,
+      "mean_wall_b_s": 12.55,
+      "amnesia_a": 0,
+      "amnesia_b": 0,
+      "regressions_b": 0,
+      "prefix_exact_b": 591,
+      "prefix_pairs_b": 591,
+      "failures": []
+    },
+    "8000": {
+      "runs": [
+        "tmp-v22-ab-8000-r2",
+        "tmp-v22-ab-8000-r3",
+        "tmp-v22-ab-8k"
+      ],
+      "n_runs": 3,
+      "arm_a_passed": 60,
+      "arm_b_passed": 59,
+      "arm_a_input_tokens": 2438535,
+      "arm_b_input_tokens": 1687183,
+      "arm_b_input_tokens_incl_notes": 1921695,
+      "pooled_saving_pct": 30.81,
+      "pooled_saving_incl_notes_pct": 21.19,
+      "per_run_saving_incl_notes_pct": [
+        36.05,
+        13.3,
+        11.67
+      ],
+      "handoffs": 44,
+      "degraded": 0,
+      "note_input_tokens": 234512,
+      "note_cached_input_tokens": 60800,
+      "cache_hit_a_pct": 88.71,
+      "cache_hit_b_pct": 82.72,
+      "peak_a_max": 10343,
+      "peak_b_max": 9569,
+      "mean_wall_a_s": 10.83,
+      "mean_wall_b_s": 11.94,
+      "amnesia_a": 0,
+      "amnesia_b": 0,
+      "regressions_b": 0,
+      "prefix_exact_b": 435,
+      "prefix_pairs_b": 435,
+      "failures": [
+        {
+          "run": "tmp-v22-ab-8000-r3",
+          "case": "v22.multi-module-pipeline.03",
+          "arm_a": [],
+          "arm_b": [
+            "answer_mismatch: got 'All five stages are implemented in order, `legacy_const.py` remains untouched, a'"
+          ]
+        }
+      ]
+    },
+    "10000": {
+      "runs": [
+        "tmp-v22-ab-10000"
+      ],
+      "n_runs": 1,
+      "arm_a_passed": 20,
+      "arm_b_passed": 20,
+      "arm_a_input_tokens": 783913,
+      "arm_b_input_tokens": 733728,
+      "arm_b_input_tokens_incl_notes": 791062,
+      "pooled_saving_pct": 6.4,
+      "pooled_saving_incl_notes_pct": -0.91,
+      "per_run_saving_incl_notes_pct": [
+        -0.91
+      ],
+      "handoffs": 10,
+      "degraded": 0,
+      "note_input_tokens": 57334,
+      "note_cached_input_tokens": 16128,
+      "cache_hit_a_pct": 89.56,
+      "cache_hit_b_pct": 86.42,
+      "peak_a_max": 7284,
+      "peak_b_max": 8716,
+      "mean_wall_a_s": 9.62,
+      "mean_wall_b_s": 17.07,
+      "amnesia_a": 0,
+      "amnesia_b": 0,
+      "regressions_b": 0,
+      "prefix_exact_b": 153,
+      "prefix_pairs_b": 153,
+      "failures": []
+    },
+    "12000": {
+      "runs": [
+        "tmp-v22-ab-12000"
+      ],
+      "n_runs": 1,
+      "arm_a_passed": 20,
+      "arm_b_passed": 20,
+      "arm_a_input_tokens": 726674,
+      "arm_b_input_tokens": 839872,
+      "arm_b_input_tokens_incl_notes": 870599,
+      "pooled_saving_pct": -15.58,
+      "pooled_saving_incl_notes_pct": -19.81,
+      "per_run_saving_incl_notes_pct": [
+        -19.81
+      ],
+      "handoffs": 4,
+      "degraded": 0,
+      "note_input_tokens": 30727,
+      "note_cached_input_tokens": 1280,
+      "cache_hit_a_pct": 88.97,
+      "cache_hit_b_pct": 88.3,
+      "peak_a_max": 8082,
+      "peak_b_max": 9872,
+      "mean_wall_a_s": 12.45,
+      "mean_wall_b_s": 13.79,
+      "amnesia_a": 0,
+      "amnesia_b": 0,
+      "regressions_b": 0,
+      "prefix_exact_b": 152,
+      "prefix_pairs_b": 152,
+      "failures": []
+    }
+  },
+  "per_shape_7000": [
+    {
+      "shape": "bug-hunt-with-logs",
+      "pairs": 20,
+      "arm_a_passed": 20,
+      "arm_b_passed": 20,
+      "arm_a_input_tokens": 704880,
+      "arm_b_input_tokens": 498266,
+      "arm_b_input_tokens_incl_notes": 572088,
+      "saving_incl_notes_pct": 18.84,
+      "handoffs": 13,
+      "peak_a_max": 14052,
+      "peak_b_max": 9238
+    },
+    {
+      "shape": "deadend-recovery-long",
+      "pairs": 20,
+      "arm_a_passed": 20,
+      "arm_b_passed": 20,
+      "arm_a_input_tokens": 266036,
+      "arm_b_input_tokens": 248823,
+      "arm_b_input_tokens_incl_notes": 278987,
+      "saving_incl_notes_pct": -4.87,
+      "handoffs": 6,
+      "peak_a_max": 6288,
+      "peak_b_max": 6150
+    },
+    {
+      "shape": "multi-module-pipeline",
+      "pairs": 20,
+      "arm_a_passed": 20,
+      "arm_b_passed": 20,
+      "arm_a_input_tokens": 1592319,
+      "arm_b_input_tokens": 937748,
+      "arm_b_input_tokens_incl_notes": 1043859,
+      "saving_incl_notes_pct": 34.44,
+      "handoffs": 22,
+      "peak_a_max": 7842,
+      "peak_b_max": 7420
+    },
+    {
+      "shape": "schema-migration-chain",
+      "pairs": 20,
+      "arm_a_passed": 20,
+      "arm_b_passed": 20,
+      "arm_a_input_tokens": 681825,
+      "arm_b_input_tokens": 480475,
+      "arm_b_input_tokens_incl_notes": 586722,
+      "saving_incl_notes_pct": 13.95,
+      "handoffs": 21,
+      "peak_a_max": 7439,
+      "peak_b_max": 6706
+    }
+  ],
+  "per_shape_8000": [
+    {
+      "shape": "bug-hunt-with-logs",
+      "pairs": 15,
+      "arm_a_passed": 15,
+      "arm_b_passed": 15,
+      "arm_a_input_tokens": 504921,
+      "arm_b_input_tokens": 402934,
+      "arm_b_input_tokens_incl_notes": 456901,
+      "saving_incl_notes_pct": 9.51,
+      "handoffs": 8,
+      "peak_a_max": 10343,
+      "peak_b_max": 9569
+    },
+    {
+      "shape": "deadend-recovery-long",
+      "pairs": 15,
+      "arm_a_passed": 15,
+      "arm_b_passed": 15,
+      "arm_a_input_tokens": 207543,
+      "arm_b_input_tokens": 169109,
+      "arm_b_input_tokens_incl_notes": 184249,
+      "saving_incl_notes_pct": 11.22,
+      "handoffs": 3,
+      "peak_a_max": 6249,
+      "peak_b_max": 6261
+    },
+    {
+      "shape": "multi-module-pipeline",
+      "pairs": 15,
+      "arm_a_passed": 15,
+      "arm_b_passed": 14,
+      "arm_a_input_tokens": 1178746,
+      "arm_b_input_tokens": 715840,
+      "arm_b_input_tokens_incl_notes": 797857,
+      "saving_incl_notes_pct": 32.31,
+      "handoffs": 17,
+      "peak_a_max": 7588,
+      "peak_b_max": 6268
+    },
+    {
+      "shape": "schema-migration-chain",
+      "pairs": 15,
+      "arm_a_passed": 15,
+      "arm_b_passed": 15,
+      "arm_a_input_tokens": 547325,
+      "arm_b_input_tokens": 399300,
+      "arm_b_input_tokens_incl_notes": 482688,
+      "saving_incl_notes_pct": 11.81,
+      "handoffs": 16,
+      "peak_a_max": 8138,
+      "peak_b_max": 6706
+    }
+  ]
+}

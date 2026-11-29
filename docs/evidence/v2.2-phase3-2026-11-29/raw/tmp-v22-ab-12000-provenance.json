@@ -1,0 +1,11 @@
+{
+  "base_url": "http://127.0.0.1:3425/v1",
+  "binary": "target\\debug\\source_harness.exe",
+  "binary_sha256": "c1781df5835daa5d20fce44bc806c76d386de524f063b5961366e458d1d76459",
+  "checker_sha256": "cab2db1d27cdb38f977e2da8a5992fee23e28f076c3c446cbb04bab45e4005cf",
+  "context_window_arm_b": 12000,
+  "max_turns": 45,
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "planned_pairs": 20,
+  "smoke": false
+}

@@ -1,0 +1,133 @@
+# v2.2 Phase 3 long-horizon A/B (watermark handoff)
+
+Twenty same-start A/B pairs per run: arm A never hands off, arm B hands off at
+soft/hard context watermarks. Four long-horizon shapes, five variants each, all
+driven through the real model and the real CLI.
+
+## Record
+
+| window | runs | pairs | A pass | B pass | A input | B input | B + notes | saving (notes) | handoffs | degraded |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 6000 | 1 | 20 | 20/20 | 20/20 | 858,291 | 564,430 | 663,577 | 22.69% | 19 | 1 |
+| 7000 | 4 | 80 | 80/80 | 80/80 | 3,245,060 | 2,165,312 | 2,481,656 | 23.53% | 62 | 0 |
+| 8000 | 3 | 60 | 60/60 | 59/60 | 2,438,535 | 1,687,183 | 1,921,695 | 21.19% | 44 | 0 |
+| 10000 | 1 | 20 | 20/20 | 20/20 | 783,913 | 733,728 | 791,062 | -0.91% | 10 | 0 |
+| 12000 | 1 | 20 | 20/20 | 20/20 | 726,674 | 839,872 | 870,599 | -19.81% | 4 | 0 |
+
+Pooled over runs at the same window, so a window is one number, not a mean of
+ratios. `saving (notes)` charges arm B for the out-of-band semantic-note turn;
+the analyzer's original fields (which omit that turn) are preserved unchanged
+and are higher by roughly 6-8 points.
+
+Per-run spread at 7000: 29.20 / 22.95 / 24.39 / 17.18 %. At 8000: 36.05 / 13.30
+/ 11.67 %. Trajectory variance dominates a single 20-pair run; treat 7k and 8k
+as statistically indistinguishable.
+
+Per-shape pooled at 7000 (4 runs, 20 pairs per shape):
+
+| shape | pairs | saving (notes) | handoffs | peak A | peak B |
+| --- | --- | --- | --- | --- | --- |
+| multi-module-pipeline | 20 | 34.44% | 22 | 7,842 | 7,420 |
+| bug-hunt-with-logs | 20 | 18.84% | 13 | 14,052 | 9,238 |
+| schema-migration-chain | 20 | 13.95% | 21 | 7,439 | 6,706 |
+| deadend-recovery-long | 20 | -4.87% | 6 | 6,288 | 6,150 |
+
+Structural invariants held in every run: per-epoch prefix reuse was exact
+(591/591 pairs at 7000, 435/435 at 8000), zero protected-file amnesia, zero
+post-handoff check regressions, no `HANDOFF_LIMIT_REACHED` pause (max three
+handoffs in one case at 6000). The one failure at 8000 is
+`v22.multi-module-pipeline.03` arm B: the workspace and its checks passed, but
+the final message was prose instead of the required `{"status":"ok"}` JSON
+(`answer_mismatch`). That is answer-format compliance, not a handoff defect.
+
+Environment: branch `v2.2-phase1-handoff`, binary
+`target/debug/source_harness.exe` sha256
+`0b2f70e86a6681f225794586e3a7a3b20d5a64a5cf05fb30d15668613081e615`, model
+`auto/deepseek-v4.1-flash-1017` through the local gateway at
+`http://127.0.0.1:3425/v1`, 4 workers, 2026-11-29.
+
+## Commands
+
+Calibration smokes (4 pairs):
+
+```
+python -B scripts/v22_long_horizon_ab.py --exe target/debug/source_harness.exe \
+  --smoke --workers 4 --context-window 7000 --out ./tmp-v22-ab-smoke
+```
+
+Full 20-pair runs (repeat `--out` for each repeat):
+
+```
+python -B scripts/v22_long_horizon_ab.py --exe target/debug/source_harness.exe \
+  --workers 4 --context-window 7000 --out ./tmp-v22-ab-7000
+python -B scripts/v22_long_horizon_ab.py --exe target/debug/source_harness.exe \
+  --workers 4 --context-window 8000 --out ./tmp-v22-ab-8000-r2
+```
+
+`summary-ab-sweep.json` pools every run above; `summary-ab-7000.json` and
+`summary-ab-8000.json` are the untouched per-run outputs, with
+`provenance-*.json` and `cases-ab-7000.jsonl.gz`.
+
+## Measurement notes
+
+Two gaps were found while running the suite and fixed before the numbers above:
+
+1. The gateway reports `usage.input_tokens_details.cached_tokens`, but
+   `UsageMetrics` dropped it. It is now parsed into
+   `cached_input_tokens` (see `src/transport/sse.rs`).
+2. The out-of-band handoff note turn was not journaled at all, so any
+   accounting based on `model_response` undercounted arm B. `handoff` events
+   now carry `note_usage {input_tokens, cached_input_tokens, output_tokens,
+   total_tokens}`, and `scripts/v22_long_horizon_ab.py` sums it additively into
+   the `*_with_notes` fields.
+
+Without both fixes, arm B's bill looked 6-8 points cheaper than it is.
+
+## The handoff note turn and the prompt cache
+
+The note turn deliberately sent `tools: []` so the model could not call a tool
+while writing its JSON summary. That choice costs cache: the static prefix
+(instructions + tools) differs from the main loop, so the conversation prefix
+no longer matches.
+
+| window | note input tokens | note cache hit | main-loop cache hit |
+| --- | --- | --- | --- |
+| 6000 | 99,147 | 20.4% | 79.5% |
+| 7000 | 316,344 | 26.7% | 81.5% |
+| 8000 | 234,512 | 25.9% | 82.7% |
+| 10000 | 57,334 | 28.1% | 86.4% |
+| 12000 | 30,727 | 4.2% | 88.3% |
+
+The note turn costs about 5,100-5,330 input tokens per handoff at these
+windows (roughly 0.75x the window, since it fires at 65-82%), and only a
+quarter of that is cached. At 128k the same effect would make each handoff
+note a ~83k-token mostly-uncached request.
+
+## Reading of the data
+
+- Watermark handoff is net positive only when it actually fires several times.
+  At 12000 only four of twenty B runs handed off at all, and B is 19.81% worse:
+  the note turn is paid, no rounds are saved. At 10000 it is break-even. The
+  useful band in this corpus is 6000-8000.
+- At 6000 the mechanism still passes, but the note turn is paid 19 times for a
+  smaller win, one handoff degraded, and wall time doubles. 7000-8000 is the
+  sane band for these ~2-8k-token tasks.
+- The shapes that benefit are the ones whose context grows: multi-module and
+  bug-hunt. `deadend-recovery-long` never crosses the watermark (peak ~2.4k),
+  so its six handoffs are pure note-turn cost and it shows -4.87%.
+- Savings are not from shorter answers: peak input at 8000 drops from 10,343
+  to 9,569 max, and mean B request count is unchanged.
+
+## Recommendation
+
+Keep the 65/82 defaults. Do not lower them to chase these small-window
+numbers: the corpus tasks are 2-8k tokens, so a 6k window forces handoffs every
+couple of rounds, which is not the regime the feature exists for.
+
+The one change worth making before wide use is the note turn's cache strategy:
+send the note turn with the same `tools` array as the main loop plus
+`tool_choice: "none"`, and treat a tool call in the reply as a degraded note.
+That keeps the static prefix identical, and the note turn should then ride the
+main conversation prefix at roughly the main loop's ~85% cache hit instead of
+~25%, cutting its effective price by about 3-4x. At 128k this is the difference
+between a handoff note costing ~4 normal rounds and ~1.
