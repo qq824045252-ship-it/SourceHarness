@@ -138,5 +138,6 @@ flowchart LR
 
 - 快照同步：103 文件 / 2.2 MB 约 0.6–0.7 s；`target/` 741 MB 不再被哈希或复制。
 - `cargo test` 在新材料化的工作区：冷编译 10 s；共享 `CARGO_TARGET_DIR` 后 5.6 s；缓存热时单次校验 6.6 s（3.8 s 同步 + 2.9 s 构建），此前整树复制 + 冷编译约 8.3–9.2 s。
+- 端到端（真实克隆，`tmp-v21/self4` = `git clone .` 后 checkout `62d4889`，含 49 MB `.git`）：`worker spawn` 建出 worker → agent 在 `src/session/tests.rs` 加 `v21_self_acceptance` → `validate` 返回 PASS → `worker merge --root . --checks <workspace 外>` 返回 `status ok`、`validated_checks ["test"]`、`failed_checks []`、`conflicts []`，主线 `src/session/tests.rs:462` 出现该测试。首轮 validate 快照同步 0.76 s（110 文件，`.git` 与 `target/` 均未进入），`cargo test` 冷构建 11.0 s。
 - 端到端（`tmp-v21/acc2`）：`worker spawn` → worker agent 在 `src/session/tests.rs` 加 `v21_acceptance2` → `validate` 通过 → `worker merge --checks` 返回 `status ok`、`validated_checks ["test"]`、`failed_checks []`，主线包含该测试。
 - 已知偶发：并行编译负载下 `compact_resumes_past_the_old_limit_without_turn_reminders`（`tests/session_recovery.rs:606`）出现过一次失败，单独连跑 4 次、整包连跑 3 次均通过，暂记为待观察的 flaky，未在本轮修改。
