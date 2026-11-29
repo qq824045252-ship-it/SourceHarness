@@ -103,18 +103,49 @@ windows (roughly 0.75x the window, since it fires at 65-82%), and only a
 quarter of that is cached. At 128k the same effect would make each handoff
 note a ~83k-token mostly-uncached request.
 
+## Token savings are not savings on the bill
+
+The headline metric charges every input token the same. But 89% of arm A's
+tokens are cache reads, 81.5% of arm B's main-loop tokens are, and only 26.7%
+of B's note tokens are. If a cache read costs 1/10 of a miss (DeepSeek list
+pricing), effective spend is `input - 0.9 * cached`:
+
+| window | A effective | B effective | delta |
+| --- | --- | --- | --- |
+| 6000 | 165,470 | 241,729 | +46.1% |
+| 7000 | 636,421 | 818,067 | +28.5% |
+| 8000 | 491,633 | 610,901 | +24.3% |
+| 10000 | 152,048 | 205,868 | +35.4% |
+| 12000 | 144,804 | 202,001 | +39.5% |
+
+At these windows the feature reduces tokens and increases billed work. Two
+effects cause it: the note turn is a mostly-uncached full-context request, and
+every epoch restarts the prefix cache, so the fresh epoch pays full price until
+it warms up again. The corpus tasks are too short for the saved context to
+amortise either effect.
+
+The break-even condition scales with the window. At 128k a handoff fires near
+83k tokens: the note turn is worth roughly `0.75 * window` at ~25% cache, about
+64k full-price tokens, while each later round saved is worth about
+`window * (0.11 + 0.89 * 0.1)` = 16.5k. That needs four rounds of post-handoff
+work to break even. With a cache-friendly note turn (~85% hit) the note falls
+to about 19.6k and break-even arrives after roughly one round.
+
 ## Reading of the data
 
-- Watermark handoff is net positive only when it actually fires several times.
-  At 12000 only four handoffs happened across the twenty B cases, and B is 19.81% worse:
-  the note turn is paid, no rounds are saved. At 10000 it is break-even. The
-  useful band in this corpus is 6000-8000.
+- In token counts, watermark handoff pays only when it actually fires several
+  times. At 12000 only four handoffs happened across the twenty B cases, and B
+  is 19.81% worse: the note turn is paid, no rounds are saved. At 10000 it is
+  break-even. The useful band in this corpus is 6000-8000.
 - At 6000 the mechanism still passes, but the note turn is paid 19 times for a
   smaller win, one handoff degraded, and wall time doubles. 7000-8000 is the
   sane band for these ~2-8k-token tasks.
-- The shapes that benefit are the ones whose context grows: multi-module and
-  bug-hunt. `deadend-recovery-long` never crosses the watermark (peak ~2.4k),
-  so its six handoffs are pure note-turn cost and it shows -4.87%.
+- In billed work (`input - 0.9 * cached`) no window is positive; the smallest
+  loss is 24.3% at 8000. The token win is real but it is a win in tokens that
+  were cheap to read, paid for with tokens that are expensive to read.
+- The shapes that token-benefit are the ones whose context grows: multi-module
+  and bug-hunt. `deadend-recovery-long` never crosses the watermark (peak
+  ~2.4k), so its six handoffs are pure note-turn cost and it shows -4.87%.
 - Savings are not from shorter answers: peak input at 8000 drops from 10,343
   to 9,569 max, while mean main-loop requests rise slightly (8.3-8.9 for A,
   8.65-10.0 for B). The extra rounds are consistent with a fresh epoch
@@ -123,9 +154,12 @@ note a ~83k-token mostly-uncached request.
 
 ## Recommendation
 
-Keep the 65/82 defaults. Do not lower them to chase these small-window
-numbers: the corpus tasks are 2-8k tokens, so a 6k window forces handoffs every
-couple of rounds, which is not the regime the feature exists for.
+Keep the 65/82 defaults, but do not cite this run as evidence that handoff saves
+money. On this corpus it saves 21-24% of input tokens and loses 24-46% of
+effective spend. The corpus tasks are 2-8k tokens, so they cannot exercise the
+regime the feature exists for: at 128k a soft handoff replaces a context that
+would have been paid round after round, and the arithmetic above says it breaks
+even after about four rounds.
 
 The one change worth making before wide use is the note turn's cache strategy:
 send the note turn with the same `tools` array as the main loop plus
