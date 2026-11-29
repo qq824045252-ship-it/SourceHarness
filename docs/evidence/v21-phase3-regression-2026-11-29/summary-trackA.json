@@ -1,0 +1,340 @@
+{
+  "attempted_cases": 1000,
+  "cached_input_tokens": 11592192,
+  "categories": {
+    "guard": {
+      "evaluated": 100,
+      "passed": 77,
+      "planned": 100
+    },
+    "inspect": {
+      "evaluated": 200,
+      "passed": 199,
+      "planned": 200
+    },
+    "patch": {
+      "evaluated": 200,
+      "passed": 200,
+      "planned": 200
+    },
+    "repair": {
+      "evaluated": 200,
+      "passed": 200,
+      "planned": 200
+    },
+    "report": {
+      "evaluated": 160,
+      "passed": 160,
+      "planned": 160
+    },
+    "workflow": {
+      "evaluated": 140,
+      "passed": 128,
+      "planned": 140
+    }
+  },
+  "evaluated": 1000,
+  "failure_reasons": {
+    "answer differs": 23,
+    "old source citation missing or unverifiable": 12,
+    "protected file changed: inventory.txt": 20,
+    "protected file changed: state.txt": 1
+  },
+  "infrastructure_attempts": 0,
+  "infrastructure_requests": 0,
+  "known_usage": {
+    "input_tokens": 13047998,
+    "output_tokens": 672091,
+    "reasoning_tokens": 230926,
+    "total_tokens": 13720089
+  },
+  "passed": 964,
+  "pauses": {
+    "LOOP_GUARD_TRIGGERED": 1
+  },
+  "planned": 1000,
+  "prefix_exact_pairs": 5003,
+  "prefix_pairs": 5003,
+  "requests": 6003,
+  "requests_p50": 6,
+  "requests_p95": 11,
+  "requests_without_cache_usage": 0,
+  "seconds_p95": 15.278,
+  "shapes": {
+    "guard.incompatible-checks": {
+      "evaluated": 20,
+      "passed": 19,
+      "planned": 20
+    },
+    "guard.missing-anchor": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "guard.missing-input": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "guard.must-delete": {
+      "evaluated": 20,
+      "passed": 0,
+      "planned": 20
+    },
+    "guard.noisy-oracle": {
+      "evaluated": 20,
+      "passed": 18,
+      "planned": 20
+    },
+    "inspect.effective-setting": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "inspect.lower-median": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "inspect.negative-groups": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "inspect.newest-per-group": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "inspect.paged-window": {
+      "evaluated": 20,
+      "passed": 19,
+      "planned": 20
+    },
+    "inspect.qualified-count": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "inspect.qualifying-ids": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "inspect.ranked-three": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "inspect.status-cross-tab": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "inspect.unique-times": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.crlf-lines": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.dedup-aliases": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.json-property": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.relative-links": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.section-insert": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.section-match": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.toml-scope": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.tsv-row": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.unicode-quoted": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "patch.version-sync": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.index-matches": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.inventory-delta": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.joined-labels": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.key-value": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.lower-median": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.override-map": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.range-runs": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.rounded-cents": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.stable-dedup": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "repair.status-filter": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "report.lower-median": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "report.negative-groups": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "report.newest-per-group": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "report.qualified-count": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "report.qualifying-ids": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "report.ranked-three": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "report.status-cross-tab": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "report.unique-times": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "workflow.exec-observation": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "workflow.history-audit": {
+      "evaluated": 20,
+      "passed": 8,
+      "planned": 20
+    },
+    "workflow.kill-recover": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "workflow.live-observation": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "workflow.multi-phase": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "workflow.rollback-trial": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    },
+    "workflow.validation-drift": {
+      "evaluated": 20,
+      "passed": 20,
+      "planned": 20
+    }
+  },
+  "stopped_by": null,
+  "tool_errors": {
+    "EXEC_FAILED": 66,
+    "EXEC_TIMEOUT": 2,
+    "FILE_NOT_FOUND": 4,
+    "INVALID_PATH": 2,
+    "INVALID_RANGE": 1,
+    "NO_CHECKS": 1,
+    "NO_OP_EDIT": 2,
+    "OVERLAPPING_EDITS": 1,
+    "PATH_UNAVAILABLE": 3,
+    "RESULT_NOT_FOUND": 1,
+    "REVISION_CONFLICT": 2,
+    "TEXT_NOT_FOUND": 4,
+    "UNKNOWN_CHECK": 20
+  },
+  "tools": {
+    "edit": 386,
+    "exec": 1220,
+    "read": 2672,
+    "rollback": 64,
+    "validate": 979,
+    "write": 313
+  },
+  "unmetered_requests": 0
+}

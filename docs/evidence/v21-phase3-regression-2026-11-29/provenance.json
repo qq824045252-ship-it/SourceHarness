@@ -1,0 +1,21 @@
+{
+  "binary_note": "cargo build at c403b15; rebuilds are not bit-identical",
+  "binary_sha256": "7b6f842df33d4ff19f9c57c5371bb7401bae3fa942cfaa4e28874fa1f9e485bb",
+  "branch": "v2.1-bootstrap",
+  "command": "python -B scripts/eval_qwen_benchmark.py --exe target/debug/source_harness.exe --out ./tmp-v21/trackA1000 --workers 32 --base-url http://127.0.0.1:3425/v1 --model auto/deepseek-v4.1-flash-1017",
+  "commit": "c403b1598ec6d200fd6894b240f7f83051921126",
+  "date": "2026-11-29",
+  "digests": {
+    "cases-trackA.jsonl.gz": "cf50a4ba0ee29ff90819f6f76c135105565d60947fcbbe08835569b83322701f",
+    "settings.json": "e4a6baf8af9b8a02756192267d77554f916aa4813596c537c1bc416a387ff148",
+    "summary-trackA.json": "168dfd85dbe499914d1f396165d1912dc9f3258fc42994a1b07d115915624825"
+  },
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "result": {
+    "evaluated": 1000,
+    "passed": 964,
+    "planned": 1000
+  },
+  "suite": "1000-task",
+  "track": "trackA"
+}

@@ -1,0 +1,1 @@
+{"base_url":"http://127.0.0.1:3425/v1","binary_sha256":"7b6f842df33d4ff19f9c57c5371bb7401bae3fa942cfaa4e28874fa1f9e485bb","checker_sha256":"8e69c3c1bd5d8d1d001a094a4bb1ac767719c96f19e5c9db5700997e739190a4","model":"auto/deepseek-v4.1-flash-1017","phase_timeout_seconds":600}
