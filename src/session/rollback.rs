@@ -145,8 +145,8 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     let plan = if let Some(saved) = existing_intent { saved } else {
         let (entry_seq, target, original, scan_start) = match args.to_event {
             Some(seq) => {
-                let Some(ev) = journal.events.iter().find(|e| e.run == run && e.seq == seq && is_state_event(&e.kind)) else {
-                    return Ok(rejected("INVALID_ARGUMENT", "to_event must reference a user, edit_receipt, changeset_receipt, exec_receipt, validation_receipt, or rollback_receipt event in the current run."));
+                let Some(ev) = journal.events.iter().find(|e| e.seq == seq && is_state_event(&e.kind)) else {
+                    return Ok(rejected("INVALID_ARGUMENT", "to_event must reference a user, edit_receipt, changeset_receipt, exec_receipt, validation_receipt, or rollback_receipt event in this session."));
                 };
                 let before_event = matches!(ev.kind.as_str(), "exec_receipt" | "edit_receipt" | "changeset_receipt");
                 let (eff_seq, manifest) = reconstruct_manifest_at(&journal.events, journal.dir(), seq, before_event)?;
@@ -172,13 +172,32 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
                     expected.insert(path.to_owned(), event.data["revision"].as_str().ok_or("Edit receipt has no revision")?.to_owned());
                     touched.insert(path.to_owned());
                 }
-                "exec_receipt" => {
-                    let (Some(bh), Some(ah)) = (event.data["before_workspace_revision"].as_str(), event.data["workspace_revision"].as_str()) else { continue };
-                    if bh == ah { continue; }
-                    let (bm, am) = (load_manifest(journal, bh)?, load_manifest(journal, ah)?);
-                    for path in bm.keys().chain(am.keys()).filter(|p| bm.get(*p) != am.get(*p)).cloned().collect::<BTreeSet<_>>() {
-                        if path_filter.as_ref().is_none_or(|f| f.contains(&path)) && bm.get(&path) != expected.get(&path) { return Ok(conflict(Some(&path))); }
-                        match am.get(&path) { Some(r) => { expected.insert(path.clone(), r.clone()); } None => { expected.remove(&path); } }
+                "exec_receipt" | "merge_receipt" => {
+                    let Some(ah) = event.data["workspace_revision"].as_str() else { continue };
+                    let after = load_manifest(journal, ah)?;
+                    // A merge receipt records only the result, so there is no known-before state
+                    // to compare against; take the merge as authoritative for the touched files.
+                    let known_before = event.data["before_workspace_revision"].as_str()
+                        .filter(|bh| *bh != ah)
+                        .map(|bh| load_manifest(journal, bh))
+                        .transpose()?;
+                    let before = known_before.clone().unwrap_or_else(|| expected.clone());
+                    for path in before.keys().chain(after.keys()).filter(|p| before.get(*p) != after.get(*p)).cloned().collect::<BTreeSet<_>>() {
+                        if known_before.is_some() && path_filter.as_ref().is_none_or(|f| f.contains(&path))
+                            && before.get(&path) != expected.get(&path) { return Ok(conflict(Some(&path))); }
+                        match after.get(&path) { Some(r) => { expected.insert(path.clone(), r.clone()); } None => { expected.remove(&path); } }
+                        touched.insert(path);
+                    }
+                }
+                "user" => {
+                    let Some(start) = event.data["workspace_revision_at_start"].as_str() else { continue };
+                    let recorded = load_manifest(journal, start)?;
+                    for path in recorded.keys().chain(expected.keys()).filter(|p| recorded.get(*p) != expected.get(*p)).cloned().collect::<BTreeSet<_>>() {
+                        if path_filter.as_ref().is_none_or(|f| f.contains(&path)) { return Ok(conflict(Some(&path))); }
+                    }
+                    for path in recorded.keys().chain(expected.keys()).cloned().collect::<BTreeSet<_>>() {
+                        if recorded.get(&path) == expected.get(&path) { continue; }
+                        match recorded.get(&path) { Some(r) => { expected.insert(path.clone(), r.clone()); } None => { expected.remove(&path); } }
                         touched.insert(path);
                     }
                 }

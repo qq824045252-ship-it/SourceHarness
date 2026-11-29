@@ -40,7 +40,7 @@ pub(super) fn definitions() -> Vec<Value> {
             json!({"path":text,"content":text}), &["path","content"]),
         definition("validate", "Run a configured external check against the current workspace snapshot (only when checks are configured). Omit check when only one is configured.",
             json!({"check":text}), &[]),
-        definition("rollback", "Undo this run's edits/exec changes back to the latest passing validate or run start (or optional to_event). Optional paths restricts rollback to specific files; dry_run=true previews diffs without modifying files.",
+        definition("rollback", "Undo edits and exec changes recorded in this session, including earlier runs, back to the latest passing validate or run start (or optional to_event). Optional paths restricts rollback to specific files; dry_run=true previews diffs without modifying files.",
             json!({"paths":{"type":"array","items":text,"minItems":1},"to_event":line,"dry_run":{"type":"boolean"}}), &[]),
     ];
     for tool in &mut definitions {

@@ -1,0 +1,60 @@
+{
+  "evaluated": 15,
+  "failures": [
+    {
+      "case": "g3.timeline.02",
+      "why": [
+        "b.py: missing 'BDEFAULT = \"final\"'\nconfig.json: version is 3, expected 2"
+      ]
+    }
+  ],
+  "fork_token_delta_mean_pct": null,
+  "groups": {
+    "guard": {
+      "evaluated": 0,
+      "passed": 0,
+      "planned": 4,
+      "rate": null
+    },
+    "parallel-3": {
+      "evaluated": 4,
+      "passed": 4,
+      "planned": 4,
+      "rate": 1.0
+    },
+    "pollution": {
+      "evaluated": 0,
+      "passed": 0,
+      "planned": 6,
+      "rate": null
+    },
+    "same-line": {
+      "evaluated": 2,
+      "passed": 2,
+      "planned": 2,
+      "rate": 1.0
+    },
+    "timeline": {
+      "evaluated": 5,
+      "passed": 4,
+      "planned": 5,
+      "rate": 0.8
+    },
+    "write-skew": {
+      "evaluated": 4,
+      "passed": 4,
+      "planned": 4,
+      "rate": 1.0
+    }
+  },
+  "passed": 14,
+  "planned": 25,
+  "seconds": 138.9,
+  "settings": {
+    "base_url": "http://127.0.0.1:3425/v1",
+    "binary_sha256": "c056e7b0195128291fd8fb12e57d3c852b21cac3007c95d4e2c0d942d7b132cd",
+    "model": "auto/deepseek-v4.1-flash-1017"
+  },
+  "wall_speedup_mean": 2.31,
+  "wall_speedup_min": 1.72
+}

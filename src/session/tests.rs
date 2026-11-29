@@ -262,6 +262,60 @@ fn atomic_multi_file_edit_preflight_and_arbitrary_event_rollback() {
 }
 
 #[test]
+fn rollback_to_an_event_recorded_by_an_earlier_run_restores_that_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "a=1\n").unwrap();
+    fs::write(root.path().join("b.txt"), "b=1\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/tx")).unwrap();
+    let start = super::validation::save_workspace(&ctx, &journal).unwrap();
+    journal.append(1, "user", json!({"text":"run one","workspace_revision_at_start":start})).unwrap();
+    let first = compact::modify(&ctx, &mut journal, 1, "1.1.1", "edit", &json!({
+        "files": [
+            {"path": "a.txt", "changes": [{"old_text": "a=1", "new_text": "a=2"}]},
+            {"path": "b.txt", "changes": [{"old_text": "b=1", "new_text": "b=2"}]}
+        ]
+    })).unwrap();
+    assert_eq!(first["status"], "ok", "{first}");
+    let step_one = super::validation::save_workspace(&ctx, &journal).unwrap();
+    journal.append(1, "validation_receipt", json!({
+        "passed": true, "workspace_changed_during_check": false, "workspace_revision": step_one
+    })).unwrap();
+    let step_one_seq = journal.events.iter().rev().find(|e| e.kind == "validation_receipt").unwrap().seq;
+
+    let second_start = super::validation::save_workspace(&ctx, &journal).unwrap();
+    journal.append(2, "user", json!({"text":"run two","workspace_revision_at_start":second_start})).unwrap();
+    let second = compact::modify(&ctx, &mut journal, 2, "2.1.1", "edit", &json!({
+        "path": "b.txt", "changes": [{"old_text": "b=2", "new_text": "b=3"}]
+    })).unwrap();
+    assert_eq!(second["status"], "ok", "{second}");
+
+    // A new run can name a receipt from run one and get that old checkpoint back.
+    let back = super::rollback::run(&ctx, &mut journal, 3, "3.1.1", &json!({"to_event": step_one_seq})).unwrap();
+    assert_eq!(back["status"], "ok", "{back}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=2\n");
+    assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "b=2\n");
+}
+
+#[test]
+fn merge_lock_waits_for_a_short_concurrent_holder_and_reports_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(".sourceharness/workspace.lock");
+    let holder = super::merge::lock_workspace(&path, std::time::Duration::from_secs(2)).unwrap();
+    let busy = super::merge::lock_workspace(&path, std::time::Duration::from_millis(80));
+    assert!(busy.as_ref().err().is_some_and(|e| e.contains("MERGE_BUSY")), "{busy:?}");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(holder);
+    });
+    let started = std::time::Instant::now();
+    let taken = super::merge::lock_workspace(&path, std::time::Duration::from_secs(3)).unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(100), "{:?}", started.elapsed());
+    drop(taken);
+    release.join().unwrap();
+}
+
+#[test]
 fn multi_worker_concurrent_merge_write_skew_and_text_conflict() {
     let main_tmp = tempfile::tempdir().unwrap();
     let main_root = main_tmp.path();

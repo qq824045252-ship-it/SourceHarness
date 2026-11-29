@@ -84,3 +84,31 @@ python -B scripts/eval_live_concurrency_timeline.py \
 `summary.json`, `cases.jsonl.gz` (one row per case, sorted by `case`),
 `settings.json`, `provenance.json` (commit, binary digest, corpus and summary
 digests). Per-case worktrees are not committed.
+
+## v2.1 fixes and recheck
+
+Two kernel changes, both driven by the run above:
+
+- `rollback(to_event=…)` accepts an event from an earlier run. The replay that
+  reconciles the workspace now also accounts for each later run's starting
+  manifest (`user`) and for `merge_receipt` results, so a cross-run target is
+  checked for drift instead of being rejected outright.
+- `merge_worker` waits up to 5 s (25 ms polls) for `workspace.lock` and then
+  returns `MERGE_BUSY`, instead of failing on the first `try_lock`.
+
+Recheck of groups 1 and 3 with the rebuilt binary (15 cases, 139 s):
+
+| Metric | Before | After |
+| --- | --- | --- |
+| lock rejections in group 1 | 17 | 0 |
+| group 1 passed | 10/10 | 10/10 |
+| `rollback_effective` | 0/5 | 5/5 |
+| group 3 passed | 5/5 | 4/5 |
+
+`g3.timeline.02` is the outlier: now that rollback works, the model made 5
+history reads and 5 rollback calls in one run, thrashing between targets, and
+left the workspace failing step 3. The capability landed; one sample over-used
+it. Rollback loops are worth watching in later runs.
+
+The binary for the recheck has sha256 `c056e7b0…`; the first run's binary was
+`75522c68…`. `recheck/` holds the same artifacts as the parent directory.
