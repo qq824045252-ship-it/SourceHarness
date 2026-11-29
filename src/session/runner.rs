@@ -314,7 +314,7 @@ mod tests {
         let command = if cfg!(windows) {
             "start /B ping -n 30 127.0.0.1 > held.txt & echo done"
         } else {
-            "sleep 30 > held.txt & echo pid=$!"
+            "sleep 30 > held.txt & echo pid=$!; echo done"
         };
         let out = run(&RunSpec {
             launch: Launch::Shell(command),

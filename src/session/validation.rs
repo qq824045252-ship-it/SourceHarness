@@ -257,6 +257,32 @@ fn modified_ns(path: &Path) -> Option<u64> {
     fs::metadata(path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos() as u64)
 }
 
+/// A rewrite can land inside the same filesystem timestamp tick as the recorded one and keep the
+/// same length, leaving both stamps equal. Records still that fresh are confirmed by content.
+const RACY_WINDOW_NS: u64 = 2_000_000_000;
+
+fn snapshot_file_is_intact(dest: &Path, prev: &SnapshotFile) -> bool {
+    let Ok(meta) = fs::metadata(dest) else { return false };
+    if !meta.is_file() || meta.len() != prev.len || modified_ns(dest) != prev.modified {
+        return false;
+    }
+    let recent = match prev.modified {
+        None => true,
+        Some(stamp) => now_ns().saturating_sub(stamp) < RACY_WINDOW_NS,
+    };
+    if !recent {
+        return true;
+    }
+    fs::read(dest).map(|bytes| revision(&bytes) == prev.hash).unwrap_or(false)
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
 fn write_snapshot_record(record: &Path, entries: &BTreeMap<String, SnapshotFile>) -> Result<(), String> {
     let parent = record.parent().ok_or("Missing snapshot record parent")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
@@ -295,10 +321,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
     for (name, hash) in &entries {
         let dest = dir.join(name);
         let intact = match previous.get(name) {
-            Some(prev) if &prev.hash == hash && dest.is_file() => {
-                let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
-                meta.len() == prev.len && modified_ns(&dest) == prev.modified
-            }
+            Some(prev) if &prev.hash == hash => snapshot_file_is_intact(&dest, prev),
             _ => false,
         };
         if !intact {

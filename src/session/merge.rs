@@ -1,4 +1,4 @@
-use super::journal::{atomic_write_durable, put_blob, revision, Journal};
+use super::journal::{atomic_write_durable, put_blob, revision, sync_dir, Journal};
 use super::rollback::Manifest;
 use super::validation::{run_check_in_dir, Commands};
 use super::{session_path, tools};
@@ -438,32 +438,69 @@ fn apply_manifest_diff(
     fallback_blobs: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let mut changed_paths = Vec::new();
+    let mut applied: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     for path in all_paths {
         let (cur, next) = (current_manifest.get(path), target_manifest.get(path));
         if cur == next { continue; }
         if !tools::permitted(Path::new(path)) {
+            restore_applied(&applied);
             return Err(format!("Unsafe merge path: {path}"));
         }
         let target = dest_root.join(path);
-        match next {
-            Some(nh) => {
-                let parent = target.parent().ok_or("Missing merge target parent")?;
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                let bytes = read_blob_from(primary_blobs, fallback_blobs, nh)?;
-                let mut temp = tempfile::Builder::new().prefix(".sourceharness-write-").tempfile_in(parent).map_err(|e| e.to_string())?;
-                temp.write_all(&bytes).map_err(|e| e.to_string())?;
-                temp.as_file().sync_all().map_err(|e| e.to_string())?;
-                temp.persist(&target).map_err(|e| e.error.to_string())?;
+        let before = match fs::read(&target) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                restore_applied(&applied);
+                return Err(err.to_string());
             }
-            None => {
-                if target.is_file() {
-                    fs::remove_file(&target).map_err(|e| e.to_string())?;
-                }
-            }
+        };
+        let write = match next {
+            Some(hash) => read_blob_from(primary_blobs, fallback_blobs, hash)
+                .and_then(|bytes| replace_file(&target, &bytes)),
+            None => remove_file(&target),
+        };
+        if let Err(err) = write {
+            restore_applied(&applied);
+            return Err(err);
         }
+        applied.push((target, before));
         changed_paths.push(path.clone());
     }
     Ok(changed_paths)
+}
+
+/// Replace one merge target with a single rename so a crash never exposes a half-written file.
+fn replace_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().ok_or("Missing merge target parent")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".sourceharness-write-")
+        .tempfile_in(parent)
+        .map_err(|e| e.to_string())?;
+    temp.write_all(bytes).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(target).map_err(|e| e.error.to_string())?;
+    let _ = sync_dir(parent);
+    Ok(())
+}
+
+fn remove_file(target: &Path) -> Result<(), String> {
+    if !target.is_file() { return Ok(()); }
+    fs::remove_file(target).map_err(|e| e.to_string())?;
+    if let Some(parent) = target.parent() { let _ = sync_dir(parent); }
+    Ok(())
+}
+
+/// Put every file this merge already changed back, newest first, so a failed fan-in leaves the
+/// mainline exactly as it was instead of half merged.
+fn restore_applied(applied: &[(PathBuf, Option<Vec<u8>>)]) {
+    for (target, before) in applied.iter().rev() {
+        let _ = match before {
+            Some(bytes) => replace_file(target, bytes),
+            None => remove_file(target),
+        };
+    }
 }
 
 pub fn rebase_worker(main_root: &Path, worker_dir: &Path) -> Result<RebaseReport, String> {
@@ -543,4 +580,41 @@ pub fn rebase_worker(main_root: &Path, worker_dir: &Path) -> Result<RebaseReport
         updated_paths,
         conflicts: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_manifest_diff_restores_every_file_it_already_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let blobs = root.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let old = revision(b"old-a");
+        let next_a = revision(b"new-a");
+        fs::write(blobs.join(&next_a), b"new-a").unwrap();
+        fs::write(blobs.join(revision(b"new-b")), b"new-b").unwrap();
+        fs::write(root.join("a.txt"), b"old-a").unwrap();
+        // A directory where the second file should be makes the replace fail after a.txt moved.
+        fs::create_dir_all(root.join("b.txt")).unwrap();
+        let current: Manifest = [
+            ("a.txt".to_owned(), old),
+            ("b.txt".to_owned(), "0".repeat(64)),
+        ]
+        .into_iter()
+        .collect();
+        let target: Manifest = [
+            ("a.txt".to_owned(), next_a),
+            ("b.txt".to_owned(), revision(b"new-b")),
+        ]
+        .into_iter()
+        .collect();
+        let paths: BTreeSet<String> = ["a.txt".to_owned(), "b.txt".to_owned()].into_iter().collect();
+        let error = apply_manifest_diff(root, &paths, &current, &target, &blobs, None).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"old-a");
+        assert!(root.join("b.txt").is_dir());
+    }
 }
