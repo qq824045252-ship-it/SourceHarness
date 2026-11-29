@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::mpsc;
 
-use source_harness::session::{self, Commands, Options, Session};
+use source_harness::session::{self, Commands, EventSink, JsonlObserver, Options, OrchestratePlan, Session};
 use source_harness::transport::{GatewayConfig, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 
 fn main() {
@@ -36,16 +36,36 @@ fn run_cli() -> Result<(), String> {
     };
     match cmd {
         "agent" => {
-            let (_, _, mut session) = open_session(&args[1..], false)?;
+            let (_, name, mut session) = open_session(&args[1..], false)?;
             let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
             let prompt = parse_flag(&args[1..], "--prompt")?;
             let resume = args[1..].iter().any(|a| a == "--resume");
             let cont = args[1..].iter().any(|a| a == "--continue");
+            let sink = parse_events_sink(&args[1..])?;
             if (resume && (cont || prompt.is_some())) || (!resume && !cont && prompt.is_none()) {
                 return Err("Supply --prompt, --resume, or --continue with an optional --prompt correction.".to_owned());
             }
-            let client = ResponsesClient::new(cfg);
-            let out = if cont { session.continue_pending(&client, prompt.as_deref())? } else { session.run(&client, prompt.as_deref())? };
+            let client = ResponsesClient::new(cfg.clone());
+            let started = std::time::Instant::now();
+            let res = if let Some(sink) = sink {
+                let mut obs = JsonlObserver::new(sink, None);
+                obs.emit_run_start(&name, &cfg.model, cfg.context_window);
+                let r = if cont {
+                    session.continue_pending_observed(&client, prompt.as_deref(), &mut obs)
+                } else {
+                    session.run_observed(&client, prompt.as_deref(), &mut obs, &mut || None)
+                };
+                match &r {
+                    Ok(_) => obs.emit_run_end("ok", None, started.elapsed().as_millis()),
+                    Err(e) => obs.emit_run_end("error", Some(e), started.elapsed().as_millis()),
+                }
+                r
+            } else if cont {
+                session.continue_pending(&client, prompt.as_deref())
+            } else {
+                session.run(&client, prompt.as_deref())
+            };
+            let out = res?;
             println!("{out}");
             Ok(())
         }
@@ -93,6 +113,31 @@ fn run_cli() -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
             Ok(())
         }
+        "orchestrate" => {
+            let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+            let plan_arg = parse_flag(&args[1..], "--plan")?.ok_or("Missing --plan <file | ->")?;
+            let raw_plan = if plan_arg == "-" {
+                let mut buf = String::new();
+                io::Read::read_to_string(&mut io::stdin(), &mut buf).map_err(|e| e.to_string())?;
+                buf
+            } else {
+                std::fs::read_to_string(&plan_arg).map_err(|e| format!("Failed to read plan `{plan_arg}`: {e}"))?
+            };
+            let plan = OrchestratePlan::from_json_str(&raw_plan)?;
+            let commands = match parse_flag(&args[1..], "--checks")? {
+                Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
+                None => Commands::default(),
+            };
+            let main_sess = parse_flag(&args[1..], "--session")?;
+            let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
+            let sink = parse_events_sink(&args[1..])?;
+            let report = session::orchestrate(&root, &plan, &commands, main_sess.as_deref(), &cfg, sink)?;
+            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            if report.status != "ok" {
+                return Err(format!("Orchestrate finished with status `{}`.", report.status));
+            }
+            Ok(())
+        }
         "worker" => match args.get(1).map(String::as_str) {
             Some("spawn") => {
                 let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
@@ -137,6 +182,17 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         other => Err(format!("Unknown subcommand: {other}")),
+    }
+}
+
+fn parse_events_sink(args: &[String]) -> Result<Option<EventSink>, String> {
+    let mode = parse_flag(args, "--events")?;
+    let log_path = parse_flag(args, "--event-log")?;
+    match (mode.as_deref(), log_path.as_deref()) {
+        (None, None) => Ok(None),
+        (Some("jsonl"), None) => Ok(Some(EventSink::stderr())),
+        (Some("jsonl") | None, Some(path)) => Ok(Some(EventSink::file(Path::new(path))?)),
+        (Some(other), _) => Err(format!("Unsupported --events format `{other}`. Use `jsonl`.")),
     }
 }
 
@@ -285,7 +341,8 @@ impl RunObserver for StreamingTerminalObserver {
 fn print_usage() {
     println!(
         "Usage:\n  \
-         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>]\n  \
+         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>]\n  \
+         source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>]\n  \
          source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>]\n  \
          source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq>]\n  \
          source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>\n  \

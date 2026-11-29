@@ -198,6 +198,51 @@ pub fn spawn_worker(main_root: &Path, worker_name: &str, worker_dir: &Path) -> R
     Ok(info)
 }
 
+/// Keep only the failures the candidate introduces. A check that already fails
+/// on the mainline is the mainline's problem, not this merge's.
+fn only_new_failures(failed: Vec<FailedCheck>, head_failed: &[FailedCheck]) -> Vec<FailedCheck> {
+    let existing: BTreeSet<&str> = head_failed.iter().map(|f| f.check.as_str()).collect();
+    failed.into_iter().filter(|f| !existing.contains(f.check.as_str())).collect()
+}
+
+/// Run every configured check against a materialized manifest. Staging lives
+/// under `.sourceharness` so checks never observe a half-written mainline.
+fn run_checks_in_manifest(
+    main_root: &Path,
+    blobs: &Path,
+    fallback: Option<&Path>,
+    manifest: &Manifest,
+    commands: &Commands,
+) -> Result<(Vec<String>, Vec<FailedCheck>), String> {
+    let staging = tempfile::Builder::new()
+        .prefix("merge-")
+        .tempdir_in(main_root.join(".sourceharness"))
+        .map_err(|e| e.to_string())?;
+    materialize_manifest(staging.path(), manifest, blobs, fallback)?;
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = commands.0.iter().map(|(name, cfg)| {
+            let name = name.clone();
+            let staging_path = staging.path();
+            (name, scope.spawn(move || run_check_in_dir(staging_path, cfg)))
+        }).collect();
+        handles.into_iter().map(|(name, h)| {
+            let res = h.join().unwrap_or_else(|_| Err("Merge validation thread panicked".to_owned()));
+            (name, res)
+        }).collect()
+    });
+    let mut validated = Vec::new();
+    let mut failed = Vec::new();
+    for (name, outcome) in results {
+        let (passed, exit_code, timed_out, preview) = outcome?;
+        if passed {
+            validated.push(name);
+        } else {
+            failed.push(FailedCheck { check: name, exit_code, timed_out, preview });
+        }
+    }
+    Ok((validated, failed))
+}
+
 pub fn merge_worker(
     main_root: &Path,
     worker_dir: &Path,
@@ -263,31 +308,31 @@ pub fn merge_worker(
         });
     }
 
-    let mut validated_checks = Vec::new();
-    let mut failed_checks = Vec::new();
-    if !commands.0.is_empty() {
-        let staging = tempfile::Builder::new().prefix("merge-").tempdir_in(main_ctx.root().join(".sourceharness")).map_err(|e| e.to_string())?;
-        materialize_manifest(staging.path(), &merged_manifest, &main_blobs, Some(&worker_blobs))?;
-        let results: Vec<_> = std::thread::scope(|scope| {
-            let handles: Vec<_> = commands.0.iter().map(|(name, cfg)| {
-                let name = name.clone();
-                let staging_path = staging.path();
-                (name, scope.spawn(move || run_check_in_dir(staging_path, cfg)))
-            }).collect();
-            handles.into_iter().map(|(name, h)| {
-                let res = h.join().unwrap_or_else(|_| Err("Merge validation thread panicked".to_owned()));
-                (name, res)
-            }).collect()
-        });
-        for (name, outcome) in results {
-            let (passed, exit_code, timed_out, preview) = outcome?;
-            if passed {
-                validated_checks.push(name);
-            } else {
-                failed_checks.push(FailedCheck { check: name, exit_code, timed_out, preview });
-            }
+    let (validated_checks, _) = if commands.0.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let (validated, mut failed) = run_checks_in_manifest(
+            main_ctx.root(),
+            &main_blobs,
+            Some(&worker_blobs),
+            &merged_manifest,
+            commands,
+        )?;
+        if !failed.is_empty() {
+            // A merge may only be rejected for failures it introduces. The
+            // mainline can already be red because a peer worker has not merged
+            // yet (fan-in checks); charging that to this worker would spend its
+            // repair rounds on work it cannot do from its own workspace.
+            let (_, head_failed) = run_checks_in_manifest(
+                main_ctx.root(),
+                &main_blobs,
+                None,
+                &head_manifest,
+                commands,
+            )?;
+            failed = only_new_failures(failed, &head_failed);
         }
-        if !failed_checks.is_empty() {
+        if !failed.is_empty() {
             return Ok(MergeReport {
                 status: "validation_failed".to_owned(),
                 code: Some("MERGE_VALIDATION_FAILED".to_owned()),
@@ -298,11 +343,12 @@ pub fn merge_worker(
                 worker_changed_paths,
                 changed_paths: Vec::new(),
                 conflicts: Vec::new(),
-                validated_checks,
-                failed_checks,
+                validated_checks: validated,
+                failed_checks: failed,
             });
         }
-    }
+        (validated, failed)
+    };
 
     // Phase C: take the lock again and apply only if the head is still the one
     // this merge was computed against; otherwise the caller rebases and retries.
@@ -585,6 +631,24 @@ pub fn rebase_worker(main_root: &Path, worker_dir: &Path) -> Result<RebaseReport
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merge_is_only_rejected_for_failures_it_introduces() {
+        let failure = |check: &str| FailedCheck {
+            check: check.to_owned(),
+            exit_code: Some(1),
+            timed_out: false,
+            preview: String::new(),
+        };
+        // Peer fan-in check already red on the mainline: not this worker's fault.
+        let kept = only_new_failures(vec![failure("fan_in"), failure("quota")], &[failure("fan_in")]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].check, "quota");
+        // Nothing new: the merge is accepted even though the check is red.
+        assert!(only_new_failures(vec![failure("fan_in")], &[failure("fan_in")]).is_empty());
+        // A green mainline blames every new failure.
+        assert_eq!(only_new_failures(vec![failure("quota")], &[]).len(), 1);
+    }
 
     #[test]
     fn a_failed_manifest_diff_restores_every_file_it_already_replaced() {

@@ -1,5 +1,6 @@
 mod branch;
 mod compact;
+mod events_out;
 mod exec;
 mod guard;
 mod handoff;
@@ -7,6 +8,7 @@ mod ignore;
 mod inbox;
 mod journal;
 mod merge;
+mod orchestrate;
 mod rollback;
 mod runner;
 #[cfg(test)]
@@ -15,7 +17,9 @@ mod tools;
 mod validation;
 
 pub use branch::{branch_session, read_branch_info, BranchInfo};
+pub use events_out::{EventSink, JsonlObserver};
 pub use handoff::{handoff_session, HandoffInfo};
+pub use orchestrate::{orchestrate, OrchestratePlan, OrchestrateReport, WorkerOutcome, WorkerTask};
 pub use inbox::InputInbox;
 pub use merge::{merge_worker, rebase_worker, spawn_worker, FailedCheck, MergeReport, RebaseReport, WorkerInfo};
 pub use validation::Commands;
@@ -156,7 +160,13 @@ impl Session {
     }
 
     pub fn continue_pending(&mut self, client: &ResponsesClient, correction: Option<&str>) -> Result<String, String> {
-        self.run_with_start(client, Start::Continue(correction), &mut NoopRunObserver, &mut || None)
+        self.continue_pending_observed(client, correction, &mut NoopRunObserver)
+    }
+
+    pub fn continue_pending_observed(
+        &mut self, client: &ResponsesClient, correction: Option<&str>, observer: &mut dyn RunObserver,
+    ) -> Result<String, String> {
+        self.run_with_start(client, Start::Continue(correction), observer, &mut || None)
     }
 
     fn run_with_start(
@@ -257,6 +267,7 @@ impl Session {
             self.collect_steering(&mut cp, poll_steering)?;
             if let Some(details) = new_pause.filter(|_| cp.queued_steering.is_empty()) {
                 self.journal.append(run, "paused", json!({"reason":"LOOP_GUARD_TRIGGERED","round":cp.round,"guard":details}))?;
+                observer.on_paused("LOOP_GUARD_TRIGGERED", cp.round);
                 return Err("Loop guard paused this run. Use :steer with guidance in chat or --continue --prompt with a correction.".to_owned());
             }
             if step == turn_budget { break; }
@@ -314,6 +325,7 @@ impl Session {
             cp.attached_steering.clear();
         }
         self.journal.append(run, "paused", json!({"reason":"MODEL_TURN_LIMIT","round":cp.round}))?;
+        observer.on_paused("MODEL_TURN_LIMIT", cp.round);
         Err("Model turn limit reached. The run can be resumed.".to_owned())
     }
 

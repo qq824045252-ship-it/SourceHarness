@@ -2,7 +2,7 @@ use super::journal::{Event, Journal};
 use super::validation;
 use super::{Checkpoint, Options, Session};
 use crate::budget::truncate_utf8_bytes;
-use crate::transport::{extract_final_text, GatewayConfig, NoopRunObserver, ResponsesClient, RunObserver};
+use crate::transport::{extract_final_text, GatewayConfig, HandoffEvent, NoopRunObserver, ResponsesClient, RunObserver};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -304,7 +304,7 @@ fn clean_items(items: Vec<String>) -> Vec<String> {
 impl Session {
     /// Runs the out-of-band handoff turn at a clean round boundary and swaps the in-memory prefix.
     pub(super) fn maybe_handoff(
-        &mut self, client: &ResponsesClient, cp: &mut Checkpoint, _observer: &mut dyn RunObserver,
+        &mut self, client: &ResponsesClient, cp: &mut Checkpoint, observer: &mut dyn RunObserver,
     ) -> Result<(), String> {
         let Some(trigger) = should_handoff(client.config(), cp, &self.journal) else {
             return Ok(());
@@ -313,12 +313,21 @@ impl Session {
             self.journal.append(cp.run, "paused", json!({
                 "reason":"HANDOFF_LIMIT_REACHED","round":cp.round,"handoffs":cp.handoff_count
             }))?;
+            observer.on_paused("HANDOFF_LIMIT_REACHED", cp.round);
             return Err(format!(
                 "Handoff limit reached ({MAX_HANDOFFS_PER_RUN} per run). Continue the task with a correction or start a new run."
             ));
         }
+        let pre_tokens = pre_handoff_input_tokens(&self.journal, cp.run);
         let (semantics, degraded, note_usage) = self.request_semantic_note(client, cp);
-        let (_, seed_input) = record(self, cp, trigger, semantics, degraded, note_usage)?;
+        let (info, seed_input) = record(self, cp, trigger, semantics, degraded, note_usage)?;
+        observer.on_handoff(&HandoffEvent {
+            epoch: info.epoch,
+            trigger: info.trigger.as_str().to_owned(),
+            degraded,
+            pre_tokens,
+            seed_bytes: info.seed_bytes,
+        });
         cp.input = seed_input.as_array().cloned().unwrap_or_default();
         cp.epoch += 1;
         cp.handoff_count += 1;

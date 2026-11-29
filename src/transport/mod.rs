@@ -88,12 +88,23 @@ pub struct TurnMetrics {
     pub latency_ms: u128,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffEvent {
+    pub epoch: usize,
+    pub trigger: String,
+    pub degraded: bool,
+    pub pre_tokens: Option<u64>,
+    pub seed_bytes: usize,
+}
+
 pub trait RunObserver {
     fn on_turn_start(&mut self, _turn: usize) {}
     fn on_text_delta(&mut self, _delta: &str) {}
     fn on_model_response_usage(&mut self, _usage: Option<&UsageMetrics>) {}
     fn on_tool_call(&mut self, _trace: &ToolCallTrace) {}
+    fn on_handoff(&mut self, _event: &HandoffEvent) {}
     fn on_turn_complete(&mut self, _metrics: &TurnMetrics) {}
+    fn on_paused(&mut self, _reason: &str, _round: usize) {}
 }
 
 #[derive(Debug, Default, Clone, Copy)]
