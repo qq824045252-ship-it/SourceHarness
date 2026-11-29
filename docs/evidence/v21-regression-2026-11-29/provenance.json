@@ -1,0 +1,21 @@
+{
+  "binary": {
+    "path": "target/debug/source_harness.exe",
+    "sha256": "c056e7b0195128291fd8fb12e57d3c852b21cac3007c95d4e2c0d942d7b132cd"
+  },
+  "cases": {
+    "count": 1000,
+    "sha256": "a0ea68c5f7f64cf301d4fa07e5e928d7a0599842294cb0e159be1ef8c4bd0d64"
+  },
+  "commit": "c386bb4",
+  "settings": {
+    "base_url": "http://127.0.0.1:3425/v1",
+    "model": "auto/deepseek-v4.1-flash-1017",
+    "workers": 32
+  },
+  "summary": {
+    "evaluated": 1000,
+    "passed": 954,
+    "sha256": "d6e5405263328f8ca12357defe14d35ac693db9a399a413ebce4d429fd07cdd5"
+  }
+}
