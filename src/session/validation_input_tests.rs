@@ -61,7 +61,8 @@ fn external_rule_content_changes_the_validation_and_its_provenance() {
 #[ignore = "subprocess fixture for incremental validation snapshots"]
 fn run_snapshot_probe() {
     assert_eq!(std::env::var("SOURCEHARNESS_PROBE").as_deref(), Ok("on"));
-    let counter = Path::new(".probe-counter");
+    let counter = Path::new(".cache/probe-counter");
+    fs::create_dir_all(".cache").unwrap();
     let next = fs::read_to_string(counter).ok().and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(0) + 1;
     fs::write(counter, next.to_string()).unwrap();
 }
@@ -72,6 +73,7 @@ fn check_env_and_snapshot_state_survive_a_rerun() {
     let root = temp.path().join("workspace");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("a.txt"), "one").unwrap();
+    fs::write(root.join(".gitignore"), ".cache/\n").unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(&root)).unwrap();
     let mut journal = Journal::open(&root.join(".sourceharness/sessions/work")).unwrap();
     let child = format!("{}::run_snapshot_probe", module_path!().split_once("::").unwrap().1);
@@ -86,7 +88,7 @@ fn check_env_and_snapshot_state_survive_a_rerun() {
     assert_eq!(run(&ctx, &mut journal, 1, "1.1.1", &commands, &args).unwrap()["passed"], true);
     assert_eq!(run(&ctx, &mut journal, 2, "2.1.1", &commands, &args).unwrap()["passed"], true);
     let snapshot = root.join(".sourceharness/check-probe");
-    assert_eq!(fs::read_to_string(snapshot.join(".probe-counter")).unwrap(), "2");
+    assert_eq!(fs::read_to_string(snapshot.join(".cache/probe-counter")).unwrap(), "2");
     fs::remove_file(root.join("a.txt")).unwrap();
     assert_eq!(run(&ctx, &mut journal, 3, "3.1.1", &commands, &args).unwrap()["passed"], true);
     assert!(!snapshot.join("a.txt").exists(), "a tracked file removed from the workspace must leave the snapshot");
@@ -97,6 +99,33 @@ fn check_env_and_snapshot_state_survive_a_rerun() {
 fn run_ignore_probe() {
     assert!(Path::new("src/keep.txt").is_file(), "tracked source must be captured");
     assert!(!Path::new("out/generated.bin").exists(), "a git-ignored directory must not enter the snapshot");
+}
+
+#[test]
+fn a_reused_snapshot_drops_stray_files_and_restores_tampered_ones() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), "one").unwrap();
+    fs::write(root.join(".gitignore"), ".cache/\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(&root)).unwrap();
+    let mut journal = Journal::open(&root.join(".sourceharness/sessions/work")).unwrap();
+    let child = format!("{}::run_snapshot_probe", module_path!().split_once("::").unwrap().1);
+    let commands: Commands = serde_json::from_value(json!({"probe": {
+        "program": std::env::current_exe().unwrap(),
+        "args": ["--exact", child, "--ignored"],
+        "env": {"SOURCEHARNESS_PROBE": "on"},
+    }})).unwrap();
+    journal.append(1, "user", json!({"profile": json!({"validation": commands})})).unwrap();
+    let args = json!({"check": "probe"});
+    assert_eq!(run(&ctx, &mut journal, 1, "1.1.1", &commands, &args).unwrap()["passed"], true);
+    let snapshot = root.join(".sourceharness/check-probe");
+    fs::write(snapshot.join("a.txt"), "dirty").unwrap();
+    fs::write(snapshot.join("stray.tmp"), "leftover").unwrap();
+    assert_eq!(run(&ctx, &mut journal, 2, "2.1.1", &commands, &args).unwrap()["passed"], true);
+    assert_eq!(fs::read_to_string(snapshot.join("a.txt")).unwrap(), "one", "a tampered tracked file must be rewritten from the workspace");
+    assert!(!snapshot.join("stray.tmp").exists(), "an undeclared leftover must not survive a rerun");
+    assert_eq!(fs::read_to_string(snapshot.join(".cache/probe-counter")).unwrap(), "2", "ignored cache state still persists");
 }
 
 #[test]

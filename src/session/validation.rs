@@ -63,7 +63,7 @@ impl Commands {
             }
             if cmd.inputs.iter().any(|p| !p.is_absolute()) { return Err(format!("{name} inputs must be absolute file paths")); }
             for (key, value) in &cmd.env {
-                if key.is_empty() || key.contains(['=', '\0']) || key.eq_ignore_ascii_case("OPENAI_API_KEY") || key.contains(['\0']) {
+                if key.is_empty() || key.contains(['=', '\0']) || key.eq_ignore_ascii_case("OPENAI_API_KEY") {
                     return Err(format!("{name} env keys must be non-empty names, not OPENAI_API_KEY"));
                 }
                 if value.contains('\0') { return Err(format!("{name} env values must not contain NUL bytes")); }
@@ -246,19 +246,34 @@ fn snapshot_manifest(ctx: &WorkspaceContext, journal: &Journal) -> Result<BTreeM
     Ok(entries)
 }
 
-fn write_snapshot_record(record: &Path, entries: &BTreeMap<String, String>) -> Result<(), String> {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SnapshotFile {
+    hash: String,
+    len: u64,
+    modified: Option<u64>,
+}
+
+fn modified_ns(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos() as u64)
+}
+
+fn write_snapshot_record(record: &Path, entries: &BTreeMap<String, SnapshotFile>) -> Result<(), String> {
     let parent = record.parent().ok_or("Missing snapshot record parent")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     use std::io::Write;
     temp.write_all(&serde_json::to_vec(entries).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
     temp.persist(record).map_err(|e| e.error.to_string())?;
     Ok(())
 }
 
 fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: &Path) -> Result<String, String> {
     let entries = snapshot_manifest(ctx, journal)?;
-    let previous: BTreeMap<String, String> = match fs::read(record) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+    let previous: BTreeMap<String, SnapshotFile> = match fs::read(record) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            // Older records stored only hashes; a shape mismatch forces one full resync.
+            BTreeMap::new()
+        }),
         Err(_) => { if dir.exists() { fs::remove_dir_all(dir).map_err(|e| e.to_string())?; } BTreeMap::new() }
     };
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -266,14 +281,35 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
         let path = dir.join(name);
         if path.is_file() { fs::remove_file(&path).map_err(|e| e.to_string())?; }
     }
+    // A previous check may have left files behind: build caches are allowed only
+    // under ignored paths, anything else must not leak into the next run.
+    let ignore = super::ignore::Ignore::read(ctx.root());
+    let (existing, complete) = super::tools::walk_capture(dir, ctx.config().max_list_entries, &ignore)?;
+    if !complete { return Err("Validation snapshot exceeds manifest file limit".to_owned()); }
+    for path in existing {
+        let rel = path.strip_prefix(dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+        if entries.contains_key(&rel) { continue; }
+        fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    let mut written = BTreeMap::new();
     for (name, hash) in &entries {
         let dest = dir.join(name);
-        if previous.get(name) == Some(hash) && dest.is_file() { continue; }
-        let bytes = journal.get(hash)?;
-        if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        atomic_write_durable(&dest, &bytes)?;
+        let intact = match previous.get(name) {
+            Some(prev) if &prev.hash == hash && dest.is_file() => {
+                let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
+                meta.len() == prev.len && modified_ns(&dest) == prev.modified
+            }
+            _ => false,
+        };
+        if !intact {
+            let bytes = journal.get(hash)?;
+            if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            atomic_write_durable(&dest, &bytes)?;
+        }
+        let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
+        written.insert(name.clone(), SnapshotFile { hash: hash.clone(), len: meta.len(), modified: modified_ns(&dest) });
     }
-    write_snapshot_record(record, &entries)?;
+    write_snapshot_record(record, &written)?;
     journal.store_json(&json!(entries))
 }
 
@@ -311,8 +347,9 @@ pub(super) fn prepare_detached(
         Ok(rev) => rev,
         Err(reason) => return Ok(Err(json!({"status": "error", "code": "VALIDATION_INPUT_UNAVAILABLE", "check": check, "reason": reason}))),
     };
+    let held = if _temporary.is_some() { None } else { Some(lock) };
     Ok(Ok(PreparedValidation {
-        check: check.to_owned(), operation: operation.to_owned(), config, snapshot, _lock: Some(lock), _temporary, before, program_revision, input_revisions,
+        check: check.to_owned(), operation: operation.to_owned(), config, snapshot, _lock: held, _temporary, before, program_revision, input_revisions,
     }))
 }
 
