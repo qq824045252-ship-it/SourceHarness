@@ -1,0 +1,30 @@
+{
+  "binary_note": "cargo build at c611406; rebuilds are not bit-identical",
+  "binary_sha256": "125dd7a9717c51fe4b194939e25358ee88380c3d3ac7c7a99e7d123b22f630f5",
+  "branch": "v2.1-bootstrap",
+  "commit": "c611406c2df29b5379ac44f93810e7dafe9b665b",
+  "date": "2026-11-29",
+  "gateway": "http://127.0.0.1:3425/v1",
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "tag": "v2.1.1",
+  "tracks": {
+    "live-b": {
+      "command": "python -B scripts/phase14_benchmark.py --exe target/debug/source_harness.exe --driver live --out ./tmp-v211/live-b",
+      "digest": {
+        "cases_sha256": "87dd32642b55bd5ddf5dc5205adcf1f5595efc07d7e18a40b2bc1395419c6330",
+        "passed": 95,
+        "rows": 100,
+        "summary_sha256": "a4f407fe0763147c33ba0177648bb7efd50c4abe00200fe7c041bbbef984186f"
+      }
+    },
+    "live25": {
+      "command": "python -B scripts/eval_live_concurrency_timeline.py --exe target/debug/source_harness.exe --out ./tmp-v211/live25",
+      "digest": {
+        "cases_sha256": "86468c97be71b655ca33329f5ab6eb156872ab70a9cce68d66b4701eab628d08",
+        "passed": 25,
+        "rows": 25,
+        "summary_sha256": "615113f7d324a3db2f109912d1609645d6120b13ef938f8fcb1ac44c96688962"
+      }
+    }
+  }
+}

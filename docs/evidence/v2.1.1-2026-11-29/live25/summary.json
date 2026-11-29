@@ -1,0 +1,53 @@
+{
+  "evaluated": 25,
+  "failures": [],
+  "fork_token_delta_mean_pct": 16.6,
+  "groups": {
+    "guard": {
+      "evaluated": 4,
+      "passed": 4,
+      "planned": 4,
+      "rate": 1.0
+    },
+    "parallel-3": {
+      "evaluated": 4,
+      "passed": 4,
+      "planned": 4,
+      "rate": 1.0
+    },
+    "pollution": {
+      "evaluated": 6,
+      "passed": 6,
+      "planned": 6,
+      "rate": 1.0
+    },
+    "same-line": {
+      "evaluated": 2,
+      "passed": 2,
+      "planned": 2,
+      "rate": 1.0
+    },
+    "timeline": {
+      "evaluated": 5,
+      "passed": 5,
+      "planned": 5,
+      "rate": 1.0
+    },
+    "write-skew": {
+      "evaluated": 4,
+      "passed": 4,
+      "planned": 4,
+      "rate": 1.0
+    }
+  },
+  "passed": 25,
+  "planned": 25,
+  "seconds": 336.6,
+  "settings": {
+    "base_url": "http://127.0.0.1:3425/v1",
+    "binary_sha256": "125dd7a9717c51fe4b194939e25358ee88380c3d3ac7c7a99e7d123b22f630f5",
+    "model": "auto/deepseek-v4.1-flash-1017"
+  },
+  "wall_speedup_mean": 2.28,
+  "wall_speedup_min": 1.64
+}
