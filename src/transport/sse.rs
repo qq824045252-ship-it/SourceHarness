@@ -7,6 +7,7 @@ use std::io::BufRead;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct UsageMetrics {
     pub input_tokens: u64,
+    pub cached_input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
@@ -120,8 +121,41 @@ fn process_sse_event<O: SseObserver + ?Sized>(
 fn parse_usage(usage_val: Option<&Value>) -> UsageMetrics {
     let Some(u) = usage_val else { return UsageMetrics::default() };
     let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cached_input_tokens = u
+        .get("input_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
     let reasoning_tokens = u.get("output_tokens_details").and_then(|d| d.get("reasoning_tokens")).and_then(Value::as_u64).unwrap_or(0);
     let total_tokens = u.get("total_tokens").and_then(Value::as_u64).unwrap_or(input_tokens + output_tokens);
-    UsageMetrics { input_tokens, output_tokens, reasoning_tokens, total_tokens }
+    UsageMetrics { input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, total_tokens }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_cached_input_tokens_from_usage_details() {
+        let usage = parse_usage(Some(&json!({
+            "input_tokens": 528,
+            "input_tokens_details": {"cached_tokens": 512},
+            "output_tokens": 59,
+            "output_tokens_details": {"reasoning_tokens": 56},
+            "total_tokens": 587
+        })));
+        assert_eq!(usage.input_tokens, 528);
+        assert_eq!(usage.cached_input_tokens, 512);
+        assert_eq!(usage.reasoning_tokens, 56);
+        assert_eq!(usage.total_tokens, 587);
+    }
+
+    #[test]
+    fn usage_without_details_reports_zero_cached_tokens() {
+        let usage = parse_usage(Some(&json!({"input_tokens": 10, "output_tokens": 2})));
+        assert_eq!(usage.cached_input_tokens, 0);
+        assert_eq!(usage.total_tokens, 12);
+    }
 }
