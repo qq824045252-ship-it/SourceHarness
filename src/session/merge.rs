@@ -157,7 +157,13 @@ pub fn spawn_worker(main_root: &Path, worker_name: &str, worker_dir: &Path) -> R
     }
     let main_ctx = WorkspaceContext::new(WorkspaceConfig::with_root(main_root))?;
     let main_blobs = main_ctx.root().join(".sourceharness/blobs");
-    let (base_manifest, base_revision) = capture_manifest(&main_ctx, &main_blobs)?;
+    let (base_manifest, base_revision) = {
+        let guard = lock_workspace(&main_ctx.root().join(".sourceharness/workspace.lock"), LOCK_WAIT)
+            .map_err(|e| format!("Mainline {e}."))?;
+        let captured = capture_manifest(&main_ctx, &main_blobs)?;
+        drop(guard);
+        captured
+    };
 
     fs::create_dir_all(worker_dir).map_err(|e| e.to_string())?;
     let worker_canonical = worker_dir.canonicalize().map_err(|e| e.to_string())?;
@@ -205,16 +211,33 @@ pub fn merge_worker(
         &fs::read(worker_ctx.root().join(".sourceharness/worker.json")).map_err(|e| format!("Missing worker metadata: {e}"))?
     ).map_err(|e| e.to_string())?;
 
-    let _ws_lock = lock_workspace(&main_ctx.root().join(".sourceharness/workspace.lock"), LOCK_WAIT)
-        .map_err(|e| format!("Mainline {e}."))?;
-
     let main_blobs = main_ctx.root().join(".sourceharness/blobs");
     let worker_blobs = worker_ctx.root().join(".sourceharness/blobs");
     let base_manifest: Manifest = serde_json::from_slice(
         &read_blob_from(&main_blobs, Some(&worker_blobs), &worker_meta.base_revision)?
     ).map_err(|e| e.to_string())?;
-    let (head_manifest, head_revision) = capture_manifest(&main_ctx, &main_blobs)?;
-    let (worker_manifest, _worker_rev) = capture_manifest(&worker_ctx, &main_blobs)?;
+
+    let main_lock = main_ctx.root().join(".sourceharness/workspace.lock");
+
+    // A worker is only merged once its own session has let go of the workspace,
+    // so this snapshot cannot straddle a half-written edit.
+    let (worker_manifest, _worker_rev) = {
+        let guard = lock_workspace(&worker_ctx.root().join(".sourceharness/workspace.lock"), LOCK_WAIT)
+            .map_err(|e| format!("Worker {e}."))?;
+        let captured = capture_manifest(&worker_ctx, &main_blobs)?;
+        drop(guard);
+        captured
+    };
+
+    // Phase A: hold the mainline lock only long enough to capture the head
+    // snapshot. Validation runs without it, so a slow check does not queue
+    // every other merge behind it.
+    let (head_manifest, head_revision) = {
+        let guard = lock_workspace(&main_lock, LOCK_WAIT).map_err(|e| format!("Mainline {e}."))?;
+        let captured = capture_manifest(&main_ctx, &main_blobs)?;
+        drop(guard);
+        captured
+    };
 
     let ThreeWayOutcome {
         all_paths,
@@ -279,6 +302,26 @@ pub fn merge_worker(
                 failed_checks,
             });
         }
+    }
+
+    // Phase C: take the lock again and apply only if the head is still the one
+    // this merge was computed against; otherwise the caller rebases and retries.
+    let _ws_lock = lock_workspace(&main_lock, LOCK_WAIT).map_err(|e| format!("Mainline {e}."))?;
+    let (_head_now, head_revision_now) = capture_manifest(&main_ctx, &main_blobs)?;
+    if head_revision_now != head_revision {
+        return Ok(MergeReport {
+            status: "stale".to_owned(),
+            code: Some("MERGE_STALE".to_owned()),
+            base_revision: worker_meta.base_revision,
+            head_revision: head_revision_now,
+            merged_revision: None,
+            head_changed_paths,
+            worker_changed_paths,
+            changed_paths: Vec::new(),
+            conflicts: Vec::new(),
+            validated_checks: Vec::new(),
+            failed_checks: Vec::new(),
+        });
     }
 
     let changed_paths = apply_manifest_diff(
@@ -441,7 +484,13 @@ pub fn rebase_worker(main_root: &Path, worker_dir: &Path) -> Result<RebaseReport
     let base_manifest: Manifest = serde_json::from_slice(
         &read_blob_from(&worker_blobs, Some(&main_blobs), &worker_meta.base_revision)?
     ).map_err(|e| e.to_string())?;
-    let (head_manifest, head_revision) = capture_manifest(&main_ctx, &worker_blobs)?;
+    let (head_manifest, head_revision) = {
+        let guard = lock_workspace(&main_ctx.root().join(".sourceharness/workspace.lock"), LOCK_WAIT)
+            .map_err(|e| format!("Mainline {e}."))?;
+        let captured = capture_manifest(&main_ctx, &worker_blobs)?;
+        drop(guard);
+        captured
+    };
     let (worker_manifest, _worker_rev) = capture_manifest(&worker_ctx, &worker_blobs)?;
 
     let outcome = three_way_merge(

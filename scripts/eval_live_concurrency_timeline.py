@@ -100,14 +100,31 @@ def merge(args, root, worker, checks=None, session="main", timeout=180):
     return run(args, command, timeout)
 
 
+def merge_status(result):
+    if result["out"].startswith("{"):
+        try:
+            return json.loads(result["out"]).get("status") or ""
+        except json.JSONDecodeError:
+            return ""
+    return ""
+
+
 def merge_locked(args, root, worker, checks=None, tries=60):
+    """Retry a busy lock, and rebase then retry when the head moved meanwhile."""
     lock_failures = 0
+    stale = 0
     result = merge(args, root, worker, checks)
-    while result["exit"] != 0 and "locked" in result["err"].lower() and lock_failures < tries:
-        lock_failures += 1
-        time.sleep(0.03)
+    for _ in range(tries):
+        if result["exit"] != 0 and "locked" in result["err"].lower():
+            lock_failures += 1
+            time.sleep(0.03)
+        elif merge_status(result) == "stale":
+            stale += 1
+            rebase(args, root, worker)
+        else:
+            break
         result = merge(args, root, worker, checks)
-    return result, lock_failures
+    return result, lock_failures, stale
 
 
 def rebase(args, root, worker, timeout=180):
@@ -207,11 +224,13 @@ class Experiment:
                                    "abc"))
         merge_elapsed = round(time.monotonic() - started, 3)
         lock_failures = 0
+        stale_retries = 0
         stalled = ""
         for position, result in enumerate(merges):
             if result["exit"] != 0:
-                merges[position], retries = merge_locked(self.args, base / "main", base / "workers" / f"w_{'abc'[position]}")
+                merges[position], retries, stale = merge_locked(self.args, base / "main", base / "workers" / f"w_{'abc'[position]}")
                 lock_failures += retries + 1
+                stale_retries += stale
                 if merges[position]["exit"] != 0:
                     stalled = merges[position]["err"][:160]
         if stalled:
@@ -226,6 +245,7 @@ class Experiment:
                 "metrics": {"agent_wall_s": wall, "parallel_elapsed_s": elapsed,
                             "wall_speedup": round(wall / elapsed, 2) if elapsed else None,
                             "merge_elapsed_s": merge_elapsed, "lock_failures": lock_failures,
+                            "stale_retries": stale_retries,
                             "merge_statuses": [json.loads(result["out"]).get("status") if result["out"].startswith("{")
                                                else result["exit"] for result in merges]},
                 "failures": problems[:4]}
@@ -250,8 +270,9 @@ class Experiment:
         with ThreadPoolExecutor(max_workers=2) as pool:
             races = list(pool.map(lambda worker: merge_locked(self.args, base / "main", base / "workers" / worker, checks),
                                   ("w1", "w2")))
-        merges = [result for result, _ in races]
-        lock_failures = sum(retries for _, retries in races)
+        merges = [result for result, _, _ in races]
+        lock_failures = sum(retries for _, retries, _ in races)
+        stale_retries = sum(stale for _, _, stale in races)
         statuses = [json.loads(result["out"]).get("status") if result["out"].startswith("{") else None for result in merges]
         loser = None
         if statuses.count("ok") == 1:
@@ -264,8 +285,11 @@ class Experiment:
                     "Merging your change into the mainline would make a.py and b.py add up to more than 10, "
                     "so the merge was rejected. Change only your own file so the merged total is at most 10, "
                     "then run acceptance in your workspace.", turns=6)
-        final, final_retries = merge_locked(self.args, base / "main", base / "workers" / loser, checks)
+        final, final_retries, final_stale = merge_locked(self.args, base / "main", base / "workers" / loser, checks)
         lock_failures += final_retries
+        stale_retries += final_stale
+        if final["exit"] != 0:
+            problems.append(f"final merge failed: {(final['err'] or final['out'])[:160]}")
         ok, detail = passing(checks, base / "main")
         if not ok:
             problems.append(detail)
@@ -277,6 +301,7 @@ class Experiment:
                 "metrics": {"merge_statuses": statuses, "rebase_status": json.loads(rebased["out"]).get("status")
                             if rebased["out"].startswith("{") else None,
                             "final_merge_exit": final["exit"], "agent_wall_s": wall, "lock_failures": lock_failures,
+                            "stale_retries": stale_retries,
                             "wall_speedup": round(wall / max(result["seconds"] for result in agents), 2)},
                 "failures": problems[:4]}
 
@@ -300,8 +325,10 @@ class Experiment:
         with ThreadPoolExecutor(max_workers=2) as pool:
             races = list(pool.map(lambda worker: merge_locked(self.args, base / "main", base / "workers" / worker, checks),
                                   list(prompts)))
-        merges = [result for result, _ in races]
-        statuses = [json.loads(result["out"]).get("status") if result["out"].startswith("{") else None for result in merges]
+        merges = [result for result, _, _ in races]
+        lock_failures = sum(retries for _, retries, _ in races)
+        stale_retries = sum(stale for _, _, stale in races)
+        statuses = [merge_status(result) for result in merges]
         baseline = snapshot(base / "main")
         conflict = None
         if statuses.count("ok") == 1 and statuses.count("conflict") == 1:
@@ -321,6 +348,7 @@ class Experiment:
                 "passed": bool(conflict and report.get("code") == "REBASE_CONFLICT" and untouched),
                 "seconds": round(rebased["seconds"], 1),
                 "metrics": {"merge_statuses": statuses, "rebase_code": report.get("code"),
+                            "lock_failures": lock_failures, "stale_retries": stale_retries,
                             "conflicts": report.get("conflicts"), "worker_untouched": worker_before == worker_after},
                 "failures": problems[:4]}
 
