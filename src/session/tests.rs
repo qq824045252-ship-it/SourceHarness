@@ -457,3 +457,32 @@ fn worker_rebase_pulls_mainline_and_blocks_conflicts() {
     assert_eq!(rb_conflict.conflicts, vec!["api.txt"]);
     assert_eq!(fs::read_to_string(w3.join("api.txt")).unwrap(), "sig=v3\n");
 }
+
+#[test]
+fn a_failed_append_rolls_back_the_journal_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("sessions/acceptance");
+    let mut journal = Journal::open(&root).unwrap();
+    journal.append(1, "user", json!({"text": "one"})).unwrap();
+    let before = fs::read(root.join("events.jsonl")).unwrap();
+    super::journal::FAIL_NEXT_APPEND.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(journal.append(1, "user", json!({"text": "two"})).is_err());
+    assert_eq!(fs::read(root.join("events.jsonl")).unwrap(), before);
+    journal.append(1, "user", json!({"text": "three"})).unwrap();
+    drop(journal);
+    let (events, _) = super::journal::read_events(&root).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].data["text"], "three");
+}
+
+#[test]
+fn atomic_writes_replace_content_without_leaving_temporary_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    super::journal::atomic_write_durable(&path, b"one\n").unwrap();
+    super::journal::atomic_write_durable(&path, b"two\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"two\n");
+    let names: Vec<String> = fs::read_dir(dir.path()).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, vec!["note.txt".to_owned()]);
+}

@@ -12,6 +12,27 @@ pub fn revision(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Flush a directory entry so a rename or a new file survives a power loss.
+/// Unix needs the explicit open+fsync; Windows flushes metadata with the file.
+pub(super) fn sync_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    { File::open(dir).map_err(io_error)?.sync_all().map_err(io_error)?; }
+    #[cfg(not(unix))]
+    { let _ = dir; }
+    Ok(())
+}
+
+/// Replace a file atomically and durably: write beside it, fsync, rename, flush
+/// the directory. A reader either sees the old bytes or the new ones.
+pub(super) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Missing parent directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+    temp.write_all(bytes).map_err(io_error)?;
+    temp.as_file().sync_all().map_err(io_error)?;
+    temp.persist(path).map_err(|e| io_error(e.error))?;
+    sync_dir(parent)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub seq: usize,
@@ -61,8 +82,18 @@ impl Journal {
         let event = Event { seq, ms, run, kind: kind.to_owned(), data };
         let mut line = serde_json::to_vec(&event).map_err(|e| e.to_string())?;
         line.push(b'\n');
-        self.file.write_all(&line).map_err(io_error)?;
-        self.file.sync_data().map_err(io_error)?;
+        let start = self.file.stream_position().map_err(io_error)?;
+        let written = self.file.write_all(&line).and_then(|()| {
+            if simulated_append_failure() { return Err(io::Error::other("simulated append failure")); }
+            self.file.sync_data()
+        });
+        if let Err(err) = written {
+            // A half-written line would make every later event unreadable, so
+            // the tail is cut back to the last complete record before failing.
+            let _ = self.file.set_len(start);
+            let _ = self.file.seek(SeekFrom::Start(start));
+            return Err(io_error(err));
+        }
         self.events.push(event);
         Ok(seq)
     }
@@ -162,10 +193,10 @@ pub fn put_blob(folder: &Path, bytes: &[u8]) -> Result<String, String> {
         let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(io_error)?;
         temp.write_all(bytes).map_err(io_error)?;
         temp.as_file().sync_all().map_err(io_error)?;
-        if let Err(err) = temp.persist_noclobber(path) {
-            if err.error.kind() != io::ErrorKind::AlreadyExists {
-                return Err(io_error(err.error));
-            }
+        match temp.persist_noclobber(&path) {
+            Ok(_) => sync_dir(folder)?,
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(io_error(err.error)),
         }
     }
     Ok(hash)
@@ -192,4 +223,17 @@ pub fn get_blob(dir: &Path, hash: &str) -> Result<Vec<u8>, String> {
 
 fn io_error(err: io::Error) -> String {
     err.to_string()
+}
+
+#[cfg(test)]
+pub(super) static FAIL_NEXT_APPEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn simulated_append_failure() -> bool {
+    FAIL_NEXT_APPEND.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn simulated_append_failure() -> bool {
+    false
 }

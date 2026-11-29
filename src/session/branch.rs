@@ -1,4 +1,4 @@
-use super::journal::{get_blob, put_blob, read_events, revision, Journal};
+use super::journal::{atomic_write_durable, get_blob, put_blob, read_events, revision, Journal};
 use super::rollback::reconstruct_manifest_at;
 use super::{session_path, tools};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
@@ -119,7 +119,7 @@ pub fn branch_session(
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 let bytes = get_blob(&to_dir, hash)?;
-                fs::write(&target, bytes).map_err(|e| e.to_string())?;
+                atomic_write_durable(&target, &bytes)?;
             }
         }
     }
@@ -152,6 +152,6 @@ pub fn branch_session(
         created_ms: now_ms,
     };
     let meta = serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?;
-    fs::write(to_dir.join("branch.json"), meta).map_err(|e| e.to_string())?;
+    atomic_write_durable(&to_dir.join("branch.json"), &meta)?;
     Ok(info)
 }

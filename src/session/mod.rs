@@ -735,7 +735,7 @@ pub fn fork_snapshot(root: &Path, name: &str, manifest: &str, destination: &Path
     for (path, hash) in entries {
         let target = destination.join(path);
         fs::create_dir_all(target.parent().ok_or("Missing fork parent")?).map_err(|e| e.to_string())?;
-        fs::write(target, get_blob(&dir, &hash)?).map_err(|e| e.to_string())?;
+        journal::atomic_write_durable(&target, &get_blob(&dir, &hash)?)?;
     }
     Ok(())
 }

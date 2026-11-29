@@ -1,4 +1,4 @@
-use super::journal::{put_blob, revision, Journal};
+use super::journal::{atomic_write_durable, put_blob, revision, Journal};
 use super::rollback::Manifest;
 use super::validation::{run_check_in_dir, Commands};
 use super::{session_path, tools};
@@ -185,10 +185,10 @@ pub fn spawn_worker(main_root: &Path, worker_name: &str, worker_dir: &Path) -> R
         base_revision,
         created_ms: now_ms,
     };
-    fs::write(
-        worker_canonical.join(".sourceharness/worker.json"),
-        serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?,
-    ).map_err(|e| e.to_string())?;
+    atomic_write_durable(
+        &worker_canonical.join(".sourceharness/worker.json"),
+        &serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?,
+    )?;
     Ok(info)
 }
 

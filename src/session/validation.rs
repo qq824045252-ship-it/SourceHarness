@@ -1,4 +1,4 @@
-use super::journal::{revision, Journal};
+use super::journal::{atomic_write_durable, revision, Journal};
 use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{Deserialize, Serialize};
@@ -118,7 +118,7 @@ fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, reta
             let bytes = fs::read(&path).map_err(|e| e.to_string())?;
             let dest = copy.join(&name);
             fs::create_dir_all(dest.parent().ok_or("Missing snapshot parent")?).map_err(|e| e.to_string())?;
-            fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+            atomic_write_durable(&dest, &bytes)?;
             fs::set_permissions(dest, meta.permissions()).map_err(|e| e.to_string())?;
             if retain { journal.put(&bytes)? } else { revision(&bytes) }
         } else {
@@ -271,7 +271,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
         if previous.get(name) == Some(hash) && dest.is_file() { continue; }
         let bytes = journal.get(hash)?;
         if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+        atomic_write_durable(&dest, &bytes)?;
     }
     write_snapshot_record(record, &entries)?;
     journal.store_json(&json!(entries))

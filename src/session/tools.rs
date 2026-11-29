@@ -1,4 +1,4 @@
-use super::journal::{revision, Artifact, Journal};
+use super::journal::{revision, sync_dir, Artifact, Journal};
 use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -932,6 +932,8 @@ fn commit(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, intent: &In
             }
             return Ok(rejected("WRITE_ERROR", &err.error.to_string()));
         }
+        // The rename is only durable once the directory entry is flushed.
+        let _ = sync_dir(parent);
         match std::env::var("SOURCE_HARNESS_TEST_INTERRUPT").as_deref() {
             Ok("after_file_replace") => std::process::exit(86),
             #[cfg(unix)] Ok("kill_after_file_replace") => unsafe { libc::raise(libc::SIGKILL); }
