@@ -106,7 +106,7 @@ note a ~83k-token mostly-uncached request.
 ## Reading of the data
 
 - Watermark handoff is net positive only when it actually fires several times.
-  At 12000 only four of twenty B runs handed off at all, and B is 19.81% worse:
+  At 12000 only four handoffs happened across the twenty B cases, and B is 19.81% worse:
   the note turn is paid, no rounds are saved. At 10000 it is break-even. The
   useful band in this corpus is 6000-8000.
 - At 6000 the mechanism still passes, but the note turn is paid 19 times for a
@@ -116,7 +116,10 @@ note a ~83k-token mostly-uncached request.
   bug-hunt. `deadend-recovery-long` never crosses the watermark (peak ~2.4k),
   so its six handoffs are pure note-turn cost and it shows -4.87%.
 - Savings are not from shorter answers: peak input at 8000 drops from 10,343
-  to 9,569 max, and mean B request count is unchanged.
+  to 9,569 max, while mean main-loop requests rise slightly (8.3-8.9 for A,
+  8.65-10.0 for B). The extra rounds are consistent with a fresh epoch
+  re-reading files it no longer remembers; that was not separately
+  instrumented.
 
 ## Recommendation
 
