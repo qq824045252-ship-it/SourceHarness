@@ -1,0 +1,12 @@
+{
+  "failure_reasons": {},
+  "passed": 10,
+  "planned": 10,
+  "seconds": 0.405,
+  "shapes": {
+    "store.midway-merge-abort": {
+      "passed": 10,
+      "planned": 10
+    }
+  }
+}

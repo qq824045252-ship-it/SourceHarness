@@ -1,0 +1,48 @@
+{
+  "failure_reasons": {},
+  "passed": 100,
+  "planned": 100,
+  "seconds": 157.562,
+  "shapes": {
+    "concurrency.same-line-conflict": {
+      "passed": 10,
+      "planned": 10
+    },
+    "concurrency.slow-merge-3w": {
+      "passed": 10,
+      "planned": 10
+    },
+    "concurrency.slow-write-skew": {
+      "passed": 10,
+      "planned": 10
+    },
+    "runner.bg-service-edit": {
+      "passed": 10,
+      "planned": 10
+    },
+    "runner.non-interactive-cmd": {
+      "passed": 10,
+      "planned": 10
+    },
+    "runner.timeout-diagnose": {
+      "passed": 10,
+      "planned": 10
+    },
+    "snapshot.dirty-test-loop": {
+      "passed": 10,
+      "planned": 10
+    },
+    "snapshot.gitignore-rollback": {
+      "passed": 10,
+      "planned": 10
+    },
+    "timeline.branch-escape": {
+      "passed": 10,
+      "planned": 10
+    },
+    "timeline.cross-run-rollback": {
+      "passed": 10,
+      "planned": 10
+    }
+  }
+}

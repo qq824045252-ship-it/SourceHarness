@@ -1,0 +1,19 @@
+{
+  "failure_reasons": {
+    "partial merge dirtied f0.txt without rollback": 10,
+    "partial merge dirtied f1.txt without rollback": 10,
+    "partial merge dirtied f2.txt without rollback": 10,
+    "partial merge dirtied f3.txt without rollback": 7,
+    "partial merge dirtied f4.txt without rollback": 4,
+    "partial merge dirtied f5.txt without rollback": 2
+  },
+  "passed": 0,
+  "planned": 10,
+  "seconds": 0.428,
+  "shapes": {
+    "store.midway-merge-abort": {
+      "passed": 0,
+      "planned": 10
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "binary": "target\\debug\\source_harness.exe",
+  "binary_sha256": "7bb2339ad02c2df786d77275894e3c15b95db6cff4aff9bf4eb2ef3a1559fb34",
+  "checker_sha256": "49fec40ea2dea1f3e9bc7cc29ca1b1571dc9c21da9a65d9cd19ba2555d3a9524",
+  "model": "scripted-offline",
+  "smoke": false,
+  "track": "scripted",
+  "tracks": {
+    "scripted": {
+      "passed": 10,
+      "planned": 10,
+      "seconds": 0.405
+    }
+  },
+  "workers": 4
+}

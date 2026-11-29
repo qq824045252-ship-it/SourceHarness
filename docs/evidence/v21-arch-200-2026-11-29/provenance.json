@@ -1,0 +1,43 @@
+{
+  "commit": "fd4bfd4",
+  "tag": "v2.1.2",
+  "binary": "target/debug/source_harness.exe",
+  "binary_sha256": "7bb2339ad02c2df786d77275894e3c15b95db6cff4aff9bf4eb2ef3a1559fb34",
+  "checker_sha256": "49fec40ea2dea1f3e9bc7cc29ca1b1571dc9c21da9a65d9cd19ba2555d3a9524",
+  "cases_sha256": "22a3f8068cf15eeb59f4ecc2a6dab2b58cba9163310953fe3a43ee44dd2f52cf",
+  "benchmark_sha256": "10cd02816d23970019864ce4c1f5139913aeeb8c274dd94b3ade5169bc5ebde0",
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "gateway": "http://127.0.0.1:3425/v1",
+  "workers": 8,
+  "commands": {
+    "scripted": "python -B scripts/v21_arch_benchmark.py --exe target/debug/source_harness.exe --track scripted --workers 8 --out ./tmp-v21-arch-final-a",
+    "live": "python -B scripts/v21_arch_benchmark.py --exe target/debug/source_harness.exe --track live --workers 8 --base-url http://127.0.0.1:3425/v1 --model auto/deepseek-v4.1-flash-1017 --key magpie --out ./tmp-v21-arch-final-a"
+  },
+  "results": {
+    "scripted": {
+      "passed": 100,
+      "planned": 100,
+      "seconds": 53.463
+    },
+    "live": {
+      "passed": 100,
+      "planned": 100,
+      "seconds": 157.562
+    }
+  },
+  "repeat": {
+    "live_batch": {
+      "passed": [
+        100,
+        99
+      ],
+      "note": "one timeline.cross-run-rollback flake in the second batch"
+    }
+  },
+  "files": {
+    "summary-scripted.json": "5d2d346ac08dd41f35b7c691811a92445072c0fd63c5dceaa6c4a3b239432e34",
+    "summary-live.json": "c126bddd7818c17030ebd10fc40fe12bbd0abb1e51689f22897ca9c76774bfdf",
+    "cases-scripted.jsonl.gz": "d4ab401539ca8ace2978d6b64b95e65798dfc88f240b2398b745b55085e73463",
+    "cases-live.jsonl.gz": "20eb055e6a6342aced03f49a68b69a81306a7699333d47e92ab6f2236a658fd8"
+  }
+}

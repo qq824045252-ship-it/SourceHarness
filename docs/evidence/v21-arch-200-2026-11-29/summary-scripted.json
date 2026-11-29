@@ -1,0 +1,48 @@
+{
+  "failure_reasons": {},
+  "passed": 100,
+  "planned": 100,
+  "seconds": 53.463,
+  "shapes": {
+    "merge.cas-stale-retry": {
+      "passed": 10,
+      "planned": 10
+    },
+    "merge.concurrent-torn-read": {
+      "passed": 10,
+      "planned": 10
+    },
+    "merge.slow-disjoint": {
+      "passed": 10,
+      "planned": 10
+    },
+    "proc.env-and-quotes": {
+      "passed": 10,
+      "planned": 10
+    },
+    "proc.orphan-exit0": {
+      "passed": 10,
+      "planned": 10
+    },
+    "proc.timeout-tail": {
+      "passed": 10,
+      "planned": 10
+    },
+    "snap.dirty-fixture": {
+      "passed": 10,
+      "planned": 10
+    },
+    "snap.gitignore-hardlink": {
+      "passed": 10,
+      "planned": 10
+    },
+    "store.midway-merge-abort": {
+      "passed": 10,
+      "planned": 10
+    },
+    "store.partial-wal": {
+      "passed": 10,
+      "planned": 10
+    }
+  }
+}
