@@ -1,0 +1,120 @@
+{
+  "cache_hit_pct": 82.85,
+  "cached_input_tokens": 27952000,
+  "degraded_handoffs": 5,
+  "effective_cost": 8581734.0,
+  "elapsed_seconds": 2115.17,
+  "events_valid_cases": 1000,
+  "failure_reasons": {
+    "expected_at_least_1_handoff_in_long_2w": 3,
+    "mainline_check_failed:mismatch in out_a.txt: got '', want 'A328,A195,A284,A223,A128,A640,A150,A735,A653,A394,A123'": 1,
+    "mainline_check_failed:mismatch in out_a.txt: got '', want 'A361,A803,A490,A837,A875,A214,A139,A567,A575,A713,A691,A589,A431'": 1,
+    "mainline_check_failed:mismatch in out_a.txt: got '', want 'A720,A589,A815,A661,A827,A245,A573,A171,A552,A648,A487'": 1,
+    "mainline_check_failed:mismatch in out_b.txt: got '', want 'B348,B433,B414,B818,B734,B866,B966,B812,B712,B342'": 1,
+    "mainline_check_failed:mismatch in out_b.txt: got '', want 'B506,B311,B174,B697,B829,B162,B402,B746,B909,B555'": 1,
+    "mainline_check_failed:mismatch in out_b.txt: got '', want 'B896,B614,B936,B707,B159,B915,B290,B572,B407,B192,B888,B910,B717'": 1,
+    "mainline_check_failed:mismatch in out_b.txt: got '', want 'B951,B420,B712,B363,B521,B377,B248,B905,B762,B886'": 1,
+    "mainline_check_failed:mismatch in out_b.txt: got 'B388, B907, B255, B709, B630, B776, B631, B775, B815, B660, B967, B640, B288', want 'B388,B9": 1,
+    "orch_exit=1": 10,
+    "orch_status=partial,want=ok": 10
+  },
+  "input_tokens": 33738534,
+  "orch_mean_wall_speedup": 2.04,
+  "output_tokens": 1382160,
+  "pass_rate_pct": 98.6,
+  "passed": 986,
+  "planned": 1000,
+  "shapes": {
+    "handoff.chain-endurance": {
+      "degraded": 1,
+      "events_valid": 100,
+      "handoffs": 176,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 0
+    },
+    "handoff.log-forensics": {
+      "degraded": 1,
+      "events_valid": 100,
+      "handoffs": 119,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 0
+    },
+    "handoff.pipeline-soft": {
+      "degraded": 1,
+      "events_valid": 100,
+      "handoffs": 128,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 0
+    },
+    "handoff.schema-migration": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 90,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 0
+    },
+    "orch.disjoint-3w": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 125
+    },
+    "orch.disjoint-4w-fanin": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 497
+    },
+    "orch.long-handoff-2w": {
+      "degraded": 2,
+      "events_valid": 100,
+      "handoffs": 335,
+      "passed": 89,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 1
+    },
+    "orch.same-line-isolation": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 12
+    },
+    "orch.shared-file-clean": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 24
+    },
+    "orch.write-skew-repair": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 97,
+      "planned": 100,
+      "repair_rounds": 105,
+      "stale_retries": 14
+    }
+  },
+  "total_handoffs": 848
+}
