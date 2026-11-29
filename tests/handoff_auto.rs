@@ -177,6 +177,7 @@ fn soft_handoff_triggers_at_green_validate_and_reuses_new_prefix() {
     assert_eq!(event["data"]["trigger"], "soft_milestone");
     assert_eq!(event["data"]["degraded"], false);
     assert_eq!(event["data"]["epoch"], 1);
+    assert_eq!(event["data"]["note_usage"]["input_tokens"], 50);
     let packet = blob(&base, event["data"]["packet"].as_str().unwrap());
     assert_eq!(packet["semantics"]["in_progress"], "Working on the parser.");
     assert_eq!(packet["semantics"]["completed"][0], "read the file");

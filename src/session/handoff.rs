@@ -144,11 +144,12 @@ fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, Str
         return Err("Cannot hand off while tool calls are pending. Resume or continue first.".to_owned());
     }
     let semantics = note.map(|text| SemanticNote { in_progress: text.to_owned(), ..SemanticNote::default() });
-    record(session, &cp, HandoffTrigger::Manual, semantics, false).map(|(info, _)| info)
+    record(session, &cp, HandoffTrigger::Manual, semantics, false, None).map(|(info, _)| info)
 }
 
 fn record(
     session: &mut Session, cp: &Checkpoint, trigger: HandoffTrigger, semantics: Option<SemanticNote>, degraded: bool,
+    note_usage: Option<serde_json::Value>,
 ) -> Result<(HandoffInfo, serde_json::Value), String> {
     let epoch = cp.epoch + 1;
     let from_event = session.journal.events.len();
@@ -179,6 +180,7 @@ fn record(
         "seed_bytes": seed_bytes,
         "pre_handoff_input_tokens": packet.pre_handoff_input_tokens,
         "degraded": degraded,
+        "note_usage": note_usage,
     });
     let event_seq = session.journal.append(cp.run, "handoff", data)?;
     Ok((HandoffInfo {
@@ -315,8 +317,8 @@ impl Session {
                 "Handoff limit reached ({MAX_HANDOFFS_PER_RUN} per run). Continue the task with a correction or start a new run."
             ));
         }
-        let (semantics, degraded) = self.request_semantic_note(client, cp);
-        let (_, seed_input) = record(self, cp, trigger, semantics, degraded)?;
+        let (semantics, degraded, note_usage) = self.request_semantic_note(client, cp);
+        let (_, seed_input) = record(self, cp, trigger, semantics, degraded, note_usage)?;
         cp.input = seed_input.as_array().cloned().unwrap_or_default();
         cp.epoch += 1;
         cp.handoff_count += 1;
@@ -328,19 +330,25 @@ impl Session {
         Ok(())
     }
 
-    fn request_semantic_note(&self, client: &ResponsesClient, cp: &Checkpoint) -> (Option<SemanticNote>, bool) {
+    fn request_semantic_note(&self, client: &ResponsesClient, cp: &Checkpoint) -> (Option<SemanticNote>, bool, Option<serde_json::Value>) {
         let mut input = cp.input.clone();
         input.push(json!({"role":"user","content":HANDOFF_NOTE_PROMPT}));
         let body = client.request_body(&input, Some(super::compact::INSTRUCTIONS), &[]);
         match client.send_turn(&body, &mut NoopRunObserver) {
             Ok(response) => {
+                let usage = Some(json!({
+                    "input_tokens": response.usage.input_tokens,
+                    "cached_input_tokens": response.usage.cached_input_tokens,
+                    "output_tokens": response.usage.output_tokens,
+                    "total_tokens": response.usage.total_tokens,
+                }));
                 let text = extract_final_text(&response.output_items);
                 match parse_semantic_note(&text) {
-                    Some(note) => (Some(note), false),
-                    None => (None, true),
+                    Some(note) => (Some(note), false, usage),
+                    None => (None, true, usage),
                 }
             }
-            Err(_) => (None, true),
+            Err(_) => (None, true, None),
         }
     }
 }
