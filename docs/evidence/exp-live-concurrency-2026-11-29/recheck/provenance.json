@@ -1,0 +1,27 @@
+{
+  "binary": {
+    "path": "target/debug/source_harness.exe",
+    "sha256": "c056e7b0195128291fd8fb12e57d3c852b21cac3007c95d4e2c0d942d7b132cd"
+  },
+  "branch": "exp/live-concurrency-timeline",
+  "cases": {
+    "count": 15,
+    "sha256": "8704e0feae23552243969b8bad926a6b911274a29e2636227a935d194a241c03"
+  },
+  "commit": "66ad60c3b52976b5f9243ee8a9126fa427c765b3",
+  "settings": {
+    "base_url": "http://127.0.0.1:3425/v1",
+    "groups": [
+      "parallel-3",
+      "write-skew",
+      "same-line",
+      "timeline"
+    ],
+    "model": "auto/deepseek-v4.1-flash-1017"
+  },
+  "summary": {
+    "evaluated": 15,
+    "passed": 14,
+    "sha256": "b91fb8368f675f5a488c4c5c4889066bc00db4224d4e9cc6d828166fbcbccc1d"
+  }
+}
