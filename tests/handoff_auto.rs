@@ -87,6 +87,9 @@ fn gateway(replies: Vec<Reply>) -> (String, Arc<Mutex<Vec<Value>>>, thread::Join
                     Err(error) => panic!("mock gateway accept failed: {error}"),
                 }
             };
+            // Windows inherits the listener's non-blocking mode on accepted
+            // sockets; flip back so the request reader can block on headers.
+            stream.set_nonblocking(false).unwrap();
             let body = request(&mut stream);
             recorded.lock().unwrap().push(body);
             respond(stream, reply);
