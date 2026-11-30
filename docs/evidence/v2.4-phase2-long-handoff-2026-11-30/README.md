@@ -65,7 +65,7 @@ was introduced by `b22f055`, so the control ran with its hardcoded cap of 6.
 | Stale retries | 5 | 8 |
 | Repair rounds | 0 | 0 |
 | Max handoffs in one case | 11 | 11 |
-| `HANDOFF_LIMIT_REACHED` | 0 | 0 |
+| `HANDOFF_LIMIT_REACHED` | 0 | 1 |
 
 \* `effective = input - 0.9 * cached` (cache read priced at 1/10 of input), the same
 formula used in the v2.2 phase 3 evidence.
@@ -78,10 +78,10 @@ Phase 2 versus control: pass-neutral, 1 fewer degraded handoff, +0.71 pp cache h
 1. **Pass rate.** 96/100 versus v2.3's 91/100, but the control also reaches 96/100.
    The +5 over v2.3 comes from the already-committed `f51ae8a` corpus calibration
    (window 5200 -> 6000 and a one-shot retry), not from the ledger or the higher cap.
-2. **`HANDOFF_LIMIT_REACHED`.** Zero in both arms; no case exceeded 11 handoffs.
-   At the 6000-token window the cap is not binding even at the old value 6, so the
-   three v2.3 cap pauses were a 5200-window artifact of 13-module chains. The
-   configurable cap remains a safety net for smaller windows.
+2. **`HANDOFF_LIMIT_REACHED`.** Zero in Phase 2 versus 1 in control
+   (`orch.long-handoff-2w.003` paused with `HANDOFF_LIMIT_REACHED` at the old hardcoded
+   per-worker cap of 6). Phase 2's sole 11-handoff failure (`orch.long-handoff-2w.086`)
+   did not hit the handoff cap and paused on `MODEL_TURN_LIMIT` instead.
 3. **Cache and degradation.** 77.98% versus 77.27% (+0.71 pp), 1 degraded handoff in
    both arms. The ledger snapshot and the supersedes-aware note prompt do not break
    static-prefix reuse; the fewer handoffs also mean fewer epoch-boundary cache
@@ -96,7 +96,7 @@ Phase 2 (4):
 | `orch.long-handoff-2w.004` | `expected_at_least_1_handoff_in_long_2w` | 0 | 13.1 s |
 | `orch.long-handoff-2w.029` | `expected_at_least_1_handoff_in_long_2w` | 0 | 13.1 s |
 | `orch.long-handoff-2w.046` | `expected_at_least_1_handoff_in_long_2w` | 0 | 12.2 s |
-| `orch.long-handoff-2w.086` | `orch_status=partial`, `orch_exit=1`, `out_a.txt` empty | 11 | 131.5 s |
+| `orch.long-handoff-2w.086` | `orch_status=partial`, `orch_exit=1`, `out_a.txt` empty (`MODEL_TURN_LIMIT`) | 11 | 131.5 s |
 
 Control (4):
 
@@ -105,7 +105,7 @@ Control (4):
 | `orch.long-handoff-2w.071` | `expected_at_least_1_handoff_in_long_2w` | 0 | 17.2 s |
 | `orch.long-handoff-2w.088` | `expected_at_least_1_handoff_in_long_2w` | 0 | 15.8 s |
 | `orch.long-handoff-2w.049` | `out_b.txt` written space-separated instead of comma-separated | 1 | 27.9 s |
-| `orch.long-handoff-2w.003` | `orch_status=partial`, `orch_exit=1`, `out_a.txt` empty | 11 | 112.2 s |
+| `orch.long-handoff-2w.003` | `orch_status=partial`, `orch_exit=1`, `out_a.txt` empty (`HANDOFF_LIMIT_REACHED`) | 11 | 112.2 s |
 
 Both arms fail in the same classes. The zero-handoff runs are structural: the model
 reads a subset of the modules and answers in 12-17 s, before the 6000-token watermark.
