@@ -442,6 +442,11 @@ impl AppState {
                 if delta.is_empty() {
                     return;
                 }
+                if self.metrics.ttft_sec.is_none() {
+                    if let Some(started) = self.turn_started {
+                        self.metrics.ttft_sec = Some(started.elapsed().as_secs_f64());
+                    }
+                }
                 self.activity = ActivityMode::Thinking;
                 let elapsed = self.elapsed_sec();
                 match self.entries.last_mut() {

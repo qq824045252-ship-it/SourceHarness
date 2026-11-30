@@ -269,14 +269,15 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     let visible_height = chunks[0].height as usize;
-    let total_lines = wrapped_line_count(&lines, chunks[0].width);
-    let max_scroll = total_lines.saturating_sub(visible_height) as u16;
-    let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll));
+    let visual_lines = wrap_lines_exact(lines, chunks[0].width.saturating_sub(1).max(1));
+    let total_lines = visual_lines.len();
+    let max_scroll = total_lines.saturating_sub(visible_height);
+    let offset_from_bottom = (state.scroll_from_bottom as usize).min(max_scroll);
+    let start = max_scroll.saturating_sub(offset_from_bottom);
+    let end = (start + visible_height).min(total_lines);
+    let page = visual_lines[start..end].to_vec();
 
-    let convo = Paragraph::new(lines)
-        .style(Style::default().bg(BG_MAIN).fg(FG_PRIMARY))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
+    let convo = Paragraph::new(page).style(Style::default().bg(BG_MAIN).fg(FG_PRIMARY));
     frame.render_widget(convo, chunks[0]);
 
     // Mutually-exclusive inline activity line
@@ -533,7 +534,11 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     let ctx_pct = ((m.ctx_tokens as f64 / m.ctx_window.max(1) as f64) * 100.0)
         .round()
         .clamp(0.0, 100.0) as usize;
-    let filled = ((ctx_pct + 5) / 10).min(10);
+    let filled = if m.ctx_tokens > 0 {
+        ((ctx_pct + 5) / 10).clamp(1, 10)
+    } else {
+        0
+    };
     let gauge_color = if ctx_pct >= 85 {
         ROSE
     } else if ctx_pct >= 65 {
@@ -541,6 +546,7 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         EMERALD
     };
+    let uncached_in = m.in_tokens.saturating_sub(m.cache_tokens);
     let cache_pct = if m.in_tokens > 0 {
         (m.cache_tokens as f64 / m.in_tokens as f64) * 100.0
     } else {
@@ -569,7 +575,7 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(FG_DIM),
         ),
         Span::styled("· ", Style::default().fg(FG_FAINT)),
-        Span::styled(format!("In {} ", format_compact_tokens(m.in_tokens)), Style::default().fg(FG_MUTED)),
+        Span::styled(format!("In {} ", format_compact_tokens(uncached_in)), Style::default().fg(FG_MUTED)),
         Span::styled(
             format!("Cache {} ", format_compact_tokens(m.cache_tokens)),
             Style::default().fg(FG_MUTED),
@@ -705,39 +711,44 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
     spans
 }
 
-fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
-    let w = width.max(1) as usize;
-    lines
-        .iter()
-        .map(|line| {
-            let mut rows = 0usize;
-            let mut col = 0usize;
-            let mut any = false;
-            for span in &line.spans {
-                for word in span.content.split_inclusive(char::is_whitespace) {
-                    any = true;
-                    let ww = Span::raw(word).width();
-                    if col > 0 && col + ww > w {
-                        rows += 1;
-                        col = 0;
+fn wrap_lines_exact(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    let max_w = width.max(1) as usize;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.spans.is_empty() {
+            out.push(Line::raw(""));
+            continue;
+        }
+        let mut cur_spans: Vec<Span<'static>> = Vec::new();
+        let mut cur_w = 0usize;
+        let mut emitted = false;
+        for span in line.spans {
+            let style = span.style;
+            let mut chunk = String::new();
+            for ch in span.content.chars() {
+                let mut buf = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut buf);
+                let ch_w = Span::raw(&*encoded).width().max(1);
+                if cur_w + ch_w > max_w && (cur_w > 0 || !chunk.is_empty()) {
+                    if !chunk.is_empty() {
+                        cur_spans.push(Span::styled(std::mem::take(&mut chunk), style));
                     }
-                    if ww >= w {
-                        rows += ww / w;
-                        col = ww % w;
-                    } else {
-                        col += ww;
-                    }
+                    out.push(Line::from(std::mem::take(&mut cur_spans)));
+                    cur_w = 0;
+                    emitted = true;
                 }
+                chunk.push(ch);
+                cur_w += ch_w;
             }
-            if !any {
-                1
-            } else if col == 0 && rows > 0 {
-                rows
-            } else {
-                rows + 1
+            if !chunk.is_empty() {
+                cur_spans.push(Span::styled(chunk, style));
             }
-        })
-        .sum()
+        }
+        if !cur_spans.is_empty() || !emitted {
+            out.push(Line::from(cur_spans));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -863,13 +874,38 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_line_count_accounts_for_cjk_and_long_paragraphs() {
+    fn wrap_lines_exact_never_exceeds_viewport_width_and_keeps_tail() {
         let lines = vec![
             Line::raw(""),
             Line::from("杭州今天天气晴朗温度二十二度湿度百分之四十七风速八公里每小时"),
         ];
-        // 28 CJK chars = 56 display cols; at width 20 -> ceil(56/20) = 3 rows, plus 1 empty line = 4 rows.
-        assert_eq!(wrapped_line_count(&lines, 20), 4);
+        let wrapped = wrap_lines_exact(lines, 20);
+        // 28 CJK chars = 56 cols; at width 20 -> 3 visual rows + 1 empty line = 4 rows.
+        assert_eq!(wrapped.len(), 4);
+        assert!(wrapped.iter().all(|l| l.width() <= 20));
+        assert!(wrapped.last().unwrap().to_string().ends_with("每小时"));
+    }
+
+    #[test]
+    fn conversation_pane_scrolls_between_the_true_head_and_tail() {
+        let mut state = sample_state();
+        state.sidebar_open = false;
+        state.entries.clear();
+        for i in 0..40 {
+            state.entries.push(ConversationEntry::Assistant {
+                text: format!("L{i:02} 杭州今天天气晴朗温度二十二度湿度百分之四十七风速八公里每小时"),
+                streaming: false,
+            });
+        }
+
+        state.scroll_from_bottom = 0;
+        let tail = render_at(60, 20, &state);
+        assert!(tail.contains("L39"), "tail of the log must stay visible");
+
+        state.scroll_from_bottom = u16::MAX;
+        let head = render_at(60, 20, &state);
+        assert!(head.contains("L00"), "scrolling up must reach the first line");
+        assert!(!head.contains("L39"));
     }
 
     #[test]
