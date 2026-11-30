@@ -1,5 +1,5 @@
 use super::journal::{atomic_write_durable, revision, Journal};
-use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_RESPONSE_BYTES};
+use crate::budget::{json_byte_len, truncate_head_tail_utf8, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -216,8 +216,8 @@ pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool,
         if !text.is_empty() { text.push('\n'); }
         text.push_str(&error);
     }
-    let (preview, _) = truncate_utf8_bytes(&text, 2048);
-    Ok((outcome.exit_code == Some(0), outcome.exit_code, outcome.timed_out, preview.to_owned()))
+    let (preview, _) = truncate_head_tail_utf8(&text, 2048, 512);
+    Ok((outcome.exit_code == Some(0), outcome.exit_code, outcome.timed_out, preview))
 }
 
 fn env_pairs(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
@@ -436,7 +436,7 @@ pub(super) fn finalize_executed(ctx: &WorkspaceContext, journal: &mut Journal, r
         artifacts.insert(rel, journal.put(&data)?);
     }
 
-    let (preview, preview_clipped) = truncate_utf8_bytes(&output, 2048);
+    let (preview, preview_clipped) = truncate_head_tail_utf8(&output, 2048, 512);
     let mut result = json!({
         "status": "ok", "check": check, "operation": operation, "passed": status == Some(0) && input_revisions_stable,
         "exit_code": status, "timed_out": timed_out, "launch_error": launch_error,

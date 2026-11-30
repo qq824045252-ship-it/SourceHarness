@@ -364,11 +364,31 @@ fn numbered_text(result: &Value, budget: usize) -> String {
         }
         _ => format!("{label:?}\n"),
     };
-    if text.len() + 256 >= budget { text = format!("{}\n", result["result_ref"].as_str().unwrap_or("Output")); }
+    let outline_block = if budget >= 2048 {
+        result["outline"]
+            .as_array()
+            .filter(|arr| !arr.is_empty())
+            .map(|arr| {
+                let mut block = String::from("\nOutline (remaining symbols):");
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if block.len() + s.len() + 1 > 1024 { break; }
+                        block.push('\n');
+                        block.push_str(s);
+                    }
+                }
+                block
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let reserve = 256 + outline_block.len();
+    if text.len() + reserve >= budget { text = format!("{}\n", result["result_ref"].as_str().unwrap_or("Output")); }
     let mut consumed = 0;
     for (offset, line) in content.split_inclusive('\n').enumerate() {
         let prefix = format!("{}\t", start + offset as u64);
-        let available = budget.saturating_sub(256 + text.len() + prefix.len());
+        let available = budget.saturating_sub(reserve + text.len() + prefix.len());
         if available == 0 { break; }
         let (part, clipped) = truncate_utf8_bytes(line, available);
         text.push_str(&prefix);
@@ -384,6 +404,9 @@ fn numbered_text(result: &Value, budget: usize) -> String {
             let reference = result["result_ref"].as_str().unwrap_or("");
             let _ = write!(text, "\nMore: read(result_ref={reference:?}, start_byte={next}).");
         }
+    }
+    if !outline_block.is_empty() && text.len() + outline_block.len() <= budget {
+        text.push_str(&outline_block);
     }
     text
 }

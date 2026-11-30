@@ -1,7 +1,7 @@
 use super::journal::Journal;
 use super::tools::{parse, rejected, Reply};
 use super::validation::save_workspace;
-use crate::budget::truncate_utf8_bytes;
+use crate::budget::truncate_head_tail_utf8;
 use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -56,7 +56,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         text.push_str("stderr:\n");
         text.push_str(&String::from_utf8_lossy(&err));
     }
-    let (preview, clipped) = truncate_utf8_bytes(&text, 2048);
+    let (preview, clipped) = truncate_head_tail_utf8(&text, 2048, 512);
     let folded = clipped || !complete;
     let workspace_revision = save_workspace(ctx, journal)?;
     let artifact = journal.artifact(run, json!({"kind": "exec", "operation": operation}), text.as_bytes())?;

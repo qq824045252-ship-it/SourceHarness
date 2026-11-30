@@ -486,3 +486,79 @@ fn atomic_writes_replace_content_without_leaving_temporary_files() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(names, vec!["note.txt".to_owned()]);
 }
+
+#[test]
+fn head_tail_truncation_preserves_head_and_tail_within_budget_and_utf8() {
+    let short = "hello\nworld\n";
+    let (same, clipped) = crate::budget::truncate_head_tail_utf8(short, 2048, 512);
+    assert!(!clipped);
+    assert_eq!(same, short);
+
+    let mut body = String::from("HEADER_START\n");
+    for i in 0..200 {
+        body.push_str(&format!("middle line {i:03} 中文字段 padding_text_here\n"));
+    }
+    body.push_str("FINAL_ERROR: assertion failed at line 999\n");
+    let (preview, clipped) = crate::budget::truncate_head_tail_utf8(&body, 2048, 512);
+    assert!(clipped);
+    assert!(preview.len() <= 2048, "preview len {} exceeded 2048", preview.len());
+    assert!(preview.contains("HEADER_START"), "{preview}");
+    assert!(preview.contains("... [omitted "), "{preview}");
+    assert!(preview.contains("FINAL_ERROR: assertion failed at line 999"), "{preview}");
+
+    let (tiny, clipped) = crate::budget::truncate_head_tail_utf8("汉字测试".repeat(20).as_str(), 16, 8);
+    assert!(clipped);
+    assert!(tiny.len() <= 16);
+}
+
+#[test]
+fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut src = String::from("pub fn first_fn() {\n");
+    for i in 0..220 {
+        src.push_str(&format!("    let _x_{i} = {i}; // padding comment to force folding across page boundary\n"));
+    }
+    src.push_str("}\n\npub(crate) struct HiddenState {\n    pub count: usize,\n}\n\nimpl HiddenState {\n    pub fn tail_helper(&self) -> usize { self.count }\n}\n");
+    fs::write(root.path().join("big.rs"), &src).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let full = read(&ctx, &mut journal, 1, &json!({"path": "big.rs"})).unwrap();
+    assert_eq!(full["delivery"], "folded");
+    assert!(json_byte_len(&full) <= 8192);
+    let outline = full["outline"].as_array().expect("expected outline array");
+    let joined = outline.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(joined.contains("pub(crate) struct HiddenState"), "{joined}");
+    assert!(joined.contains("pub fn tail_helper"), "{joined}");
+    assert!(!joined.contains("pub fn first_fn"), "visible head symbol should not be duplicated: {joined}");
+
+    let rendered = compact::present("read", &full, None).as_str().unwrap().to_owned();
+    assert!(rendered.len() <= 8192);
+    assert!(rendered.contains("Outline (remaining symbols):"), "{rendered}");
+    assert!(rendered.contains("HiddenState"), "{rendered}");
+
+    // Narrow range read must not attach outline.
+    let narrow = read(&ctx, &mut journal, 1, &json!({"path": "big.rs", "start_line": 1, "line_count": 5})).unwrap();
+    assert!(narrow.get("outline").is_none(), "{narrow}");
+}
+
+#[test]
+fn search_truncates_long_lines_and_reports_per_file_distribution_without_starvation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut noisy = String::new();
+    for i in 0..35 {
+        noisy.push_str(&format!("needle_{i} {}\n", "x".repeat(400)));
+    }
+    fs::write(root.path().join("a_noisy.txt"), &noisy).unwrap();
+    fs::write(root.path().join("z_target.txt"), "needle_important_hit\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let res = compact::read(&ctx, &mut journal, 1, &json!({"path": ".", "pattern": "needle_"})).unwrap();
+    assert_eq!(res["total_matches"], 36);
+    assert_eq!(res["files_matched"], 2);
+    let content = res["content"].as_str().unwrap();
+    assert!(content.contains("Files: a_noisy.txt (35), z_target.txt (1)"), "{content}");
+    assert!(content.contains("z_target.txt:1\tneedle_important_hit"), "{content}");
+    assert!(content.contains("..."), "expected long hit line truncation: {content}");
+}

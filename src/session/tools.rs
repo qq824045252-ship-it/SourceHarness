@@ -1,5 +1,5 @@
 use super::journal::{revision, sync_dir, Artifact, Journal};
-use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_RESPONSE_BYTES};
+use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_HIT_TEXT_BYTES, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -252,6 +252,110 @@ fn line_location(lines: &[usize], byte: usize) -> usize {
     lines.partition_point(|&start| start <= byte).min(lines.len().saturating_sub(1)).max(1)
 }
 
+fn strip_rust_vis(s: &str) -> &str {
+    let Some(after) = s.strip_prefix("pub") else { return s; };
+    if let Some(rest) = after.strip_prefix(' ') {
+        return rest;
+    }
+    if let Some(after_paren) = after.strip_prefix('(') {
+        if let Some(close) = after_paren.find(')') {
+            return after_paren[close + 1..].trim_start();
+        }
+    }
+    s
+}
+
+fn is_outline_line(ext: &str, line: &str) -> bool {
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() { return false; }
+    match ext {
+        "rs" => {
+            if indent > 4 { return false; }
+            let rest = strip_rust_vis(trimmed);
+            let is_fn = rest.starts_with("fn ")
+                || rest.starts_with("async fn ")
+                || rest.starts_with("const fn ")
+                || rest.starts_with("unsafe fn ")
+                || rest.starts_with("extern \"");
+            if indent > 0 { return is_fn; }
+            is_fn
+                || rest.starts_with("struct ")
+                || rest.starts_with("enum ")
+                || rest.starts_with("trait ")
+                || rest.starts_with("impl ")
+                || rest.starts_with("impl<")
+                || rest.starts_with("mod ")
+                || rest.starts_with("type ")
+                || rest.starts_with("macro_rules! ")
+        }
+        "py" => {
+            if indent > 4 { return false; }
+            trimmed.starts_with("def ")
+                || trimmed.starts_with("async def ")
+                || (indent == 0 && trimmed.starts_with("class "))
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            if indent > 0 { return false; }
+            let rest = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+            let rest = rest.strip_prefix("default ").unwrap_or(rest);
+            let rest = rest.strip_prefix("declare ").unwrap_or(rest);
+            let rest = rest.strip_prefix("async ").unwrap_or(rest);
+            rest.starts_with("function ")
+                || rest.starts_with("class ")
+                || rest.starts_with("interface ")
+                || rest.starts_with("type ")
+                || rest.starts_with("enum ")
+        }
+        "go" => indent == 0 && (trimmed.starts_with("func ") || trimmed.starts_with("type ")),
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "java" | "cs" => {
+            if indent > 0 { return false; }
+            trimmed.starts_with("class ")
+                || trimmed.starts_with("struct ")
+                || trimmed.starts_with("enum ")
+                || trimmed.starts_with("interface ")
+                || trimmed.starts_with("namespace ")
+                || trimmed.starts_with("public class ")
+                || trimmed.starts_with("public interface ")
+        }
+        "md" => indent == 0 && (trimmed.starts_with("# ") || trimmed.starts_with("## ")),
+        _ => false,
+    }
+}
+
+fn extract_outline(path: &str, text: &str, after_line: usize, max_entries: usize, max_bytes: usize) -> Vec<String> {
+    let Some(ext) = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if line_no <= after_line || !is_outline_line(ext.as_str(), line) {
+            continue;
+        }
+        let trimmed = line.trim().trim_end_matches(['{', ':']).trim_end();
+        if trimmed.is_empty() { continue; }
+        let (sig, clipped) = truncate_utf8_bytes(trimmed, 80);
+        let entry = if clipped {
+            format!("L{line_no}: {sig}...")
+        } else {
+            format!("L{line_no}: {sig}")
+        };
+        let cost = entry.len() + 4;
+        if out.len() >= max_entries || bytes + cost > max_bytes {
+            break;
+        }
+        bytes += cost;
+        out.push(entry);
+    }
+    out
+}
+
 fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs) -> Reply {
     let text = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
     let lines = line_offsets(text);
@@ -278,21 +382,43 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs) -> Reply {
         return Ok(error);
     };
     let (eol, trailing_newline) = (detect_eol(text), text.ends_with('\n'));
+    let is_full_workspace_read = artifact.source["kind"] == "workspace"
+        && start == 0
+        && args.start_line.is_none()
+        && args.end_line.is_none()
+        && args.line_count.is_none()
+        && args.start_byte.is_none()
+        && args.end_byte.is_none();
+    let outline_path = is_full_workspace_read
+        .then(|| artifact.source["path"].as_str())
+        .flatten();
     let mut content = truncate_utf8_bytes(&text[start..end], 6144).0;
+    if start + content.len() < end && outline_path.is_some() {
+        content = truncate_utf8_bytes(&text[start..end], 5120).0;
+    }
     loop {
         let stop = start + content.len();
+        let end_line = line_location(&lines, stop.saturating_sub(1).max(start));
         let mut result = json!({
             "status": "ok", "delivery": if stop < end { "folded" } else { "inline" },
             "source": artifact.source, "result_ref": artifact.result_ref, "revision": artifact.revision,
             "total_bytes": text.len(), "total_lines": count, "eol": eol, "trailing_newline": trailing_newline,
             "range": {
                 "byte_start": start, "byte_end": stop,
-                "start_line": line_location(&lines, start), "end_line": line_location(&lines, stop.saturating_sub(1).max(start))
+                "start_line": line_location(&lines, start), "end_line": end_line
             },
             "coverage": {"requested_bytes": end - start, "returned_bytes": content.len(), "complete": stop == end},
             "content": content
         });
-        if stop < end { result["next"] = json!({"result_ref": artifact.result_ref, "start_byte": stop, "end_byte": end}); }
+        if stop < end {
+            result["next"] = json!({"result_ref": artifact.result_ref, "start_byte": stop, "end_byte": end});
+            if let Some(path) = outline_path {
+                let outline = extract_outline(path, text, end_line, 32, 1024);
+                if !outline.is_empty() {
+                    result["outline"] = json!(outline);
+                }
+            }
+        }
         if json_byte_len(&result) <= MAX_RESPONSE_BYTES { return Ok(result); }
         if content.is_empty() { return Ok(rejected("METADATA_LIMIT", "Source metadata exceeds the result budget.")); }
         content = truncate_utf8_bytes(content, content.len() / 2).0;
@@ -338,6 +464,10 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     Ok(res)
 }
 
+const MAX_SEARCH_HITS: usize = 100;
+const MAX_HITS_PER_FILE_IN_DIR: usize = 20;
+const MAX_DISTRIBUTION_FILES: usize = 20;
+
 fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &ReadArgs) -> Reply {
     let pat = args.pattern.as_deref().unwrap_or("");
     if pat.is_empty() { return Ok(rejected("INVALID_ARGUMENT", "pattern must be nonempty.")); }
@@ -346,12 +476,28 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
     } else { None };
     let matches_line = |line: &str| re.as_ref().map_or_else(|| line.contains(pat), |r| r.is_match(line));
     let (mut total, mut hits) = (0usize, Vec::new());
-    let mut scan_text = |label: &str, text: &str| {
+    let mut file_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut per_file_capped = false;
+    let mut scan_text = |label: &str, text: &str, per_file_limit: usize| {
+        let mut file_hits = 0usize;
         for (i, line) in text.lines().enumerate() {
             if matches_line(line) {
                 total += 1;
-                if hits.len() < 100 { hits.push(format!("{label}:{}\t{line}", i + 1)); }
+                file_hits += 1;
+                if file_hits <= per_file_limit && hits.len() < MAX_SEARCH_HITS {
+                    let (snippet, clipped) = truncate_utf8_bytes(line, MAX_HIT_TEXT_BYTES);
+                    if clipped {
+                        hits.push(format!("{label}:{}\t{snippet}...", i + 1));
+                    } else {
+                        hits.push(format!("{label}:{}\t{snippet}", i + 1));
+                    }
+                } else if file_hits > per_file_limit {
+                    per_file_capped = true;
+                }
             }
+        }
+        if file_hits > 0 {
+            *file_counts.entry(label.to_owned()).or_insert(0) += file_hits;
         }
     };
     let label = match (&args.path, &args.result_ref) {
@@ -361,14 +507,16 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
                 let (files, _) = walk(&file, ctx.config().max_list_entries)?;
                 for f in files {
                     if let Ok(Some(bytes)) = file_bytes(&f, ctx.config().max_file_bytes) {
-                        if let Ok(s) = std::str::from_utf8(&bytes) { scan_text(&ctx.relative_display(&f), s); }
+                        if let Ok(s) = std::str::from_utf8(&bytes) {
+                            scan_text(&ctx.relative_display(&f), s, MAX_HITS_PER_FILE_IN_DIR);
+                        }
                     }
                 }
             } else {
                 let bytes = match file_bytes(&file, ctx.config().max_file_bytes) {
                     Ok(Some(b)) => b, Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")), Err(e) => return Ok(e),
                 };
-                scan_text(&rel, std::str::from_utf8(&bytes).map_err(|e| e.to_string())?);
+                scan_text(&rel, std::str::from_utf8(&bytes).map_err(|e| e.to_string())?, MAX_SEARCH_HITS);
             }
             rel
         }
@@ -376,7 +524,7 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
             Some(a) if p.as_deref().is_none_or(|x| a.source["path"].as_str() == Some(x)) => {
                 let raw = journal.get(&a.revision)?;
                 let lbl = a.source["path"].as_str().unwrap_or(reference).to_owned();
-                scan_text(&lbl, std::str::from_utf8(&raw).map_err(|e| e.to_string())?);
+                scan_text(&lbl, std::str::from_utf8(&raw).map_err(|e| e.to_string())?, MAX_SEARCH_HITS);
                 lbl
             }
             Some(_) => return Ok(rejected("SOURCE_MISMATCH", "The supplied path does not identify the stored snapshot's source.")),
@@ -384,15 +532,41 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
         },
         _ => return Ok(rejected("INVALID_ARGUMENT", "Supply either path or result_ref with pattern.")),
     };
-    let body = if hits.is_empty() { format!("No matches for {pat:?}.\n") }
-        else if total > hits.len() { format!("{total} matches (showing first {}):\n{}\n", hits.len(), hits.join("\n")) }
-        else { format!("{total} matches:\n{}\n", hits.join("\n")) };
+    let mut header = if hits.is_empty() {
+        format!("No matches for {pat:?}.\n")
+    } else if total > hits.len() {
+        let cap_note = if per_file_capped { format!(", up to {MAX_HITS_PER_FILE_IN_DIR}/file") } else { String::new() };
+        format!("{total} matches across {} file(s) (showing {}{cap_note}):\n", file_counts.len(), hits.len())
+    } else {
+        format!("{total} matches:\n")
+    };
+    if file_counts.len() > 1 {
+        let mut ranked: Vec<(&String, &usize)> = file_counts.iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let summary: Vec<String> = ranked
+            .iter()
+            .take(MAX_DISTRIBUTION_FILES)
+            .map(|(f, n)| format!("{f} ({n})"))
+            .collect();
+        let more = if ranked.len() > MAX_DISTRIBUTION_FILES {
+            format!(", ... (+{} files)", ranked.len() - MAX_DISTRIBUTION_FILES)
+        } else {
+            String::new()
+        };
+        header.push_str(&format!("Files: {}{more}\n", summary.join(", ")));
+    }
+    let body = if hits.is_empty() {
+        header
+    } else {
+        format!("{header}{}\n", hits.join("\n"))
+    };
     let art = journal.artifact(run, json!({"kind": "search", "path": label, "pattern": pat}), body.as_bytes())?;
     let mut res = read_page(body.as_bytes(), &art, &ReadArgs {
         path: None, result_ref: None, pattern: None, regex: None,
         start_line: None, end_line: None, line_count: None, start_byte: None, end_byte: None,
     })?;
     res["total_matches"] = json!(total);
+    res["files_matched"] = json!(file_counts.len());
     Ok(res)
 }
 
