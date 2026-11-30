@@ -1,3 +1,4 @@
+use crate::budget::truncate_utf8_bytes;
 use crate::transport::{HandoffEvent, RunObserver, ToolCallTrace, TurnMetrics};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
@@ -14,6 +15,10 @@ pub struct EventSink(Arc<Mutex<Box<dyn Write + Send>>>);
 impl EventSink {
     pub fn stderr() -> Self {
         Self(Arc::new(Mutex::new(Box::new(io::stderr()))))
+    }
+
+    pub fn stdout() -> Self {
+        Self(Arc::new(Mutex::new(Box::new(io::stdout()))))
     }
 
     pub fn file(path: &Path) -> Result<Self, String> {
@@ -42,11 +47,17 @@ impl EventSink {
 pub struct JsonlObserver {
     sink: EventSink,
     worker: Option<String>,
+    emit_deltas: bool,
+    current_turn: usize,
 }
 
 impl JsonlObserver {
     pub fn new(sink: EventSink, worker: Option<String>) -> Self {
-        Self { sink, worker }
+        Self { sink, worker, emit_deltas: false, current_turn: 0 }
+    }
+
+    pub fn with_streaming(sink: EventSink, worker: Option<String>) -> Self {
+        Self { sink, worker, emit_deltas: true, current_turn: 0 }
     }
 
     fn emit_event(&self, event: &str, mut body: Value) {
@@ -68,6 +79,66 @@ impl JsonlObserver {
                 "session": session,
                 "model": model,
                 "context_window": context_window,
+            }),
+        );
+    }
+
+    pub fn emit_session_ready(
+        &self,
+        session: &str,
+        cwd: &str,
+        model: &str,
+        context_window: usize,
+        max_turns: usize,
+        rot_gc_pct: usize,
+    ) {
+        self.emit_event(
+            "session_ready",
+            json!({
+                "session": session,
+                "cwd": cwd,
+                "model": model,
+                "context_window": context_window,
+                "max_turns": max_turns,
+                "rot_gc_pct": rot_gc_pct,
+            }),
+        );
+    }
+
+    pub fn emit_inspect_result(&self, result_ref: &str, content: Result<String, String>) {
+        match content {
+            Ok(text) => {
+                let (preview, truncated) = truncate_utf8_bytes(&text, 4096);
+                self.emit_event(
+                    "inspect_result",
+                    json!({
+                        "result_ref": result_ref,
+                        "status": "ok",
+                        "content": preview,
+                        "truncated": truncated,
+                    }),
+                );
+            }
+            Err(error) => {
+                self.emit_event(
+                    "inspect_result",
+                    json!({
+                        "result_ref": result_ref,
+                        "status": "error",
+                        "error": error,
+                    }),
+                );
+            }
+        }
+    }
+
+    pub fn emit_timeline_action(&self, action: &str, status: &str, detail: Value) {
+        self.emit_event(
+            "timeline_action",
+            json!({
+                "action": action,
+                "status": status,
+                "detail": detail,
             }),
         );
     }
@@ -106,15 +177,31 @@ impl JsonlObserver {
 
 impl RunObserver for JsonlObserver {
     fn on_turn_start(&mut self, turn: usize) {
+        self.current_turn = turn;
         self.emit_event("turn_start", json!({ "turn": turn }));
     }
 
+    fn on_text_delta(&mut self, delta: &str) {
+        if self.emit_deltas && !delta.is_empty() {
+            self.emit_event("text_delta", json!({ "turn": self.current_turn, "delta": delta }));
+        }
+    }
+
+    fn on_reasoning_delta(&mut self, delta: &str) {
+        if self.emit_deltas && !delta.is_empty() {
+            self.emit_event("reasoning_delta", json!({ "turn": self.current_turn, "delta": delta }));
+        }
+    }
+
     fn on_tool_call(&mut self, trace: &ToolCallTrace) {
+        let (args_preview, _) = truncate_utf8_bytes(&trace.arguments, 240);
         self.emit_event(
             "tool_call",
             json!({
                 "turn": trace.turn,
+                "event_seq": trace.event_seq,
                 "name": trace.name,
+                "arguments": args_preview,
                 "status": trace.status,
                 "delivery": trace.delivery,
                 "result_ref": trace.result_ref,
@@ -134,6 +221,7 @@ impl RunObserver for JsonlObserver {
                 "degraded": event.degraded,
                 "pre_tokens": event.pre_tokens,
                 "seed_bytes": event.seed_bytes,
+                "ledger_tag": event.ledger_tag,
             }),
         );
     }
@@ -195,6 +283,7 @@ mod tests {
             degraded: false,
             pre_tokens: Some(42_000),
             seed_bytes: 1200,
+            ledger_tag: Some("D2/X1".to_owned()),
         });
         obs.on_turn_complete(&TurnMetrics {
             turn: 1,

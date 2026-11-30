@@ -1,0 +1,833 @@
+use crate::state::{
+    format_compact_tokens, summarize_tool_group, ActivityMode, AppState, ConversationEntry,
+    FocusPane, TimelineNodeKind,
+};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::Frame;
+
+const BG_MAIN: Color = Color::Rgb(11, 14, 20);
+const BG_TOP: Color = Color::Rgb(14, 18, 26);
+const BG_SIDEBAR: Color = Color::Rgb(13, 16, 23);
+const BG_BOTTOM: Color = Color::Rgb(9, 12, 17);
+const BORDER_SUBTLE: Color = Color::Rgb(39, 39, 42);
+const FG_PRIMARY: Color = Color::Rgb(228, 228, 231);
+const FG_MUTED: Color = Color::Rgb(161, 161, 170);
+const FG_DIM: Color = Color::Rgb(113, 113, 122);
+const FG_FAINT: Color = Color::Rgb(82, 82, 91);
+const EMERALD: Color = Color::Rgb(52, 211, 153);
+const CYAN: Color = Color::Rgb(103, 232, 249);
+const SKY: Color = Color::Rgb(125, 211, 252);
+const AMBER: Color = Color::Rgb(252, 211, 77);
+const ROSE: Color = Color::Rgb(251, 113, 133);
+
+pub fn draw(frame: &mut Frame, state: &AppState) {
+    let area = frame.area();
+    let input_rows = state.input.lines().count().clamp(1, 3) as u16;
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),              // Top Identity Bar (1 line + bottom border)
+            Constraint::Min(8),                 // Middle Split: Main Conversation + Timeline Sidebar
+            Constraint::Length(input_rows + 1), // Full-Width Input Area (top border + 1..3 lines)
+            Constraint::Length(3),              // Bottom Telemetry + Quiet Keyhint Baseline
+        ])
+        .split(area);
+
+    render_top_bar(frame, vertical[0], state);
+
+    if state.sidebar_open && area.width >= 70 {
+        let sidebar_w = (area.width / 4).clamp(26, 32);
+        let middle = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(40), Constraint::Length(sidebar_w)])
+            .split(vertical[1]);
+        render_conversation(frame, middle[0], state);
+        render_sidebar(frame, middle[1], state);
+    } else {
+        render_conversation(frame, vertical[1], state);
+    }
+
+    render_input(frame, vertical[2], state);
+    render_bottom_bar(frame, vertical[3], state);
+}
+
+fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let m = &state.metrics;
+    let mut left_spans = vec![
+        Span::styled(" SourceHarness", Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)),
+        Span::styled(" v2.4 ", Style::default().fg(FG_DIM)),
+        Span::styled("· ", Style::default().fg(FG_FAINT)),
+        Span::styled(m.workspace_dir.as_str(), Style::default().fg(SKY)),
+        Span::styled(" / ", Style::default().fg(FG_FAINT)),
+        Span::styled(m.task_name.as_str(), Style::default().fg(AMBER)),
+    ];
+
+    let right_text = if state.sidebar_open {
+        format!("◆ {} ", m.model)
+    } else {
+        format!(
+            "◆ {} · E{} · T{}/{} · {}S ",
+            m.model, m.epoch, m.turn, m.max_turns, m.total_steps
+        )
+    };
+    let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
+    let right_len = right_text.chars().count();
+    let pad = (area.width as usize).saturating_sub(left_len + right_len);
+    if pad > 0 {
+        left_spans.push(Span::raw(" ".repeat(pad)));
+    }
+    left_spans.push(Span::styled(right_text, Style::default().fg(CYAN)));
+
+    let bar = Paragraph::new(Line::from(left_spans))
+        .style(Style::default().bg(BG_TOP))
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(BORDER_SUBTLE))
+                .style(Style::default().bg(BG_TOP)),
+        );
+    frame.render_widget(bar, area);
+}
+
+fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(area);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if state.entries.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("  SourceHarness ", Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)),
+            Span::styled("stdio session ready. Type a prompt below to begin.", Style::default().fg(FG_DIM)),
+        ]));
+    }
+
+    for entry in &state.entries {
+        match entry {
+            ConversationEntry::User { text } => {
+                lines.push(Line::raw(""));
+                for (i, part) in text.lines().enumerate() {
+                    let prefix = if i == 0 { " › " } else { "   " };
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            part.to_owned(),
+                            Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                }
+            }
+            ConversationEntry::Thinking {
+                text,
+                duration_sec,
+                streaming,
+                collapsed,
+            } => {
+                lines.push(Line::raw(""));
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
+                    Span::styled("Thinking ", Style::default().fg(FG_MUTED)),
+                    Span::styled(format!("{duration_sec:.1}s"), Style::default().fg(FG_FAINT)),
+                ]));
+                if !collapsed {
+                    for (idx, part) in text.lines().enumerate() {
+                        let mut spans = vec![Span::styled(
+                            format!("   {part}"),
+                            Style::default().fg(FG_MUTED),
+                        )];
+                        if *streaming && idx + 1 == text.lines().count().max(1) {
+                            spans.push(Span::styled("▌", Style::default().fg(AMBER)));
+                        }
+                        lines.push(Line::from(spans));
+                    }
+                }
+            }
+            ConversationEntry::ToolGroup {
+                tools,
+                expanded,
+                selected_tool,
+                ..
+            } => {
+                if tools.is_empty() {
+                    continue;
+                }
+                lines.push(Line::raw(""));
+                let (breakdown, total_ms, has_fail, all_pass) = summarize_tool_group(tools);
+                let arrow = if *expanded { "▾" } else { "▸" };
+                let count_label = if tools.len() == 1 {
+                    "1 tool call".to_owned()
+                } else {
+                    format!("{} tool calls", tools.len())
+                };
+                let summary_color = if has_fail {
+                    ROSE
+                } else if all_pass {
+                    EMERALD
+                } else {
+                    FG_DIM
+                };
+                let hint = if *expanded { "Tab collapse" } else { "Tab expand" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
+                    Span::styled(count_label, Style::default().fg(FG_PRIMARY)),
+                    Span::styled(" · ", Style::default().fg(FG_FAINT)),
+                    Span::styled(breakdown, Style::default().fg(summary_color)),
+                    Span::styled(format!("   {hint}  {total_ms}ms"), Style::default().fg(FG_DIM)),
+                ]));
+
+                if *expanded {
+                    for (idx, t) in tools.iter().enumerate() {
+                        let is_sel = idx == *selected_tool;
+                        let glyph = if t.status == "pass" {
+                            "✓"
+                        } else if t.status == "fail" {
+                            "✗"
+                        } else if t.expanded {
+                            "▾"
+                        } else {
+                            "▸"
+                        };
+                        let glyph_color = if t.status == "pass" {
+                            EMERALD
+                        } else if t.status == "fail" {
+                            ROSE
+                        } else {
+                            FG_DIM
+                        };
+                        let tool_color = match t.tool.as_str() {
+                            "valid" => EMERALD,
+                            "edit" | "write" => AMBER,
+                            _ => SKY,
+                        };
+                        let row_bg = if is_sel { BG_TOP } else { BG_MAIN };
+                        let mut spans = vec![
+                            Span::styled("   │ ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                            Span::styled(format!("{glyph} "), Style::default().fg(glyph_color).bg(row_bg)),
+                            Span::styled(format!("{:<7} ", t.turn_step), Style::default().fg(FG_DIM).bg(row_bg)),
+                            Span::styled(format!("{:<6} ", t.tool), Style::default().fg(tool_color).bg(row_bg)),
+                            Span::styled(t.target.clone(), Style::default().fg(FG_PRIMARY).bg(row_bg)),
+                            Span::styled(
+                                format!(" ({}) ", t.summary),
+                                Style::default().fg(if t.status == "pass" { EMERALD } else if t.status == "fail" { ROSE } else { FG_DIM }).bg(row_bg),
+                            ),
+                            Span::styled(format!("{}ms", t.duration_ms), Style::default().fg(FG_DIM).bg(row_bg)),
+                        ];
+                        if is_sel && t.result_ref.is_some() {
+                            spans.push(Span::styled(" [Ctrl+O inspect]", Style::default().fg(FG_FAINT).bg(row_bg)));
+                        }
+                        lines.push(Line::from(spans));
+
+                        if t.expanded {
+                            if let Some(details) = &t.detail_lines {
+                                for dl in details {
+                                    let dl_color = if dl.starts_with('+') || dl.starts_with('✓') {
+                                        EMERALD
+                                    } else if dl.starts_with('-') || dl.starts_with('✗') {
+                                        ROSE
+                                    } else {
+                                        FG_MUTED
+                                    };
+                                    lines.push(Line::from(vec![
+                                        Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
+                                        Span::styled(dl.clone(), Style::default().fg(dl_color)),
+                                    ]));
+                                }
+                            } else {
+                                lines.push(Line::from(vec![
+                                    Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
+                                    Span::styled("Loading inspect preview...", Style::default().fg(FG_DIM)),
+                                ]));
+                            }
+                        }
+                    }
+                }
+            }
+            ConversationEntry::Assistant { text, streaming } => {
+                lines.push(Line::raw(""));
+                let md_lines = render_markdown_lines(text, *streaming);
+                lines.extend(md_lines);
+            }
+            ConversationEntry::Steer { text } => {
+                lines.push(Line::from(vec![
+                    Span::styled(" ↳ steer: ", Style::default().fg(AMBER)),
+                    Span::styled(text.clone(), Style::default().fg(AMBER)),
+                ]));
+            }
+            ConversationEntry::System { text } => {
+                lines.push(Line::from(Span::styled(
+                    format!(" {text}"),
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+        }
+    }
+
+    let visible_height = chunks[0].height as usize;
+    let total_lines = lines.len();
+    let max_scroll = total_lines.saturating_sub(visible_height) as u16;
+    let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll));
+
+    let convo = Paragraph::new(lines)
+        .style(Style::default().bg(BG_MAIN).fg(FG_PRIMARY))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(convo, chunks[0]);
+
+    // Mutually-exclusive inline activity line
+    let left_act = match state.activity {
+        ActivityMode::Thinking => Span::styled(
+            format!(" {} Thinking... {:.1}s", state.spinner(), state.elapsed_sec()),
+            Style::default().fg(AMBER),
+        ),
+        ActivityMode::Streaming => Span::styled(
+            " ▸ Streaming conclusion",
+            Style::default().fg(EMERALD),
+        ),
+        ActivityMode::Idle => Span::styled(" Ready for next prompt", Style::default().fg(FG_FAINT)),
+        ActivityMode::Exited => Span::styled(" Session exited", Style::default().fg(FG_DIM)),
+    };
+    let ttft_text = match state.metrics.ttft_sec {
+        Some(s) => format!("TTFT {s:.1}s "),
+        None => "TTFT -- ".to_owned(),
+    };
+    let pad = (chunks[1].width as usize)
+        .saturating_sub(left_act.content.chars().count() + ttft_text.chars().count());
+    let act_line = Paragraph::new(Line::from(vec![
+        left_act,
+        Span::raw(" ".repeat(pad)),
+        Span::styled(ttft_text, Style::default().fg(FG_DIM)),
+    ]))
+    .style(Style::default().bg(BG_MAIN));
+    frame.render_widget(act_line, chunks[1]);
+}
+
+fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let focused = state.focus == FocusPane::Timeline;
+    let border_color = if focused { CYAN } else { BORDER_SUBTLE };
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(BG_SIDEBAR));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let footer_h = if focused { 4 } else { 2 };
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(footer_h),
+        ])
+        .split(inner);
+
+    // Sidebar header
+    let m = &state.metrics;
+    let ledger_str = m.active_ledger.as_deref().unwrap_or("—");
+    let hdr_lines = vec![
+        Line::from(vec![
+            Span::styled(" Timeline", Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if focused { " [FOCUS]" } else { "  Ctrl+B" },
+                Style::default().fg(if focused { CYAN } else { FG_DIM }),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!(" E{} · T{}/{} · {}S ", m.epoch, m.turn, m.max_turns, m.total_steps),
+                Style::default().fg(FG_PRIMARY),
+            ),
+            Span::styled(ledger_str, Style::default().fg(AMBER)),
+        ]),
+    ];
+    let header = Paragraph::new(hdr_lines)
+        .style(Style::default().bg(BG_SIDEBAR))
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(BORDER_SUBTLE)),
+        );
+    frame.render_widget(header, parts[0]);
+
+    // Epoch tree
+    let mut tree_lines: Vec<Line<'static>> = Vec::new();
+    let mut flat_idx = 0usize;
+    for ep in &state.epochs {
+        let icon_color = if ep.active {
+            EMERALD
+        } else if ep.icon == "✂" {
+            AMBER
+        } else {
+            FG_DIM
+        };
+        let mut ep_spans = vec![
+            Span::styled(format!(" {} ", ep.icon), Style::default().fg(icon_color)),
+            Span::styled(
+                format!("E{} ", ep.epoch),
+                Style::default()
+                    .fg(if ep.active { EMERALD } else { FG_PRIMARY })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{}T·{}S ", ep.turns, ep.steps), Style::default().fg(FG_DIM)),
+        ];
+        if ep.active {
+            ep_spans.push(Span::styled("active", Style::default().fg(EMERALD)));
+        } else if let Some(tag) = &ep.ledger_tag {
+            ep_spans.push(Span::styled(tag.clone(), Style::default().fg(AMBER)));
+        }
+        tree_lines.push(Line::from(ep_spans));
+
+        for node in &ep.children {
+            let is_sel = focused && flat_idx == state.selected_timeline_idx;
+            flat_idx += 1;
+            let row_bg = if is_sel { BG_TOP } else { BG_SIDEBAR };
+            let tone = match node.kind {
+                TimelineNodeKind::ValidPass => EMERALD,
+                TimelineNodeKind::ValidFail => ROSE,
+                TimelineNodeKind::Rollback => AMBER,
+                TimelineNodeKind::Merge => CYAN,
+                TimelineNodeKind::EditSummary => FG_MUTED,
+            };
+            let anchor = match (node.kind, node.target_seq, node.seq) {
+                (TimelineNodeKind::Rollback, Some(t), _) => format!(" →#{t}"),
+                (_, _, Some(s)) => format!(" #{s}"),
+                _ => String::new(),
+            };
+            tree_lines.push(Line::from(vec![
+                Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                Span::styled(node.label.clone(), Style::default().fg(tone).bg(row_bg)),
+                Span::styled(anchor, Style::default().fg(FG_FAINT).bg(row_bg)),
+            ]));
+        }
+
+        if ep.active {
+            let live_line = match state.activity {
+                ActivityMode::Thinking => Line::from(vec![
+                    Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
+                    Span::styled(
+                        format!("{} T{} thinking {:.1}s", state.spinner(), m.turn, state.elapsed_sec()),
+                        Style::default().fg(AMBER),
+                    ),
+                ]),
+                ActivityMode::Streaming => Line::from(vec![
+                    Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
+                    Span::styled(format!("▸ T{} streaming live", m.turn), Style::default().fg(EMERALD)),
+                ]),
+                ActivityMode::Idle | ActivityMode::Exited => Line::from(vec![
+                    Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
+                    Span::styled(format!("· T{} ready", m.turn), Style::default().fg(FG_FAINT)),
+                ]),
+            };
+            tree_lines.push(live_line);
+        }
+        tree_lines.push(Line::raw(""));
+    }
+
+    let tree = Paragraph::new(tree_lines)
+        .style(Style::default().bg(BG_SIDEBAR))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(tree, parts[1]);
+
+    // Sidebar footer
+    let footer_lines = if focused {
+        if let Some((_, node)) = state.selected_timeline_node() {
+            vec![
+                Line::from(Span::styled(format!(" {}", node.detail), Style::default().fg(FG_MUTED))),
+                Line::from(Span::styled(
+                    " [r] Rollback  [b] Branch  [h] Handoff",
+                    Style::default().fg(AMBER),
+                )),
+                Line::from(Span::styled(" [↑/↓] Select  [Esc] Back", Style::default().fg(FG_DIM))),
+            ]
+        } else {
+            vec![
+                Line::from(Span::styled(" No timeline nodes yet", Style::default().fg(FG_DIM))),
+                Line::from(Span::styled(" [h] Handoff  [Esc] Back", Style::default().fg(AMBER))),
+            ]
+        }
+    } else {
+        vec![Line::from(vec![
+            Span::styled(" L1 Working Set  ", Style::default().fg(FG_DIM)),
+            Span::styled(format!("rot_gc {}%", m.rot_gc_pct), Style::default().fg(FG_FAINT)),
+        ])]
+    };
+    let footer = Paragraph::new(footer_lines)
+        .style(Style::default().bg(BG_SIDEBAR))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER_SUBTLE)),
+        );
+    frame.render_widget(footer, parts[2]);
+}
+
+fn render_input(frame: &mut Frame, area: Rect, state: &AppState) {
+    let running = state.is_running();
+    let label = if running { " Steer ▸ " } else { " Prompt ▸ " };
+    let label_color = if running { AMBER } else { EMERALD };
+    let placeholder = if running {
+        "Send mid-run steer without interrupting..."
+    } else {
+        "Enter prompt..."
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if state.input.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(label, Style::default().fg(label_color).add_modifier(Modifier::BOLD)),
+            Span::styled(placeholder, Style::default().fg(FG_FAINT)),
+        ]));
+    } else {
+        let indent = " ".repeat(label.chars().count());
+        for (i, part) in state.input.split('\n').enumerate() {
+            if i == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(label, Style::default().fg(label_color).add_modifier(Modifier::BOLD)),
+                    Span::styled(part.to_owned(), Style::default().fg(FG_PRIMARY)),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::raw(indent.clone()),
+                    Span::styled(part.to_owned(), Style::default().fg(FG_PRIMARY)),
+                ]));
+            }
+        }
+    }
+
+    let input_widget = Paragraph::new(lines)
+        .style(Style::default().bg(BG_TOP))
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER_SUBTLE))
+                .style(Style::default().bg(BG_TOP)),
+        );
+    frame.render_widget(input_widget, area);
+
+    if state.focus == FocusPane::Input && state.activity != ActivityMode::Exited {
+        let before_cursor = &state.input[..state.cursor_byte.min(state.input.len())];
+        let row_offset = before_cursor.matches('\n').count().min(2) as u16;
+        let col_in_line = before_cursor
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .count() as u16;
+        let cx = area
+            .x
+            .saturating_add(label.chars().count() as u16)
+            .saturating_add(col_in_line)
+            .min(area.x.saturating_add(area.width.saturating_sub(1)));
+        let cy = area.y.saturating_add(1).saturating_add(row_offset);
+        if cy < area.y.saturating_add(area.height) {
+            frame.set_cursor_position((cx, cy));
+        }
+    }
+}
+
+fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let m = &state.metrics;
+    let ctx_pct = ((m.ctx_tokens as f64 / m.ctx_window.max(1) as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as usize;
+    let filled = ((ctx_pct + 5) / 10).min(10);
+    let gauge_color = if ctx_pct >= 85 {
+        ROSE
+    } else if ctx_pct >= 65 {
+        AMBER
+    } else {
+        EMERALD
+    };
+    let cache_pct = if m.in_tokens > 0 {
+        (m.cache_tokens as f64 / m.in_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
+    let tok_text = if m.tok_per_sec <= 0.05 {
+        "-- tok/s ".to_owned()
+    } else if m.tok_calibrated {
+        format!("{:.1} tok/s ", m.tok_per_sec)
+    } else {
+        format!("~{} tok/s ", m.tok_per_sec.round() as u64)
+    };
+    let tok_color = if m.tok_calibrated { EMERALD } else { CYAN };
+
+    let mut row1 = vec![
+        Span::styled(" Ctx ", Style::default().fg(FG_DIM)),
+        Span::styled("▓".repeat(filled), Style::default().fg(gauge_color)),
+        Span::styled("░".repeat(10 - filled), Style::default().fg(BORDER_SUBTLE)),
+        Span::styled(format!(" {ctx_pct}% "), Style::default().fg(FG_PRIMARY)),
+        Span::styled(
+            format!(
+                "({}/{}) ",
+                format_compact_tokens(m.ctx_tokens),
+                format_compact_tokens(m.ctx_window as u64)
+            ),
+            Style::default().fg(FG_DIM),
+        ),
+        Span::styled("· ", Style::default().fg(FG_FAINT)),
+        Span::styled(format!("In {} ", format_compact_tokens(m.in_tokens)), Style::default().fg(FG_MUTED)),
+        Span::styled(
+            format!("Cache {} ", format_compact_tokens(m.cache_tokens)),
+            Style::default().fg(FG_MUTED),
+        ),
+        Span::styled(format!("({cache_pct:.1}%) "), Style::default().fg(EMERALD)),
+        Span::styled(format!("Out {}", format_compact_tokens(m.out_tokens)), Style::default().fg(FG_MUTED)),
+    ];
+
+    let left_len: usize = row1.iter().map(|s| s.content.chars().count()).sum();
+    let pad = (area.width as usize).saturating_sub(left_len + tok_text.chars().count());
+    if pad > 0 {
+        row1.push(Span::raw(" ".repeat(pad)));
+    }
+    row1.push(Span::styled(
+        tok_text,
+        Style::default().fg(tok_color).add_modifier(Modifier::BOLD),
+    ));
+
+    let hints = if state.is_running() {
+        " Enter steer · Shift+Enter newline · Tab tools · Ctrl+O inspect · Ctrl+B/T timeline · PgUp/Dn scroll · Ctrl+C quit"
+    } else {
+        " Enter send · Shift+Enter newline · Tab tools · Ctrl+O inspect · Ctrl+B/T timeline · PgUp/Dn scroll · Ctrl+C quit"
+    };
+    let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_FAINT)));
+
+    let bar = Paragraph::new(vec![Line::from(row1), row2])
+        .style(Style::default().bg(BG_BOTTOM))
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER_SUBTLE))
+                .style(Style::default().bg(BG_BOTTOM)),
+        );
+    frame.render_widget(bar, area);
+}
+
+fn render_markdown_lines(text: &str, streaming: bool) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let total = raw_lines.len();
+
+    for (idx, line) in raw_lines.iter().enumerate() {
+        let is_last = idx + 1 == total;
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        let mut spans: Vec<Span<'static>> = if in_code {
+            vec![Span::styled(format!("   {line}"), Style::default().fg(CYAN))]
+        } else if let Some(h) = line.strip_prefix("### ") {
+            vec![Span::styled(
+                format!(" {h}"),
+                Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
+            )]
+        } else if let Some(h) = line.strip_prefix("## ") {
+            vec![Span::styled(
+                format!(" {h}"),
+                Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+            )]
+        } else if let Some(h) = line.strip_prefix("# ") {
+            vec![Span::styled(
+                format!(" {h}"),
+                Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+            )]
+        } else if let Some(rest) = line.strip_prefix("- ") {
+            let mut v = vec![Span::styled("  • ", Style::default().fg(EMERALD))];
+            v.extend(parse_inline_spans(rest));
+            v
+        } else {
+            let mut v = vec![Span::raw(" ")];
+            v.extend(parse_inline_spans(line));
+            v
+        };
+        if streaming && is_last {
+            spans.push(Span::styled("▌", Style::default().fg(EMERALD)));
+        }
+        out.push(Line::from(spans));
+    }
+    if out.is_empty() && streaming {
+        out.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("▌", Style::default().fg(EMERALD)),
+        ]));
+    }
+    out
+}
+
+fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+        let code_first = match (next_code, next_bold) {
+            (Some(c), Some(b)) => c < b,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if code_first {
+            let c = next_code.unwrap_or(0);
+            if c > 0 {
+                spans.push(Span::styled(rest[..c].to_owned(), Style::default().fg(FG_PRIMARY)));
+            }
+            let after = &rest[c + 1..];
+            if let Some(end) = after.find('`') {
+                spans.push(Span::styled(after[..end].to_owned(), Style::default().fg(SKY)));
+                rest = &after[end + 1..];
+            } else {
+                spans.push(Span::styled(rest[c..].to_owned(), Style::default().fg(FG_PRIMARY)));
+                break;
+            }
+        } else if let Some(b) = next_bold {
+            if b > 0 {
+                spans.push(Span::styled(rest[..b].to_owned(), Style::default().fg(FG_PRIMARY)));
+            }
+            let after = &rest[b + 2..];
+            if let Some(end) = after.find("**") {
+                spans.push(Span::styled(
+                    after[..end].to_owned(),
+                    Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
+                ));
+                rest = &after[end + 2..];
+            } else {
+                spans.push(Span::styled(rest[b..].to_owned(), Style::default().fg(FG_PRIMARY)));
+                break;
+            }
+        } else {
+            spans.push(Span::styled(rest.to_owned(), Style::default().fg(FG_PRIMARY)));
+            break;
+        }
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::WireEvent;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn sample_state() -> AppState {
+        let mut state = AppState::new();
+        state.apply_wire(WireEvent::SessionReady {
+            session: "render-test".to_owned(),
+            cwd: "C:/repo".to_owned(),
+            model: "stub-model".to_owned(),
+            context_window: 128_000,
+            max_turns: 50,
+            rot_gc_pct: 40,
+        });
+        state.apply_wire(WireEvent::TurnStart { turn: 1 });
+        state.apply_wire(WireEvent::ReasoningDelta { delta: "weighing the options".to_owned() });
+        state.apply_wire(WireEvent::TextDelta {
+            delta: "Answer with **bold**, `code`, and a trailing 🚀".to_owned(),
+        });
+        state.apply_wire(WireEvent::ToolCall {
+            turn: 1,
+            event_seq: 10,
+            name: "read".to_owned(),
+            arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
+            status: "ok".to_owned(),
+            delivery: Some("folded".to_owned()),
+            result_ref: Some("r1".to_owned()),
+            error_code: None,
+            response_bytes: 2048,
+            duration_ms: 12,
+        });
+        state.apply_wire(WireEvent::ToolCall {
+            turn: 1,
+            event_seq: 11,
+            name: "validate".to_owned(),
+            arguments: r#"{"check":"unit"}"#.to_owned(),
+            status: "failed".to_owned(),
+            delivery: None,
+            result_ref: Some("r2".to_owned()),
+            error_code: Some("FAILED".to_owned()),
+            response_bytes: 64,
+            duration_ms: 120,
+        });
+        state.apply_wire(WireEvent::TurnComplete {
+            input_tokens: 10_000,
+            cached_input_tokens: 8_500,
+            output_tokens: 200,
+            latency_ms: 2_500,
+        });
+        state.apply_wire(WireEvent::Handoff {
+            epoch: 1,
+            trigger: "manual".to_owned(),
+            degraded: false,
+            seed_bytes: 900,
+            ledger_tag: Some("D1/X0".to_owned()),
+        });
+        state.apply_wire(WireEvent::InspectResult {
+            result_ref: "r1".to_owned(),
+            status: "ok".to_owned(),
+            content: Some("  1 | fn main() {}".to_owned()),
+            error: None,
+            truncated: false,
+        });
+        state.apply_wire(WireEvent::RunEnd {
+            status: "ok".to_owned(),
+            reason: None,
+            wall_ms: 1_200,
+        });
+        state
+    }
+
+    fn render_at(width: u16, height: u16, state: &AppState) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area();
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn draws_all_panes_at_common_and_tiny_sizes() {
+        let mut state = sample_state();
+        let wide = render_at(120, 36, &state);
+        assert!(wide.contains("SourceHarness"));
+        assert!(wide.contains("Timeline"));
+        assert!(wide.contains("Prompt"));
+        assert!(wide.contains("stub-model"));
+
+        // Sidebar open but too narrow: conversation must reclaim the full width.
+        state.sidebar_open = true;
+        let narrow = render_at(60, 20, &state);
+        assert!(narrow.contains("SourceHarness"));
+        let tiny = render_at(40, 12, &state);
+        assert!(!tiny.trim().is_empty());
+
+        // Focused timeline pane with an expanded tool detail.
+        state.focus = FocusPane::Timeline;
+        let _ = state.toggle_selected_tool_detail();
+        let focused = render_at(100, 30, &state);
+        assert!(focused.contains("Timeline"));
+    }
+
+    #[test]
+    fn inline_spans_survive_unbalanced_markup() {
+        let spans = parse_inline_spans("`open **bold** tail **unclosed");
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("tail"));
+        let spans = parse_inline_spans("plain `code` **bold** end");
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("code") && text.contains("bold") && text.contains("end"));
+    }
+}

@@ -24,6 +24,7 @@ pub struct ParsedResponse {
 
 pub trait SseObserver {
     fn on_text_delta(&mut self, _delta: &str) {}
+    fn on_reasoning_delta(&mut self, _delta: &str) {}
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -101,6 +102,11 @@ fn process_sse_event<O: SseObserver + ?Sized>(
         "response.output_text.delta" => {
             if let Some(delta) = payload.get("delta").and_then(Value::as_str).filter(|d| !d.is_empty()) {
                 observer.on_text_delta(delta);
+            }
+        }
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.reasoning.delta" => {
+            if let Some(delta) = payload.get("delta").and_then(Value::as_str).filter(|d| !d.is_empty()) {
+                observer.on_reasoning_delta(delta);
             }
         }
         "response.output_item.done" => {

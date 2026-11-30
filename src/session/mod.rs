@@ -11,6 +11,7 @@ mod merge;
 mod orchestrate;
 mod rollback;
 mod runner;
+mod serve;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -20,6 +21,7 @@ pub use branch::{branch_session, read_branch_info, BranchInfo};
 pub use events_out::{EventSink, JsonlObserver};
 pub use handoff::{handoff_session, HandoffInfo};
 pub use orchestrate::{orchestrate, OrchestratePlan, OrchestrateReport, WorkerOutcome, WorkerTask};
+pub use serve::serve_stdio;
 pub use inbox::InputInbox;
 pub use merge::{merge_worker, rebase_worker, spawn_worker, FailedCheck, MergeReport, RebaseReport, WorkerInfo};
 pub use validation::Commands;
@@ -565,12 +567,12 @@ impl Session {
         };
         let (args, output) = (self.journal.put(call.raw_args.as_bytes())?, self.journal.store_json(&result)?);
         let presented = compact::present(&call.name, &result, None);
-        self.journal.append(run, kind, json!({
+        let seq = self.journal.append(run, kind, json!({
             "operation": call.operation, "attempt": attempt, "round": round, "call_id": call.call_id,
             "name": call.name, "arguments": args, "output": output,
             "model_output": self.journal.store_json(&presented)?, "status": result["status"], "code": result["code"],
         }))?;
-        observer.on_tool_call(&tool_trace(call, round, &result, 0));
+        observer.on_tool_call(&tool_trace(call, round, &result, 0, seq));
         Ok(function_output(call, &presented))
     }
 
@@ -700,8 +702,8 @@ impl Session {
         });
         if let Some(files) = result["files"].as_array() { data["live_observations"] = json!(compact::batch_observations(files)); }
         if let Some(path) = result["observed_absent"].as_str() { data["observed_absent"] = json!(path); }
-        self.journal.append(run, "tool_result", data)?;
-        let mut trace = tool_trace(call, round, &result, elapsed);
+        let seq = self.journal.append(run, "tool_result", data)?;
+        let mut trace = tool_trace(call, round, &result, elapsed, seq);
         if let Some(text) = delivered.as_str() { trace.response_bytes = text.len(); }
         observer.on_tool_call(&trace);
         Ok((function_output(call, &delivered), signal.filter(|s| s["state"] == "pause")))
@@ -726,9 +728,9 @@ fn function_output(call: &Call, value: &Value) -> Value {
     json!({"type": "function_call_output", "call_id": call.call_id, "output": text})
 }
 
-fn tool_trace(call: &Call, turn: usize, result: &Value, duration_ms: u128) -> ToolCallTrace {
+fn tool_trace(call: &Call, turn: usize, result: &Value, duration_ms: u128, event_seq: usize) -> ToolCallTrace {
     ToolCallTrace {
-        turn, name: call.name.clone(), arguments: call.raw_args.clone(), response_bytes: json_byte_len(result),
+        turn, event_seq, name: call.name.clone(), arguments: call.raw_args.clone(), response_bytes: json_byte_len(result),
         status: result["status"].as_str().unwrap_or("unknown").to_owned(),
         delivery: result["delivery"].as_str().map(str::to_owned),
         result_ref: result["result_ref"].as_str().map(str::to_owned),

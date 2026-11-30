@@ -222,10 +222,22 @@ pub struct SemanticNote {
     pub next_reads: Vec<String>,
 }
 
-/// Hand the active run over to a fresh epoch. Refuses finished runs and runs with unresolved calls.
+/// Compact the session into a fresh epoch now. A finished run may still be checkpointed so the
+/// next prompt starts from the handoff seed instead of the full transcript; runs with unresolved
+/// tool calls are refused because the seed would be incomplete.
 pub fn handoff_session(root: &Path, name: &str, note: Option<&str>) -> Result<HandoffInfo, String> {
     let mut session = Session::open(root, name, Options::default())?;
     perform(&mut session, note)
+}
+
+pub(super) fn perform_manual(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, String> {
+    perform(session, note)
+}
+
+fn ledger_summary_tag(ledger: &Ledger) -> Option<String> {
+    let d = ledger.entries.iter().filter(|e| e.kind == LedgerKind::Decision).count();
+    let x = ledger.entries.iter().filter(|e| e.kind == LedgerKind::DeadEnd).count();
+    (d > 0 || x > 0).then(|| format!("D{d}/X{x}"))
 }
 
 fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, String> {
@@ -233,9 +245,7 @@ fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, Str
     if cp.run == 0 {
         return Err("No active run to hand off.".to_owned());
     }
-    if cp.final_text.is_some() {
-        return Err("The latest run is already finished.".to_owned());
-    }
+    // A finished run is checkpointed on purpose: the seed replaces the transcript for the next run.
     if !cp.pending.is_empty() {
         return Err("Cannot hand off while tool calls are pending. Resume or continue first.".to_owned());
     }
@@ -547,12 +557,14 @@ impl Session {
         let (info, seed_input) = record(
             self, cp, trigger, semantics, degraded, note_usage, Some(client.config().rot_gc_pct),
         )?;
+        let ledger_tag = ledger_summary_tag(&previous_ledger(&self.journal, cp.run));
         observer.on_handoff(&HandoffEvent {
             epoch: info.epoch,
             trigger: info.trigger.as_str().to_owned(),
             degraded,
             pre_tokens,
             seed_bytes: info.seed_bytes,
+            ledger_tag,
         });
         cp.input = seed_input.as_array().cloned().unwrap_or_default();
         cp.epoch += 1;
@@ -1274,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn handoff_rejects_pending_tool_calls_and_finished_runs() {
+    fn handoff_allows_finished_runs_but_rejects_pending_tool_calls() {
         let empty = tempfile::tempdir().unwrap();
         let mut session = open(empty.path());
         assert_eq!(perform(&mut session, None).unwrap_err(), "No active run to hand off.");
@@ -1286,8 +1298,13 @@ mod tests {
         session.journal.append(1, "user", json!({"text":"Task","profile":{},"workspace_revision_at_start":base})).unwrap();
         let empty_output = session.journal.store_json(&json!([])).unwrap();
         session.journal.append(1, "model_response", json!({"round":1,"output":empty_output,"final_text":"Done."})).unwrap();
-        assert_eq!(perform(&mut session, None).unwrap_err(), "The latest run is already finished.");
-        assert_eq!(handoff_count(&session), 0);
+        let info = perform(&mut session, Some("checkpoint now")).unwrap();
+        assert_eq!(info.epoch, 1);
+        assert_eq!(handoff_count(&session), 1);
+        let cp = session.checkpoint().unwrap();
+        assert_eq!(cp.epoch, 1);
+        assert!(cp.final_text.is_some());
+        assert!(cp.input.iter().any(|item| item["content"].as_str().is_some_and(|c| c.contains("checkpoint now"))));
 
         let pending = tempfile::tempdir().unwrap();
         let mut session = open(pending.path());

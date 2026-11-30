@@ -74,6 +74,19 @@ fn run_cli() -> Result<(), String> {
             let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
             run_session_chat(session, ResponsesClient::new(cfg))
         }
+        "serve" => {
+            if !args[1..].iter().any(|a| a == "--stdio") {
+                return Err("Use `source_harness serve --stdio ...`.".to_owned());
+            }
+            let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+            let name = parse_flag(&args[1..], "--session")?.unwrap_or_else(|| "default".to_owned());
+            let commands = match parse_flag(&args[1..], "--checks")? {
+                Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
+                None => Commands::default(),
+            };
+            let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
+            session::serve_stdio(&root, &name, commands, &cfg)
+        }
         "history" => {
             let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
             let name = parse_flag(&args[1..], "--session")?.ok_or("Missing --session <name>")?;
@@ -358,6 +371,7 @@ fn print_usage() {
          source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq>]\n  \
          source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>\n  \
          source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \
