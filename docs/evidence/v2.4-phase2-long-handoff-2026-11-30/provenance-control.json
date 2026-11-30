@@ -1,0 +1,10 @@
+{
+  "base_url": "http://127.0.0.1:3425/v1",
+  "binary": "C:\\Users\\servi\\Documents\\GitHub\\sh-base-9e45c08.exe",
+  "binary_sha256": "b94443877b49a572b2ebc71866ccff357cf99dbfab9f35aab93f1c7da15bf6bb",
+  "checker_sha256": "4acdd62b73047f5916342d02bbf88260bf54d57cc9b2aaa5625e85410e90b701",
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "passed": 96,
+  "planned": 100,
+  "workers": 50
+}

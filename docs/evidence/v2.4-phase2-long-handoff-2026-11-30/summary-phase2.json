@@ -1,0 +1,32 @@
+{
+  "cache_hit_pct": 77.98,
+  "cached_input_tokens": 6190208,
+  "degraded_handoffs": 1,
+  "effective_cost": 2367072.8,
+  "elapsed_seconds": 186.98,
+  "events_valid_cases": 100,
+  "failure_reasons": {
+    "expected_at_least_1_handoff_in_long_2w": 3,
+    "mainline_check_failed:mismatch in out_a.txt: got '', want 'A619,A461,A997,A959,A368,A261,A650,A324,A747,A632,A149,A412'": 1,
+    "orch_exit=1": 1,
+    "orch_status=partial,want=ok": 1
+  },
+  "input_tokens": 7938260,
+  "orch_mean_wall_speedup": 1.59,
+  "output_tokens": 318614,
+  "pass_rate_pct": 96.0,
+  "passed": 96,
+  "planned": 100,
+  "shapes": {
+    "orch.long-handoff-2w": {
+      "degraded": 1,
+      "events_valid": 100,
+      "handoffs": 246,
+      "passed": 96,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 5
+    }
+  },
+  "total_handoffs": 246
+}

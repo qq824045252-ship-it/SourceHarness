@@ -1,0 +1,33 @@
+{
+  "cache_hit_pct": 77.27,
+  "cached_input_tokens": 6322944,
+  "degraded_handoffs": 1,
+  "effective_cost": 2491927.4,
+  "elapsed_seconds": 189.66,
+  "events_valid_cases": 100,
+  "failure_reasons": {
+    "expected_at_least_1_handoff_in_long_2w": 2,
+    "mainline_check_failed:mismatch in out_a.txt: got '', want 'A148,A573,A417,A776,A558,A618,A341,A399,A330,A658,A816,A150,A963'": 1,
+    "mainline_check_failed:mismatch in out_b.txt: got 'B616, B784, B514, B909, B209, B406, B727, B224, B375, B571, B818', want 'B616,B784,B514,B909": 1,
+    "orch_exit=1": 1,
+    "orch_status=partial,want=ok": 1
+  },
+  "input_tokens": 8182577,
+  "orch_mean_wall_speedup": 1.58,
+  "output_tokens": 349771,
+  "pass_rate_pct": 96.0,
+  "passed": 96,
+  "planned": 100,
+  "shapes": {
+    "orch.long-handoff-2w": {
+      "degraded": 1,
+      "events_valid": 100,
+      "handoffs": 280,
+      "passed": 96,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 8
+    }
+  },
+  "total_handoffs": 280
+}

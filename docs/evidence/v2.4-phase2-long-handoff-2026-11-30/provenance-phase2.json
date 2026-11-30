@@ -1,0 +1,10 @@
+{
+  "base_url": "http://127.0.0.1:3425/v1",
+  "binary": "target\\release\\source_harness.exe",
+  "binary_sha256": "26857bd4f4938d6c396e1c83ce279491f03fb6e14a3864bb1ef1b81d554420bb",
+  "checker_sha256": "4acdd62b73047f5916342d02bbf88260bf54d57cc9b2aaa5625e85410e90b701",
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "passed": 96,
+  "planned": 100,
+  "workers": 50
+}
