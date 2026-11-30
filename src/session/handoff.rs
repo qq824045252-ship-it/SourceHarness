@@ -15,6 +15,12 @@ const MAX_SEED_BYTES: usize = 12 * 1024;
 const MAX_TOUCHED_FILES: usize = 40;
 /// Soft handoffs wait this many rounds after the previous handoff; hard handoffs never wait.
 const MIN_ROUNDS_BETWEEN_HANDOFFS: usize = 3;
+/// Minimum input token utilization (%) before timeline-based ContextRotGc can trigger.
+const ROT_GC_MIN_INPUT_PCT: usize = 35;
+/// Minimum epoch tool output bytes before ratio-based ContextRotGc can trigger.
+const ROT_GC_MIN_TOOL_BYTES: u64 = 1024;
+/// Single-rollback byte delta that can trigger ContextRotGc directly.
+const ROT_GC_ROLLBACK_BYTES: u64 = 4096;
 /// Maximum rendered UTF-8 bytes for active ledger entries (excluding section headers).
 const MAX_LEDGER_BYTES: usize = 1500;
 /// Maximum rendered UTF-8 bytes for L1 working set preloads (excluding section header).
@@ -39,6 +45,7 @@ pub enum HandoffTrigger {
     Manual,
     SoftMilestone,
     HardBudget,
+    ContextRotGc,
 }
 
 impl HandoffTrigger {
@@ -47,6 +54,7 @@ impl HandoffTrigger {
             Self::Manual => "manual",
             Self::SoftMilestone => "soft_milestone",
             Self::HardBudget => "hard_budget",
+            Self::ContextRotGc => "context_rot_gc",
         }
     }
 }
@@ -232,12 +240,20 @@ fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, Str
         return Err("Cannot hand off while tool calls are pending. Resume or continue first.".to_owned());
     }
     let semantics = note.map(|text| SemanticNote { in_progress: text.to_owned(), ..SemanticNote::default() });
-    record(session, &cp, HandoffTrigger::Manual, semantics, false, None).map(|(info, _)| info)
+    record(session, &cp, HandoffTrigger::Manual, semantics, false, None, None).map(|(info, _)| info)
+}
+
+fn rot_pct(cp: &Checkpoint) -> u64 {
+    if cp.epoch_tool_output_bytes == 0 {
+        return 0;
+    }
+    let rot = cp.stale_read_bytes.saturating_add(cp.rolled_back_bytes);
+    rot.saturating_mul(100) / cp.epoch_tool_output_bytes
 }
 
 fn record(
     session: &mut Session, cp: &Checkpoint, trigger: HandoffTrigger, semantics: Option<SemanticNote>, degraded: bool,
-    note_usage: Option<serde_json::Value>,
+    note_usage: Option<serde_json::Value>, rot_gc_pct: Option<usize>,
 ) -> Result<(HandoffInfo, serde_json::Value), String> {
     let epoch = cp.epoch + 1;
     let from_event = session.journal.events.len();
@@ -277,6 +293,11 @@ fn record(
         "ledger_entries": packet.ledger.entries.len(),
         "working_set_files": packet.working_set.files.len(),
         "working_set_failed_check": packet.working_set.failed_check.is_some(),
+        "stale_read_bytes": cp.stale_read_bytes,
+        "rolled_back_bytes": cp.rolled_back_bytes,
+        "epoch_tool_output_bytes": cp.epoch_tool_output_bytes,
+        "rot_pct": rot_pct(cp),
+        "rot_gc_pct": rot_gc_pct,
     });
     if !packet.ledger.ignored_supersedes.is_empty() {
         data["ignored_supersedes"] = json!(packet.ledger.ignored_supersedes);
@@ -307,7 +328,89 @@ fn pre_handoff_input_tokens(journal: &Journal, run: usize) -> Option<u64> {
         .find_map(|e| e.data["usage"]["input_tokens"].as_u64())
 }
 
+fn model_output_bytes(journal: &Journal, event: &Event) -> u64 {
+    let hash = event.data["model_output"]
+        .as_str()
+        .or_else(|| event.data["output"].as_str());
+    let Some(hash) = hash else { return 0; };
+    journal.get(hash).map_or(0, |bytes| bytes.len() as u64)
+}
+
+fn mark_read_stale(cp: &mut Checkpoint, path: &str) {
+    if let Some((seq, bytes)) = cp.epoch_reads.remove(path) {
+        if !cp.rolled_back_seqs.contains(&seq) && cp.stale_read_seqs.insert(seq) {
+            cp.stale_read_bytes = cp.stale_read_bytes.saturating_add(bytes);
+        }
+    }
+}
+
+/// Single-point epoch shadow accounting shared identically by live execution and journal replay.
+pub(super) fn account_event(cp: &mut Checkpoint, journal: &Journal, event: &Event) {
+    if cp.run == 0 || event.run != cp.run || event.seq <= cp.epoch_start_event {
+        return;
+    }
+    match event.kind.as_str() {
+        "tool_result" | "tool_skipped" | "tool_reconciled" => {
+            let bytes = model_output_bytes(journal, event);
+            cp.epoch_tool_output_bytes = cp.epoch_tool_output_bytes.saturating_add(bytes);
+            if event.kind == "tool_result"
+                && event.data["name"] == "read"
+                && event.data["live_observation"] == true
+            {
+                if let Some(path) = event.data["source"]["path"].as_str() {
+                    mark_read_stale(cp, path);
+                    cp.epoch_reads.insert(path.to_owned(), (event.seq, bytes));
+                }
+            }
+        }
+        "edit_receipt" if event.data["status"] == "ok" => {
+            if let Some(path) = event.data["source"]["path"].as_str() {
+                mark_read_stale(cp, path);
+            }
+        }
+        "changeset_receipt" if event.data["status"] == "ok" => {
+            if let Some(files) = event.data["files"].as_array() {
+                for file in files {
+                    if let Some(path) = file["source"]["path"].as_str() {
+                        mark_read_stale(cp, path);
+                    }
+                }
+            }
+        }
+        "rollback_receipt" if event.data["status"] == "ok" && event.data["dry_run"] != true => {
+            let Some(checkpoint_event) = event.data["checkpoint_event"].as_u64() else { return; };
+            let lo = (checkpoint_event as usize).max(cp.epoch_start_event);
+            let hi = event.seq;
+            if hi <= lo {
+                return;
+            }
+            cp.epoch_reads.retain(|_, (seq, _)| *seq <= lo || *seq > hi);
+            let mut delta: u64 = 0;
+            for prev in &journal.events {
+                if prev.run != cp.run || prev.seq <= lo || prev.seq > hi {
+                    continue;
+                }
+                if !matches!(prev.kind.as_str(), "tool_result" | "tool_skipped" | "tool_reconciled") {
+                    continue;
+                }
+                if !cp.rolled_back_seqs.insert(prev.seq) {
+                    continue;
+                }
+                let bytes = model_output_bytes(journal, prev);
+                if cp.stale_read_seqs.remove(&prev.seq) {
+                    cp.stale_read_bytes = cp.stale_read_bytes.saturating_sub(bytes);
+                }
+                cp.rolled_back_bytes = cp.rolled_back_bytes.saturating_add(bytes);
+                delta = delta.saturating_add(bytes);
+            }
+            cp.max_rollback_bytes = cp.max_rollback_bytes.max(delta);
+        }
+        _ => {}
+    }
+}
+
 /// Decides whether the active run needs a new epoch at this turn boundary.
+/// Trigger precedence: HardBudget -> SoftMilestone -> ContextRotGc.
 pub(super) fn should_handoff(config: &GatewayConfig, cp: &Checkpoint, journal: &Journal) -> Option<HandoffTrigger> {
     let window = config.context_window;
     if window == 0 || cp.round == 0 || !cp.pending.is_empty() {
@@ -318,12 +421,23 @@ pub(super) fn should_handoff(config: &GatewayConfig, cp: &Checkpoint, journal: &
     if tokens >= hard {
         return Some(HandoffTrigger::HardBudget);
     }
+    let cooldown_met = cp.round.saturating_sub(cp.last_handoff_round) >= MIN_ROUNDS_BETWEEN_HANDOFFS;
     let soft = (window.saturating_mul(config.handoff_soft_pct) / 100) as u64;
-    if tokens >= soft
-        && cp.round.saturating_sub(cp.last_handoff_round) >= MIN_ROUNDS_BETWEEN_HANDOFFS
-        && green_since_last_request(journal, cp.run)
-    {
+    if tokens >= soft && cooldown_met && green_since_last_request(journal, cp.run) {
         return Some(HandoffTrigger::SoftMilestone);
+    }
+    let rot_min_input = (window.saturating_mul(ROT_GC_MIN_INPUT_PCT) / 100) as u64;
+    if config.rot_gc_pct > 0
+        && tokens >= rot_min_input
+        && cooldown_met
+        && cp.epoch_tool_output_bytes >= ROT_GC_MIN_TOOL_BYTES
+    {
+        let rot_bytes = cp.stale_read_bytes.saturating_add(cp.rolled_back_bytes);
+        let ratio_hit = rot_bytes.saturating_mul(100)
+            >= (config.rot_gc_pct as u64).saturating_mul(cp.epoch_tool_output_bytes);
+        if ratio_hit || cp.max_rollback_bytes >= ROT_GC_ROLLBACK_BYTES {
+            return Some(HandoffTrigger::ContextRotGc);
+        }
     }
     None
 }
@@ -423,7 +537,9 @@ impl Session {
         }
         let pre_tokens = pre_handoff_input_tokens(&self.journal, cp.run);
         let (semantics, degraded, note_usage) = self.request_semantic_note(client, cp);
-        let (info, seed_input) = record(self, cp, trigger, semantics, degraded, note_usage)?;
+        let (info, seed_input) = record(
+            self, cp, trigger, semantics, degraded, note_usage, Some(client.config().rot_gc_pct),
+        )?;
         observer.on_handoff(&HandoffEvent {
             epoch: info.epoch,
             trigger: info.trigger.as_str().to_owned(),
@@ -436,6 +552,8 @@ impl Session {
         cp.handoff_count += 1;
         cp.last_handoff_round = cp.round;
         cp.last_input_tokens = 0;
+        cp.reset_epoch_accounting(info.event_seq);
+        cp.accounted_events = self.journal.events.len();
         cp.attached_steering.clear();
         cp.queued_steering.clear();
         cp.guard_pause = None;
@@ -1302,6 +1420,7 @@ mod tests {
             handoff_soft_pct: 65,
             handoff_hard_pct: 82,
             max_handoffs_per_run: 12,
+            rot_gc_pct: 40,
         }
     }
 
@@ -1358,7 +1477,7 @@ mod tests {
             dead_ends: vec!["Backtracking regex failed".to_owned()],
             ..SemanticNote::default()
         };
-        record(&mut session, &cp1, HandoffTrigger::HardBudget, Some(note1), false, None).unwrap();
+        record(&mut session, &cp1, HandoffTrigger::HardBudget, Some(note1), false, None, Some(40)).unwrap();
         let seed1 = seed_text(&session);
         assert!(seed1.contains("- [D1] Use streaming lexer"), "{seed1}");
         assert!(seed1.contains("- [D2] Keep zero-copy tokens"), "{seed1}");
@@ -1371,7 +1490,7 @@ mod tests {
             supersedes: vec!["D1".to_owned(), "D99".to_owned()],
             ..SemanticNote::default()
         };
-        record(&mut session, &cp2, HandoffTrigger::HardBudget, Some(note2), false, None).unwrap();
+        record(&mut session, &cp2, HandoffTrigger::HardBudget, Some(note2), false, None, Some(40)).unwrap();
         let seed2 = seed_text(&session);
         assert!(!seed2.contains("[D1]"), "superseded D1 must not appear in seed: {seed2}");
         assert!(seed2.contains("- [D2] Keep zero-copy tokens"), "{seed2}");
@@ -1539,7 +1658,7 @@ mod tests {
             next_reads: vec!["beta.rs".to_owned(), "missing.rs".to_owned()],
             ..SemanticNote::default()
         };
-        record(&mut session, &cp, HandoffTrigger::HardBudget, Some(note), false, None).unwrap();
+        record(&mut session, &cp, HandoffTrigger::HardBudget, Some(note), false, None, Some(40)).unwrap();
         let seed = seed_text(&session);
         assert!(seed.contains("# Working Set"), "{seed}");
         assert!(seed.contains("## Failed Check: unit (exit 1) [r9]"), "{seed}");
@@ -1616,5 +1735,114 @@ mod tests {
         assert!(seed.len() <= MAX_SEED_BYTES);
         assert!(seed.contains("PRESERVE_LEDGER_D1"), "{seed}");
         assert!(!seed.contains("DROP_WORKING_FILE"), "{seed}");
+    }
+
+    #[test]
+    fn shadow_accounting_tracks_stale_reads_without_double_counting_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.rs"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Track rot.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+
+        let call_r1 = session.journal.store_json(&json!([
+            {"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a.rs\"}"}
+        ])).unwrap();
+        session.journal.append(1, "model_response", json!({"round":1,"output":call_r1})).unwrap();
+        let blob_r1 = session.journal.store_json(&json!("a".repeat(2000))).unwrap();
+        let b1 = session.journal.get(&blob_r1).unwrap().len() as u64;
+        session.journal.append(1, "tool_result", json!({
+            "operation":"1.1.1","name":"read","round":1,"output":blob_r1,"model_output":blob_r1,
+            "live_observation":true,"source":{"kind":"workspace","path":"a.rs"},
+        })).unwrap();
+
+        // First read is live -> 0 stale.
+        let cp = session.checkpoint().unwrap();
+        assert_eq!(cp.stale_read_bytes, 0);
+        assert_eq!(cp.epoch_tool_output_bytes, b1);
+
+        // Edit invalidates first read -> stale == b1; second read becomes live again.
+        session.journal.append(1, "edit_receipt", json!({
+            "operation":"1.2.1","status":"ok","source":{"path":"a.rs"},
+        })).unwrap();
+        let call_r2 = session.journal.store_json(&json!([
+            {"type":"function_call","call_id":"c2","name":"read","arguments":"{\"path\":\"a.rs\"}"}
+        ])).unwrap();
+        session.journal.append(1, "model_response", json!({"round":2,"output":call_r2})).unwrap();
+        let blob_r2 = session.journal.store_json(&json!("b".repeat(1500))).unwrap();
+        let b2 = session.journal.get(&blob_r2).unwrap().len() as u64;
+        session.journal.append(1, "tool_result", json!({
+            "operation":"1.2.1","name":"read","round":2,"output":blob_r2,"model_output":blob_r2,
+            "live_observation":true,"source":{"kind":"workspace","path":"a.rs"},
+        })).unwrap();
+
+        let cp = session.checkpoint().unwrap();
+        assert_eq!(cp.stale_read_bytes, b1);
+        assert_eq!(cp.rolled_back_bytes, 0);
+        assert_eq!(cp.epoch_tool_output_bytes, b1 + b2);
+
+        // Rollback to event 1 transfers the already-stale read (b1) and live read (b2) into rolled_back_bytes without double-counting.
+        session.journal.append(1, "rollback_receipt", json!({
+            "status":"ok","dry_run":false,"checkpoint_event":1,"paths":["a.rs"],
+        })).unwrap();
+        let cp = session.checkpoint().unwrap();
+        assert_eq!(cp.stale_read_bytes, 0, "stale read inside rollback interval must transfer to rolled_back_bytes");
+        assert_eq!(cp.rolled_back_bytes, b1 + b2);
+        assert_eq!(cp.max_rollback_bytes, b1 + b2);
+        assert!(cp.epoch_reads.is_empty());
+        assert_eq!(rot_pct(&cp), 100);
+
+        // Handoff resets epoch accounting cleanly.
+        perform(&mut session, None).unwrap();
+        let cp_after = session.checkpoint().unwrap();
+        assert_eq!(cp_after.stale_read_bytes, 0);
+        assert_eq!(cp_after.rolled_back_bytes, 0);
+        assert_eq!(cp_after.epoch_tool_output_bytes, 0);
+        assert!(cp_after.epoch_reads.is_empty());
+    }
+
+    #[test]
+    fn context_rot_gc_respects_thresholds_precedence_and_zero_disable() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Check gc.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+        let mut cfg = gateway_config(10_000);
+        let mut cp = Checkpoint {
+            run: 1,
+            round: 4,
+            last_handoff_round: 0,
+            last_input_tokens: 4_000, // 40% >= 35%
+            epoch_tool_output_bytes: 5_000,
+            stale_read_bytes: 2_500, // 50% >= 40%
+            ..Checkpoint::default()
+        };
+        assert_eq!(should_handoff(&cfg, &cp, &session.journal), Some(HandoffTrigger::ContextRotGc));
+
+        // rot_gc_pct == 0 disables GC trigger (shadow-only).
+        cfg.rot_gc_pct = 0;
+        assert_eq!(should_handoff(&cfg, &cp, &session.journal), None);
+        cfg.rot_gc_pct = 40;
+
+        // Small-sample denominator (< 1024B) must not trigger ratio-based GC.
+        cp.epoch_tool_output_bytes = 500;
+        cp.stale_read_bytes = 500;
+        assert_eq!(should_handoff(&cfg, &cp, &session.journal), None);
+
+        // Precedence: HardBudget -> SoftMilestone -> ContextRotGc.
+        cp.epoch_tool_output_bytes = 5_000;
+        cp.stale_read_bytes = 2_500;
+        cp.last_input_tokens = 7_000; // 70% >= soft(65%)
+        session.journal.append(1, "validation_receipt", json!({
+            "check":"unit","passed":true,"workspace_changed_during_check":false,"workspace_revision":base,
+        })).unwrap();
+        assert_eq!(should_handoff(&cfg, &cp, &session.journal), Some(HandoffTrigger::SoftMilestone));
+
+        cp.last_input_tokens = 8_500; // 85% >= hard(82%)
+        assert_eq!(should_handoff(&cfg, &cp, &session.journal), Some(HandoffTrigger::HardBudget));
     }
 }

@@ -227,6 +227,13 @@ fn apply_gateway_flags(mut cfg: GatewayConfig, args: &[String]) -> Result<Gatewa
         }
         cfg.max_handoffs_per_run = parsed;
     }
+    if let Some(raw) = parse_flag(args, "--rot-gc-pct")? {
+        let parsed: usize = raw.parse().map_err(|_| format!("Invalid --rot-gc-pct `{raw}`"))?;
+        if parsed > 100 {
+            return Err("--rot-gc-pct must be in 0..=100".to_owned());
+        }
+        cfg.rot_gc_pct = parsed;
+    }
     Ok(cfg)
 }
 
@@ -348,9 +355,9 @@ impl RunObserver for StreamingTerminalObserver {
 fn print_usage() {
     println!(
         "Usage:\n  \
-         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>]\n  \
-         source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>]\n  \
-         source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>]\n  \
+         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq>]\n  \
          source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>\n  \
          source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \

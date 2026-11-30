@@ -30,7 +30,7 @@ use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, Run
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use journal::{get_blob, read_events, revision, Journal};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -65,9 +65,28 @@ struct Checkpoint {
     handoff_count: usize,
     last_handoff_round: usize,
     last_input_tokens: u64,
+    epoch_start_event: usize,
+    epoch_tool_output_bytes: u64,
+    stale_read_bytes: u64,
+    rolled_back_bytes: u64,
+    max_rollback_bytes: u64,
+    epoch_reads: BTreeMap<String, (usize, u64)>,
+    stale_read_seqs: BTreeSet<usize>,
+    rolled_back_seqs: BTreeSet<usize>,
+    accounted_events: usize,
 }
 
 impl Checkpoint {
+    fn reset_epoch_accounting(&mut self, event_seq: usize) {
+        self.epoch_start_event = event_seq;
+        self.epoch_tool_output_bytes = 0;
+        self.stale_read_bytes = 0;
+        self.rolled_back_bytes = 0;
+        self.max_rollback_bytes = 0;
+        self.epoch_reads.clear();
+        self.stale_read_seqs.clear();
+        self.rolled_back_seqs.clear();
+    }
     fn attach_steering(&mut self) {
         for (event, text) in self.queued_steering.drain(..) {
             self.attached_steering.push((event, self.input.len()));
@@ -222,8 +241,9 @@ impl Session {
         if let Some(mut data) = entry {
             data["workspace_revision_at_start"] = json!(validation::save_workspace(&self.ctx, &self.journal)?);
             let run = self.journal.events.len() + 1;
-            self.journal.append(run, "user", data.clone())?;
-            self.apply_user(&mut cp, run, &data)?;
+            let user_seq = self.journal.append(run, "user", data.clone())?;
+            self.apply_user(&mut cp, run, user_seq, &data)?;
+            cp.accounted_events = self.journal.events.len();
         }
 
         let run = cp.run;
@@ -272,6 +292,11 @@ impl Session {
             }
             if step == turn_budget { break; }
 
+            while cp.accounted_events < self.journal.events.len() {
+                let idx = cp.accounted_events;
+                cp.accounted_events += 1;
+                handoff::account_event(&mut cp, &self.journal, &self.journal.events[idx]);
+            }
             self.maybe_handoff(client, &mut cp, observer)?;
             cp.attach_steering();
             let round = cp.round + 1;
@@ -391,7 +416,7 @@ impl Session {
         let mut cp = Checkpoint::default();
         for event in &self.journal.events {
             match event.kind.as_str() {
-                "user" => self.apply_user(&mut cp, event.run, &event.data)?,
+                "user" => self.apply_user(&mut cp, event.run, event.seq, &event.data)?,
                 "steer" => { cp.claim_input(&event.data)?; cp.queued_steering.push((event.seq, event.data["text"].clone())); }
                 "model_request" => {
                     cp.guard_pause = None;
@@ -429,6 +454,7 @@ impl Session {
                     cp.handoff_count += 1;
                     cp.last_handoff_round = cp.round;
                     cp.last_input_tokens = 0;
+                    cp.reset_epoch_accounting(event.seq);
                 }
                 "tool_result" | "tool_skipped" | "tool_reconciled" => {
                     let idx = cp.pending.iter().position(|c| event.data["operation"] == c.operation).ok_or("Receipt has no matching pending operation")?;
@@ -436,14 +462,18 @@ impl Session {
                     let value = self.journal.load_json(event.data.get("model_output").unwrap_or(&event.data["output"]))?;
                     cp.input.push(function_output(&call, &value));
                     if event.data["guard"]["state"] == "pause" { cp.guard_pause = Some(event.data["guard"].clone()); }
+                    handoff::account_event(&mut cp, &self.journal, event);
                 }
-                _ => {}
+                _ => {
+                    handoff::account_event(&mut cp, &self.journal, event);
+                }
             }
         }
+        cp.accounted_events = self.journal.events.len();
         Ok(cp)
     }
 
-    fn apply_user(&self, cp: &mut Checkpoint, run: usize, data: &Value) -> Result<(), String> {
+    fn apply_user(&self, cp: &mut Checkpoint, run: usize, event_seq: usize, data: &Value) -> Result<(), String> {
         cp.claim_input(data)?;
         if data["continuation"]["carry_steering"] != true { cp.attached_steering.clear(); }
         if let Some(link) = data.get("continuation") {
@@ -463,6 +493,7 @@ impl Session {
         cp.handoff_count = 0;
         cp.last_handoff_round = 0;
         cp.last_input_tokens = 0;
+        cp.reset_epoch_accounting(event_seq);
         cp.profile = data["profile"].clone();
         cp.final_text = None;
         cp.guard_pause = None;
