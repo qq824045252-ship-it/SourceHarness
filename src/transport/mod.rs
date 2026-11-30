@@ -68,10 +68,14 @@ impl GatewayConfig {
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .filter(|&v| v > 0)
                 .unwrap_or(12),
+            // Shadow accounting is always on; switching epochs on rot is opt-in
+            // because each switch re-pays the cached prefix. Measured at 5-6K
+            // windows, a 40% trigger fired at 3-5 KB of stale reads and cost more
+            // than it saved; break-even starts around 10-12 KB per switch.
             rot_gc_pct: std::env::var("SOURCE_HARNESS_ROT_GC_PCT").ok()
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .filter(|&v| v <= 100)
-                .unwrap_or(40),
+                .unwrap_or(0),
         }
     }
 }
