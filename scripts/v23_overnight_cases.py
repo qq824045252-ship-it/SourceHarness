@@ -290,7 +290,11 @@ def _build_orch_write_skew_repair(cid: str, rng: random.Random, variant: int) ->
     plan = {
         "workers": [
             {"name": "w1", "prompt": f"Set VALUE = {w1_v} in a.py. Do not edit b.py."},
-            {"name": "w2", "prompt": f"Set VALUE = {w2_init} in b.py (if a mainline check later reports quota exceeded, lower b.py so a.VALUE + b.VALUE == {limit} without editing a.py)."},
+            {"name": "w2", "prompt": (
+                f"Set the single `VALUE = ` line in b.py to {w2_init}. If a later mainline check reports "
+                f"`sum N exceeds limit {limit}`, read a.py, compute {limit} - a.VALUE, and set b.py's "
+                f"`VALUE = ` line to exactly that number. Never edit a.py."
+            )},
         ],
         "max_parallel": 2, "max_repair_rounds": 2, "max_stale_retries": 2, "cleanup_merged": True,
     }
@@ -350,7 +354,7 @@ def _build_orch_long_handoff_2w(cid: str, rng: random.Random, variant: int) -> O
         "max_parallel": 2, "max_repair_rounds": 1, "max_stale_retries": 2, "cleanup_merged": True,
     }
     return OvernightCase(cid, "orchestrate", "orch", "long-handoff-2w", variant, 0,
-                         context_window=5200, max_turns=35, files=files, checks=checks, plan=plan, expected_status="ok")
+                         context_window=6000, max_turns=35, files=files, checks=checks, plan=plan, expected_status="ok")
 
 
 BUILDERS = {

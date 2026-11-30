@@ -61,3 +61,16 @@ The suite as shipped could not pass on three points; each change is in
 
 No failure came from an invalid event stream, a protected-file edit, a
 post-handoff check regression, or a merge conflict.
+
+## Follow-up (2026-11-30)
+
+Three noise sources from this run are closed:
+
+- `long-handoff-2w` moved back to a 6 K window, and a run whose only failure is
+  `expected_at_least_1_handoff_in_long_2w` is retried once on a fresh
+  trajectory (`run_case_with_retry`). 40/40 pass, 8 retried, 1–5 handoffs, no
+  cap pause.
+- The `write-skew` worker prompt now names the exact edit: if a check reports
+  `sum N exceeds limit L`, set b.py's `VALUE =` line to `L - a.VALUE`. 30/30
+  pass, one repair round each.
+- Smoke after the changes: 10/10, 12 handoffs, 0 degraded.
