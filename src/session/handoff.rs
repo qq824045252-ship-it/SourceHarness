@@ -1,7 +1,7 @@
 use super::journal::{Event, Journal};
 use super::validation;
 use super::{Checkpoint, Options, Session};
-use crate::budget::truncate_utf8_bytes;
+use crate::budget::{truncate_head_tail_utf8, truncate_utf8_bytes};
 use crate::transport::{extract_final_text, GatewayConfig, HandoffEvent, NoopRunObserver, ResponsesClient, RunObserver};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,6 +17,14 @@ const MAX_TOUCHED_FILES: usize = 40;
 const MIN_ROUNDS_BETWEEN_HANDOFFS: usize = 3;
 /// Maximum rendered UTF-8 bytes for active ledger entries (excluding section headers).
 const MAX_LEDGER_BYTES: usize = 1500;
+/// Maximum rendered UTF-8 bytes for L1 working set preloads (excluding section header).
+const MAX_WORKING_SET_BYTES: usize = 4096;
+/// Maximum bytes per preloaded workspace file snippet in L1.
+const MAX_WORKING_FILE_BYTES: usize = 1500;
+/// Maximum workspace files preloaded into L1.
+const MAX_WORKING_FILES: usize = 2;
+/// Maximum bytes for the latest failed non-stale validation preview in L1.
+const MAX_WORKING_FAILURE_BYTES: usize = 1024;
 /// The out-of-band turn asks for one compact JSON note and no tool calls.
 const HANDOFF_NOTE_PROMPT: &str = "Checkpoint for the next context window. Do not call tools. Reply with a single JSON object and nothing else: \
 {\"completed\":[\"...\"],\"in_progress\":\"...\",\"remaining\":[\"...\"],\"decisions\":[\"...\"],\"dead_ends\":[\"...\"],\"supersedes\":[\"D1\"],\"next_reads\":[\"...\"]}. \
@@ -99,6 +107,38 @@ impl Default for Ledger {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkingSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_check: Option<FailedCheckSnippet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<WorkingFileSnippet>,
+}
+
+impl WorkingSet {
+    pub fn is_empty(&self) -> bool {
+        self.failed_check.is_none() && self.files.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FailedCheckSnippet {
+    pub check: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<String>,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkingFileSnippet {
+    pub path: String,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub snippet: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HandoffPacket {
     pub epoch: usize,
@@ -109,6 +149,8 @@ pub struct HandoffPacket {
     pub kernel: KernelFacts,
     #[serde(default)]
     pub ledger: Ledger,
+    #[serde(default, skip_serializing_if = "WorkingSet::is_empty")]
+    pub working_set: WorkingSet,
     pub semantics: Option<SemanticNote>,
 }
 
@@ -202,6 +244,7 @@ fn record(
     let kernel = kernel_facts(session, cp, from_event)?;
     let prev_ledger = previous_ledger(&session.journal, cp.run);
     let ledger = merge_ledger(prev_ledger, semantics.as_ref(), epoch);
+    let working_set = build_working_set(&session.journal, cp.run, &kernel, semantics.as_ref());
     let touched_files = kernel.touched_files.len();
     let workspace_revision = kernel.workspace_revision.clone();
     let packet = HandoffPacket {
@@ -212,6 +255,7 @@ fn record(
         pre_handoff_input_tokens: pre_handoff_input_tokens(&session.journal, cp.run),
         kernel,
         ledger,
+        working_set,
         semantics,
     };
     let packet_hash = session.journal.store_json(&serde_json::to_value(&packet).map_err(|e| e.to_string())?)?;
@@ -231,6 +275,8 @@ fn record(
         "degraded": degraded,
         "note_usage": note_usage,
         "ledger_entries": packet.ledger.entries.len(),
+        "working_set_files": packet.working_set.files.len(),
+        "working_set_failed_check": packet.working_set.failed_check.is_some(),
     });
     if !packet.ledger.ignored_supersedes.is_empty() {
         data["ignored_supersedes"] = json!(packet.ledger.ignored_supersedes);
@@ -705,6 +751,138 @@ fn merge_ledger(mut ledger: Ledger, semantics: Option<&SemanticNote>, epoch: usi
     ledger
 }
 
+fn render_failed_check(failed: &FailedCheckSnippet) -> String {
+    let mut out = format!("## Failed Check: {}", failed.check);
+    if let Some(code) = failed.exit_code {
+        out.push_str(&format!(" (exit {code})"));
+    }
+    if let Some(reference) = &failed.result_ref {
+        out.push_str(&format!(" [{reference}]"));
+    }
+    out.push('\n');
+    out.push_str(failed.preview.trim_end());
+    out.push('\n');
+    out
+}
+
+fn render_working_file(file: &WorkingFileSnippet) -> String {
+    let status = if file.truncated { "truncated" } else { "full" };
+    let mut out = format!("## {} ({} lines, {status})\n", file.path, file.total_lines);
+    out.push_str(file.snippet.trim_end());
+    out.push('\n');
+    out
+}
+
+fn rendered_working_set_bytes(ws: &WorkingSet) -> usize {
+    let failed = ws.failed_check.as_ref().map_or(0, |f| render_failed_check(f).len());
+    let files: usize = ws.files.iter().map(|f| render_working_file(f).len()).sum();
+    failed + files
+}
+
+fn build_working_set(
+    journal: &Journal, run: usize, kernel: &KernelFacts, semantics: Option<&SemanticNote>,
+) -> WorkingSet {
+    let mut ws = WorkingSet::default();
+    // 1. Latest failed non-stale validation check preview.
+    if let Some(failed_state) = kernel.check_states.iter().rev().find(|s| !s.passed && !s.stale) {
+        if let Some(event) = journal.events.iter().rev().find(|e| e.seq == failed_state.event_seq) {
+            let raw = event.data["reason"]
+                .as_str()
+                .or_else(|| event.data["preview"].as_str())
+                .unwrap_or("")
+                .trim();
+            if !raw.is_empty() {
+                let (preview, _) = truncate_head_tail_utf8(raw, MAX_WORKING_FAILURE_BYTES, 256);
+                let candidate = FailedCheckSnippet {
+                    check: failed_state.check.clone(),
+                    exit_code: event.data["exit_code"].as_i64().map(|c| c as i32),
+                    result_ref: failed_state.result_ref.clone(),
+                    preview,
+                };
+                if render_failed_check(&candidate).len() <= MAX_WORKING_SET_BYTES {
+                    ws.failed_check = Some(candidate);
+                }
+            }
+        }
+    }
+    // 2. Active workspace file snippets from the current verified workspace_revision manifest.
+    let manifest: BTreeMap<String, String> = journal
+        .get(&kernel.workspace_revision)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if manifest.is_empty() {
+        return ws;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_candidate = |raw: &str| {
+        let norm = raw.trim().replace('\\', "/");
+        let norm = norm.strip_prefix("./").unwrap_or(&norm).to_owned();
+        if !norm.is_empty() && manifest.contains_key(&norm) && seen.insert(norm.clone()) {
+            candidates.push(norm);
+        }
+    };
+    if let Some(note) = semantics {
+        for path in &note.next_reads {
+            push_candidate(path);
+        }
+    }
+    for event in journal.events.iter().rev().filter(|e| e.run == run) {
+        match event.kind.as_str() {
+            "edit_receipt" if event.data["status"] == "ok" => {
+                if let Some(path) = event.data["source"]["path"].as_str() {
+                    push_candidate(path);
+                }
+            }
+            "changeset_receipt" if event.data["status"] == "ok" => {
+                if let Some(items) = event.data["files"].as_array() {
+                    for item in items {
+                        if let Some(path) = item["source"]["path"].as_str() {
+                            push_candidate(path);
+                        }
+                    }
+                }
+            }
+            "tool_result" if event.data["live_observation"] == true => {
+                if let Some(path) = event.data["source"]["path"].as_str() {
+                    push_candidate(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    for file in &kernel.touched_files {
+        if file.change != "removed" {
+            push_candidate(&file.path);
+        }
+    }
+    for path in candidates {
+        if ws.files.len() >= MAX_WORKING_FILES {
+            break;
+        }
+        let Some(blob_hash) = manifest.get(&path) else { continue; };
+        let Ok(bytes) = journal.get(blob_hash) else { continue; };
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue; };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let (snippet, truncated) = truncate_head_tail_utf8(text, MAX_WORKING_FILE_BYTES, 900);
+        let entry = WorkingFileSnippet {
+            path,
+            total_lines: line_count(&bytes),
+            truncated,
+            snippet,
+        };
+        let next_bytes = rendered_working_set_bytes(&ws) + render_working_file(&entry).len();
+        if next_bytes > MAX_WORKING_SET_BYTES {
+            continue;
+        }
+        ws.files.push(entry);
+    }
+    ws
+}
+
 /// Render the deterministic handoff seed. Everything here is derived from the packet, never from the clock.
 fn render_seed(packet: &HandoffPacket) -> String {
     let mut prompt = packet.kernel.original_prompt.clone();
@@ -712,15 +890,24 @@ fn render_seed(packet: &HandoffPacket) -> String {
     let mut ledger = packet.ledger.entries.clone();
     sort_ledger_entries(&mut ledger);
     let mut files = packet.kernel.touched_files.clone();
+    let mut working_set = packet.working_set.clone();
     let mut semantics = packet.semantics.as_ref();
     loop {
-        let text = compose(packet, &prompt, &steering, &ledger, &files, semantics);
+        let text = compose(packet, &prompt, &steering, &ledger, &files, &working_set, semantics);
         if text.len() <= MAX_SEED_BYTES {
             return text;
         }
-        // Retention priority: original prompt -> steering -> ledger -> touched_files -> semantics.
+        // Retention priority: prompt -> steering -> ledger -> touched_files -> working_set(L1) -> semantics.
         if semantics.is_some() {
             semantics = None;
+            continue;
+        }
+        if !working_set.files.is_empty() {
+            working_set.files.pop();
+            continue;
+        }
+        if working_set.failed_check.is_some() {
+            working_set.failed_check = None;
             continue;
         }
         if !files.is_empty() {
@@ -749,7 +936,7 @@ fn render_seed(packet: &HandoffPacket) -> String {
 
 fn compose(
     packet: &HandoffPacket, prompt: &str, steering: &[String], ledger: &[LedgerEntry],
-    files: &[TouchedFile], semantics: Option<&SemanticNote>,
+    files: &[TouchedFile], working_set: &WorkingSet, semantics: Option<&SemanticNote>,
 ) -> String {
     let mut out = String::new();
     out.push_str("# Original Task\n");
@@ -811,6 +998,15 @@ fn compose(
     }
     if !has_dead_ends {
         out.push_str("(none)\n");
+    }
+    if !working_set.is_empty() {
+        out.push_str("\n# Working Set\n");
+        if let Some(failed) = &working_set.failed_check {
+            out.push_str(&render_failed_check(failed));
+        }
+        for file in &working_set.files {
+            out.push_str(&render_working_file(file));
+        }
     }
     out.push_str("\n# Progress & Notes\n");
     let mut noted = false;
@@ -1284,6 +1480,7 @@ mod tests {
                 key_refs: vec![],
             },
             ledger,
+            working_set: WorkingSet::default(),
             semantics: Some(SemanticNote {
                 in_progress: "DROP_ME_SEMANTICS ".repeat(200),
                 ..SemanticNote::default()
@@ -1313,5 +1510,111 @@ mod tests {
         assert_eq!(texts, vec!["Use a streaming lexer", "D9 keeps ids stable", "Regex backtracking failed"]);
         let ids: Vec<&str> = merged.entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["D1", "D2", "X1"]);
+    }
+
+    #[test]
+    fn working_set_preloads_failed_check_and_active_files_from_current_revision() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("alpha.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        fs::write(root.path().join("beta.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+        fs::write(root.path().join("gamma.rs"), "pub fn gamma() -> i32 { 3 }\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Fix alpha and beta.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+        fs::write(root.path().join("alpha.rs"), "pub fn alpha() -> i32 { 42 }\n").unwrap();
+        let rev_after = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "edit_receipt", json!({
+            "operation": "1.1.1", "status": "ok", "source": {"path": "alpha.rs"}, "revision": "r-a",
+        })).unwrap();
+        session.journal.append(1, "validation_receipt", json!({
+            "check": "unit", "passed": false, "exit_code": 1, "workspace_revision": rev_after,
+            "workspace_changed_during_check": false, "result_ref": "r9",
+            "preview": "assertion failed: alpha() == 99",
+        })).unwrap();
+
+        let cp = session.checkpoint().unwrap();
+        let note = SemanticNote {
+            next_reads: vec!["beta.rs".to_owned(), "missing.rs".to_owned()],
+            ..SemanticNote::default()
+        };
+        record(&mut session, &cp, HandoffTrigger::HardBudget, Some(note), false, None).unwrap();
+        let seed = seed_text(&session);
+        assert!(seed.contains("# Working Set"), "{seed}");
+        assert!(seed.contains("## Failed Check: unit (exit 1) [r9]"), "{seed}");
+        assert!(seed.contains("assertion failed: alpha() == 99"), "{seed}");
+        assert!(seed.contains("## beta.rs (1 lines, full)"), "{seed}");
+        assert!(seed.contains("pub fn beta() -> i32 { 2 }"), "{seed}");
+        assert!(seed.contains("## alpha.rs (1 lines, full)"), "{seed}");
+        assert!(seed.contains("pub fn alpha() -> i32 { 42 }"), "{seed}");
+        assert!(!seed.contains("gamma.rs"), "cap of 2 working set files must exclude gamma.rs: {seed}");
+        let packet = stored_packet(&session);
+        assert_eq!(packet["working_set"]["files"].as_array().unwrap().len(), 2);
+        assert_eq!(packet["working_set"]["failed_check"]["check"], "unit");
+
+        // Reopen replay stays byte-identical even if disk changes afterward.
+        let before = serde_json::to_vec(&session.checkpoint().unwrap().input).unwrap();
+        fs::write(root.path().join("beta.rs"), "changed after handoff\n").unwrap();
+        drop(session);
+        let reopened = open(root.path());
+        assert_eq!(serde_json::to_vec(&reopened.checkpoint().unwrap().input).unwrap(), before);
+    }
+
+    #[test]
+    fn seed_truncation_drops_working_set_before_touched_files_and_ledger() {
+        let ledger = merge_ledger(
+            Ledger::default(),
+            Some(&SemanticNote {
+                decisions: vec!["PRESERVE_LEDGER_D1".to_owned()],
+                ..SemanticNote::default()
+            }),
+            1,
+        );
+        let ws = WorkingSet {
+            failed_check: Some(FailedCheckSnippet {
+                check: "unit".to_owned(),
+                exit_code: Some(1),
+                result_ref: Some("r1".to_owned()),
+                preview: "DROP_WORKING_FAIL ".repeat(50),
+            }),
+            files: vec![WorkingFileSnippet {
+                path: "big.rs".to_owned(),
+                total_lines: 200,
+                truncated: true,
+                snippet: "DROP_WORKING_FILE ".repeat(80),
+            }],
+        };
+        let packet = HandoffPacket {
+            epoch: 1,
+            run: 1,
+            from_event: 10,
+            trigger: HandoffTrigger::HardBudget,
+            pre_handoff_input_tokens: Some(50_000),
+            kernel: KernelFacts {
+                original_prompt: "Core task".to_owned(),
+                steering_history: vec!["Core steer".to_owned()],
+                workspace_revision: "rev1".to_owned(),
+                touched_files: (0..40)
+                    .map(|i| TouchedFile {
+                        path: format!("src/mod_{i:02}/{}.rs", "path_".repeat(42)),
+                        change: "modified".to_owned(),
+                        lines: Some(10),
+                        bytes: Some(200),
+                        eol: Some("lf".to_owned()),
+                    })
+                    .collect(),
+                touched_files_complete: true,
+                check_states: vec![],
+                key_refs: vec![],
+            },
+            ledger,
+            working_set: ws,
+            semantics: None,
+        };
+        let seed = render_seed(&packet);
+        assert!(seed.len() <= MAX_SEED_BYTES);
+        assert!(seed.contains("PRESERVE_LEDGER_D1"), "{seed}");
+        assert!(!seed.contains("DROP_WORKING_FILE"), "{seed}");
     }
 }
