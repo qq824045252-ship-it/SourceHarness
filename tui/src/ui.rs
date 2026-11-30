@@ -73,8 +73,8 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
             m.model, m.epoch, m.turn, m.max_turns, m.total_steps
         )
     };
-    let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-    let right_len = right_text.chars().count();
+    let left_len: usize = left_spans.iter().map(Span::width).sum();
+    let right_len = Span::raw(&right_text).width();
     let pad = (area.width as usize).saturating_sub(left_len + right_len);
     if pad > 0 {
         left_spans.push(Span::raw(" ".repeat(pad)));
@@ -269,7 +269,7 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     let visible_height = chunks[0].height as usize;
-    let total_lines = lines.len();
+    let total_lines = wrapped_line_count(&lines, chunks[0].width);
     let max_scroll = total_lines.saturating_sub(visible_height) as u16;
     let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll));
 
@@ -297,7 +297,7 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
         None => "TTFT -- ".to_owned(),
     };
     let pad = (chunks[1].width as usize)
-        .saturating_sub(left_act.content.chars().count() + ttft_text.chars().count());
+        .saturating_sub(left_act.width() + Span::raw(&ttft_text).width());
     let act_line = Paragraph::new(Line::from(vec![
         left_act,
         Span::raw(" ".repeat(pad)),
@@ -514,15 +514,11 @@ fn render_input(frame: &mut Frame, area: Rect, state: &AppState) {
     if state.focus == FocusPane::Input && state.activity != ActivityMode::Exited {
         let before_cursor = &state.input[..state.cursor_byte.min(state.input.len())];
         let row_offset = before_cursor.matches('\n').count().min(2) as u16;
-        let col_in_line = before_cursor
-            .rsplit('\n')
-            .next()
-            .unwrap_or("")
-            .chars()
-            .count() as u16;
+        let col_in_line = Span::raw(before_cursor.rsplit('\n').next().unwrap_or("")).width() as u16;
+        let label_width = Span::raw(label).width() as u16;
         let cx = area
             .x
-            .saturating_add(label.chars().count() as u16)
+            .saturating_add(label_width)
             .saturating_add(col_in_line)
             .min(area.x.saturating_add(area.width.saturating_sub(1)));
         let cy = area.y.saturating_add(1).saturating_add(row_offset);
@@ -582,8 +578,8 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(format!("Out {}", format_compact_tokens(m.out_tokens)), Style::default().fg(FG_MUTED)),
     ];
 
-    let left_len: usize = row1.iter().map(|s| s.content.chars().count()).sum();
-    let pad = (area.width as usize).saturating_sub(left_len + tok_text.chars().count());
+    let left_len: usize = row1.iter().map(Span::width).sum();
+    let pad = (area.width as usize).saturating_sub(left_len + Span::raw(&tok_text).width());
     if pad > 0 {
         row1.push(Span::raw(" ".repeat(pad)));
     }
@@ -709,6 +705,41 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
     spans
 }
 
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let w = width.max(1) as usize;
+    lines
+        .iter()
+        .map(|line| {
+            let mut rows = 0usize;
+            let mut col = 0usize;
+            let mut any = false;
+            for span in &line.spans {
+                for word in span.content.split_inclusive(char::is_whitespace) {
+                    any = true;
+                    let ww = Span::raw(word).width();
+                    if col > 0 && col + ww > w {
+                        rows += 1;
+                        col = 0;
+                    }
+                    if ww >= w {
+                        rows += ww / w;
+                        col = ww % w;
+                    } else {
+                        col += ww;
+                    }
+                }
+            }
+            if !any {
+                1
+            } else if col == 0 && rows > 0 {
+                rows
+            } else {
+                rows + 1
+            }
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +860,21 @@ mod tests {
         let spans = parse_inline_spans("plain `code` **bold** end");
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("code") && text.contains("bold") && text.contains("end"));
+    }
+
+    #[test]
+    fn wrapped_line_count_accounts_for_cjk_and_long_paragraphs() {
+        let lines = vec![
+            Line::raw(""),
+            Line::from("杭州今天天气晴朗温度二十二度湿度百分之四十七风速八公里每小时"),
+        ];
+        // 28 CJK chars = 56 display cols; at width 20 -> ceil(56/20) = 3 rows, plus 1 empty line = 4 rows.
+        assert_eq!(wrapped_line_count(&lines, 20), 4);
+    }
+
+    #[test]
+    fn cjk_cursor_uses_display_width() {
+        assert_eq!(Span::raw("没看懂啊为什么").width(), 14);
+        assert_eq!(Span::raw(" Prompt ▸ ").width(), 10);
     }
 }
