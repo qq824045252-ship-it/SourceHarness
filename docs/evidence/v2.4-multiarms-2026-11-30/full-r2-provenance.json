@@ -1,0 +1,22 @@
+{
+  "cases": 40,
+  "runs": 120,
+  "workers": 50,
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "base_url": "http://127.0.0.1:3425/v1",
+  "elapsed_s": 32.0,
+  "binaries": {
+    "A": {
+      "path": "C:\\Users\\servi\\Documents\\GitHub\\SourceHarness\\tmp-v24-multi\\bin\\source_harness-v23.exe",
+      "sha256": "f2dcf2cc8c9083093a09ffce16f4ab92dc1ba4e8eaf13c21112454297218c686"
+    },
+    "B": {
+      "path": "C:\\Users\\servi\\Documents\\GitHub\\SourceHarness\\tmp-v24-multi\\bin\\source_harness-v24.exe",
+      "sha256": "768ad554faaa08c5855856c75a9d4ee6beca58848ad96e9668f8052576624842"
+    },
+    "C": {
+      "path": "C:\\Users\\servi\\Documents\\GitHub\\SourceHarness\\tmp-v24-multi\\bin\\source_harness-v24.exe",
+      "sha256": "768ad554faaa08c5855856c75a9d4ee6beca58848ad96e9668f8052576624842"
+    }
+  }
+}

@@ -1,0 +1,247 @@
+{
+ "suite": "v2.4 three-arm rot A/B",
+ "runs": [
+  "full",
+  "full-r2",
+  "full-r3"
+ ],
+ "arms": {
+  "A": "v2.3 tag (084f06e) release binary",
+  "B": "v2.4 8431a45 with --rot-gc-pct 0",
+  "C": "v2.4 8431a45 with --rot-gc-pct 40"
+ },
+ "totals": {
+  "A": {
+   "cases": 120,
+   "passed": 120,
+   "inp": 2712991,
+   "cached": 2376704,
+   "eff": 573957.3999999999,
+   "req": 878,
+   "hand": 46,
+   "rot": 0,
+   "wall": 917.5500000000001,
+   "notes": 46,
+   "note_in": 140080,
+   "cache_pct": 87.6,
+   "eff_per_case": 4783.0
+  },
+  "B": {
+   "cases": 120,
+   "passed": 120,
+   "inp": 2570094,
+   "cached": 2255872,
+   "eff": 539809.2,
+   "req": 844,
+   "hand": 41,
+   "rot": 0,
+   "wall": 905.8499999999999,
+   "notes": 41,
+   "note_in": 134688,
+   "cache_pct": 87.77,
+   "eff_per_case": 4498.4
+  },
+  "C": {
+   "cases": 120,
+   "passed": 119,
+   "inp": 2527701,
+   "cached": 2193280,
+   "eff": 553749.0,
+   "req": 870,
+   "hand": 70,
+   "rot": 30,
+   "wall": 1030.51,
+   "notes": 70,
+   "note_in": 218024,
+   "cache_pct": 86.77,
+   "eff_per_case": 4614.6
+  }
+ },
+ "b_vs_a": {
+  "input_pct": -5.27,
+  "effective_pct": -5.95
+ },
+ "c_vs_b": {
+  "input_pct": -1.65,
+  "effective_pct": 2.58
+ },
+ "per_shape": {
+  "big-file-outline": {
+   "A": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 572744,
+    "cached": 470528,
+    "eff": 149268.8,
+    "req": 177,
+    "hand": 2,
+    "rot": 0,
+    "wall": 186.59,
+    "notes": 2,
+    "note_in": 10598,
+    "cache_pct": 82.15
+   },
+   "B": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 516511,
+    "cached": 419840,
+    "eff": 138654.99999999997,
+    "req": 161,
+    "hand": 3,
+    "rot": 0,
+    "wall": 186.42000000000002,
+    "notes": 3,
+    "note_in": 17931,
+    "cache_pct": 81.28
+   },
+   "C": {
+    "cases": 30,
+    "passed": 29,
+    "inp": 470654,
+    "cached": 382464,
+    "eff": 126436.4,
+    "req": 155,
+    "hand": 1,
+    "rot": 0,
+    "wall": 161.65,
+    "notes": 1,
+    "note_in": 5978,
+    "cache_pct": 81.26
+   }
+  },
+  "edit-rollback-rot": {
+   "A": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 1028903,
+    "cached": 930432,
+    "eff": 191514.19999999998,
+    "req": 279,
+    "hand": 4,
+    "rot": 0,
+    "wall": 249.84,
+    "notes": 4,
+    "note_in": 23685,
+    "cache_pct": 90.43
+   },
+   "B": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 1042445,
+    "cached": 944768,
+    "eff": 192153.8,
+    "req": 283,
+    "hand": 5,
+    "rot": 0,
+    "wall": 257.3299999999999,
+    "notes": 5,
+    "note_in": 30298,
+    "cache_pct": 90.63
+   },
+   "C": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 932614,
+    "cached": 828672,
+    "eff": 186809.19999999998,
+    "req": 291,
+    "hand": 30,
+    "rot": 30,
+    "wall": 306.44,
+    "notes": 30,
+    "note_in": 116398,
+    "cache_pct": 88.85
+   }
+  },
+  "multi-epoch-ledger": {
+   "A": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 616969,
+    "cached": 558208,
+    "eff": 114581.79999999999,
+    "req": 268,
+    "hand": 38,
+    "rot": 0,
+    "wall": 320.09000000000003,
+    "notes": 38,
+    "note_in": 91900,
+    "cache_pct": 90.48
+   },
+   "B": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 579040,
+    "cached": 525440,
+    "eff": 106144.00000000003,
+    "req": 253,
+    "hand": 32,
+    "rot": 0,
+    "wall": 295.46,
+    "notes": 32,
+    "note_in": 78079,
+    "cache_pct": 90.74
+   },
+   "C": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 633087,
+    "cached": 571136,
+    "eff": 119064.6,
+    "req": 270,
+    "hand": 39,
+    "rot": 0,
+    "wall": 333.75,
+    "notes": 39,
+    "note_in": 95648,
+    "cache_pct": 90.21
+   }
+  },
+  "tail-error-debug": {
+   "A": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 494375,
+    "cached": 417536,
+    "eff": 118592.59999999998,
+    "req": 154,
+    "hand": 2,
+    "rot": 0,
+    "wall": 161.03,
+    "notes": 2,
+    "note_in": 13897,
+    "cache_pct": 84.46
+   },
+   "B": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 432098,
+    "cached": 365824,
+    "eff": 102856.40000000001,
+    "req": 147,
+    "hand": 1,
+    "rot": 0,
+    "wall": 166.64,
+    "notes": 1,
+    "note_in": 8380,
+    "cache_pct": 84.66
+   },
+   "C": {
+    "cases": 30,
+    "passed": 30,
+    "inp": 491346,
+    "cached": 411008,
+    "eff": 121438.80000000003,
+    "req": 154,
+    "hand": 0,
+    "rot": 0,
+    "wall": 228.67,
+    "notes": 0,
+    "note_in": 0,
+    "cache_pct": 83.65
+   }
+  }
+ },
+ "note": "effective_cost = input_tokens - 0.9 * cached_input_tokens; deltas are C vs B relative to B."
+}

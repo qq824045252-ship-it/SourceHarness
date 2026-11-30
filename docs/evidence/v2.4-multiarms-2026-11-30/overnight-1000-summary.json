@@ -1,0 +1,113 @@
+{
+  "cache_hit_pct": 84.4,
+  "cached_input_tokens": 26851328,
+  "degraded_handoffs": 5,
+  "effective_cost": 7646559.8,
+  "elapsed_seconds": 526.07,
+  "events_valid_cases": 1000,
+  "failure_reasons": {
+    "expected_at_least_1_handoff_in_long_2w": 2,
+    "mainline_check_failed:shared.(top_val(), bot_val()) returned (43, 0), expected [43, 67]": 1,
+    "orch_exit=1": 1,
+    "orch_status=partial,want=ok": 1
+  },
+  "input_tokens": 31812755,
+  "orch_mean_wall_speedup": 2.08,
+  "output_tokens": 1259348,
+  "pass_rate_pct": 99.6,
+  "passed": 996,
+  "planned": 1000,
+  "shapes": {
+    "handoff.chain-endurance": {
+      "degraded": 1,
+      "events_valid": 100,
+      "handoffs": 146,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 0
+    },
+    "handoff.log-forensics": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 106,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 0
+    },
+    "handoff.pipeline-soft": {
+      "degraded": 2,
+      "events_valid": 100,
+      "handoffs": 135,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 0
+    },
+    "handoff.schema-migration": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 93,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 0
+    },
+    "orch.disjoint-3w": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 238
+    },
+    "orch.disjoint-4w-fanin": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 499
+    },
+    "orch.long-handoff-2w": {
+      "degraded": 2,
+      "events_valid": 100,
+      "handoffs": 156,
+      "passed": 98,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 10
+    },
+    "orch.same-line-isolation": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 100,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 31
+    },
+    "orch.shared-file-clean": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 99,
+      "planned": 100,
+      "repair_rounds": 0,
+      "stale_retries": 50
+    },
+    "orch.write-skew-repair": {
+      "degraded": 0,
+      "events_valid": 100,
+      "handoffs": 0,
+      "passed": 99,
+      "planned": 100,
+      "repair_rounds": 101,
+      "stale_retries": 15
+    }
+  },
+  "total_handoffs": 636
+}
