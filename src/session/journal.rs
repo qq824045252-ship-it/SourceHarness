@@ -84,7 +84,7 @@ impl Journal {
         line.push(b'\n');
         let start = self.file.stream_position().map_err(io_error)?;
         let written = self.file.write_all(&line).and_then(|()| {
-            if simulated_append_failure() { return Err(io::Error::other("simulated append failure")); }
+            if simulated_append_failure(&self.dir.join("events.jsonl")) { return Err(io::Error::other("simulated append failure")); }
             self.file.sync_data()
         });
         if let Err(err) = written {
@@ -225,15 +225,23 @@ fn io_error(err: io::Error) -> String {
     err.to_string()
 }
 
+/// Test hook: the next append to this exact journal fails once. Scoping it to a
+/// path keeps parallel tests from stealing another journal's simulated failure.
 #[cfg(test)]
-pub(super) static FAIL_NEXT_APPEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static FAIL_NEXT_APPEND: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
-fn simulated_append_failure() -> bool {
-    FAIL_NEXT_APPEND.swap(false, std::sync::atomic::Ordering::SeqCst)
+fn simulated_append_failure(path: &Path) -> bool {
+    let mut expected = FAIL_NEXT_APPEND.lock().unwrap_or_else(|err| err.into_inner());
+    if expected.as_deref() == Some(path) {
+        *expected = None;
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(not(test))]
-fn simulated_append_failure() -> bool {
+fn simulated_append_failure(_path: &Path) -> bool {
     false
 }

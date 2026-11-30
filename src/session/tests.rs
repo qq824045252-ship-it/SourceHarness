@@ -465,7 +465,7 @@ fn a_failed_append_rolls_back_the_journal_tail() {
     let mut journal = Journal::open(&root).unwrap();
     journal.append(1, "user", json!({"text": "one"})).unwrap();
     let before = fs::read(root.join("events.jsonl")).unwrap();
-    super::journal::FAIL_NEXT_APPEND.store(true, std::sync::atomic::Ordering::SeqCst);
+    super::journal::FAIL_NEXT_APPEND.lock().unwrap().replace(root.join("events.jsonl"));
     assert!(journal.append(1, "user", json!({"text": "two"})).is_err());
     assert_eq!(fs::read(root.join("events.jsonl")).unwrap(), before);
     journal.append(1, "user", json!({"text": "three"})).unwrap();

@@ -13,14 +13,14 @@ use std::path::Path;
 const MAX_SEED_BYTES: usize = 12 * 1024;
 /// Above this many changed files only the first entries are rendered; the full list becomes an artifact.
 const MAX_TOUCHED_FILES: usize = 40;
-/// Automatic handoffs allowed inside a single run before the run is paused instead.
-const MAX_HANDOFFS_PER_RUN: usize = 6;
 /// Soft handoffs wait this many rounds after the previous handoff; hard handoffs never wait.
 const MIN_ROUNDS_BETWEEN_HANDOFFS: usize = 3;
+/// Maximum rendered UTF-8 bytes for active ledger entries (excluding section headers).
+const MAX_LEDGER_BYTES: usize = 1500;
 /// The out-of-band turn asks for one compact JSON note and no tool calls.
 const HANDOFF_NOTE_PROMPT: &str = "Checkpoint for the next context window. Do not call tools. Reply with a single JSON object and nothing else: \
-{\"completed\":[\"...\"],\"in_progress\":\"...\",\"remaining\":[\"...\"],\"decisions\":[\"...\"],\"dead_ends\":[\"...\"],\"next_reads\":[\"...\"]}. \
-Keep every string short and factual.";
+{\"completed\":[\"...\"],\"in_progress\":\"...\",\"remaining\":[\"...\"],\"decisions\":[\"...\"],\"dead_ends\":[\"...\"],\"supersedes\":[\"D1\"],\"next_reads\":[\"...\"]}. \
+Keep every string short and factual. List only NEW decisions/dead_ends from this epoch; use supersedes to retire obsolete D*/X* IDs.";
 /// Bounds applied to model-written note fields so a runaway answer cannot flood the seed.
 const MAX_NOTE_ITEMS: usize = 12;
 const MAX_NOTE_TEXT: usize = 500;
@@ -57,6 +57,48 @@ pub struct HandoffInfo {
     pub touched_files: usize,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerKind {
+    Decision,
+    DeadEnd,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LedgerEntry {
+    pub id: String,
+    pub kind: LedgerKind,
+    pub text: String,
+    pub epoch: usize,
+}
+
+fn default_next_ledger_id() -> usize {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ledger {
+    #[serde(default = "default_next_ledger_id")]
+    pub next_decision_id: usize,
+    #[serde(default = "default_next_ledger_id")]
+    pub next_dead_end_id: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<LedgerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_supersedes: Vec<String>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            next_decision_id: 1,
+            next_dead_end_id: 1,
+            entries: Vec::new(),
+            ignored_supersedes: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HandoffPacket {
     pub epoch: usize,
@@ -65,6 +107,8 @@ pub struct HandoffPacket {
     pub trigger: HandoffTrigger,
     pub pre_handoff_input_tokens: Option<u64>,
     pub kernel: KernelFacts,
+    #[serde(default)]
+    pub ledger: Ledger,
     pub semantics: Option<SemanticNote>,
 }
 
@@ -123,6 +167,8 @@ pub struct SemanticNote {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dead_ends: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_reads: Vec<String>,
 }
 
@@ -154,6 +200,8 @@ fn record(
     let epoch = cp.epoch + 1;
     let from_event = session.journal.events.len();
     let kernel = kernel_facts(session, cp, from_event)?;
+    let prev_ledger = previous_ledger(&session.journal, cp.run);
+    let ledger = merge_ledger(prev_ledger, semantics.as_ref(), epoch);
     let touched_files = kernel.touched_files.len();
     let workspace_revision = kernel.workspace_revision.clone();
     let packet = HandoffPacket {
@@ -163,6 +211,7 @@ fn record(
         trigger: trigger.clone(),
         pre_handoff_input_tokens: pre_handoff_input_tokens(&session.journal, cp.run),
         kernel,
+        ledger,
         semantics,
     };
     let packet_hash = session.journal.store_json(&serde_json::to_value(&packet).map_err(|e| e.to_string())?)?;
@@ -170,7 +219,7 @@ fn record(
     let seed_bytes = seed.len();
     let seed_input = json!([{"role":"user","content":seed}]);
     let seed_hash = session.journal.store_json(&seed_input)?;
-    let data = json!({
+    let mut data = json!({
         "epoch": epoch,
         "from_event": from_event,
         "trigger": trigger.as_str(),
@@ -181,7 +230,11 @@ fn record(
         "pre_handoff_input_tokens": packet.pre_handoff_input_tokens,
         "degraded": degraded,
         "note_usage": note_usage,
+        "ledger_entries": packet.ledger.entries.len(),
     });
+    if !packet.ledger.ignored_supersedes.is_empty() {
+        data["ignored_supersedes"] = json!(packet.ledger.ignored_supersedes);
+    }
     let event_seq = session.journal.append(cp.run, "handoff", data)?;
     Ok((HandoffInfo {
         session: session_name(&session.journal),
@@ -267,6 +320,8 @@ struct RawNote {
     #[serde(default)]
     dead_ends: Vec<String>,
     #[serde(default)]
+    supersedes: Vec<String>,
+    #[serde(default)]
     next_reads: Vec<String>,
 }
 
@@ -289,6 +344,7 @@ fn parse_semantic_note(text: &str) -> Option<SemanticNote> {
         next_steps: clean_items(raw.remaining),
         decisions: clean_items(raw.decisions),
         dead_ends: clean_items(raw.dead_ends),
+        supersedes: clean_items(raw.supersedes),
         next_reads: clean_items(raw.next_reads),
     })
 }
@@ -309,13 +365,14 @@ impl Session {
         let Some(trigger) = should_handoff(client.config(), cp, &self.journal) else {
             return Ok(());
         };
-        if cp.handoff_count >= MAX_HANDOFFS_PER_RUN {
+        let max_handoffs = client.config().max_handoffs_per_run;
+        if cp.handoff_count >= max_handoffs {
             self.journal.append(cp.run, "paused", json!({
-                "reason":"HANDOFF_LIMIT_REACHED","round":cp.round,"handoffs":cp.handoff_count
+                "reason":"HANDOFF_LIMIT_REACHED","round":cp.round,"handoffs":cp.handoff_count,"max_handoffs":max_handoffs
             }))?;
             observer.on_paused("HANDOFF_LIMIT_REACHED", cp.round);
             return Err(format!(
-                "Handoff limit reached ({MAX_HANDOFFS_PER_RUN} per run). Continue the task with a correction or start a new run."
+                "Handoff limit reached ({max_handoffs} per run). Continue the task with a correction or start a new run."
             ));
         }
         let pre_tokens = pre_handoff_input_tokens(&self.journal, cp.run);
@@ -522,23 +579,156 @@ fn key_refs(journal: &Journal, run: usize, touched: Option<AnchorRef>) -> Vec<An
     refs
 }
 
+fn ledger_kind_rank(kind: &LedgerKind) -> u8 {
+    match kind {
+        LedgerKind::Decision => 0,
+        LedgerKind::DeadEnd => 1,
+    }
+}
+
+fn ledger_entry_seq(id: &str) -> usize {
+    id.get(1..).and_then(|num| num.parse::<usize>().ok()).unwrap_or(usize::MAX)
+}
+
+fn ledger_entry_line(entry: &LedgerEntry) -> String {
+    format!("- [{}] {}\n", entry.id, entry.text.trim())
+}
+
+fn rendered_ledger_bytes(entries: &[LedgerEntry]) -> usize {
+    entries.iter().map(|entry| ledger_entry_line(entry).len()).sum()
+}
+
+fn evict_oldest_ledger_entry(entries: &mut Vec<LedgerEntry>) {
+    if let Some((idx, _)) = entries
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| (entry.epoch, ledger_entry_seq(&entry.id), ledger_kind_rank(&entry.kind)))
+    {
+        entries.remove(idx);
+    }
+}
+
+fn sort_ledger_entries(entries: &mut [LedgerEntry]) {
+    entries.sort_by_key(|entry| (ledger_kind_rank(&entry.kind), ledger_entry_seq(&entry.id)));
+}
+
+fn previous_ledger(journal: &Journal, run: usize) -> Ledger {
+    let Some(event) = journal.events.iter().rev().find(|e| e.run == run && e.kind == "handoff") else {
+        return Ledger::default();
+    };
+    let Ok(packet_val) = journal.load_json(&event.data["packet"]) else {
+        return Ledger::default();
+    };
+    let mut ledger: Ledger = serde_json::from_value(packet_val["ledger"].clone()).unwrap_or_default();
+    if ledger.next_decision_id == 0 {
+        ledger.next_decision_id = 1;
+    }
+    if ledger.next_dead_end_id == 0 {
+        ledger.next_dead_end_id = 1;
+    }
+    ledger.ignored_supersedes.clear();
+    ledger
+}
+
+/// The note turn often echoes an id it saw in the seed ("D3: ..."). The kernel
+/// owns the ids, so drop a leading label before assigning a fresh one.
+fn strip_ledger_label(text: &str, marker: char) -> &str {
+    let trimmed = text.trim();
+    let (body, bracketed) = match trimmed.strip_prefix('[') {
+        Some(rest) => (rest, true),
+        None => (trimmed, false),
+    };
+    match body.chars().next() {
+        Some(c) if c.eq_ignore_ascii_case(&marker) => {}
+        _ => return trimmed,
+    }
+    let rest = &body[marker.len_utf8()..];
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return trimmed;
+    }
+    let mut tail = &rest[digits..];
+    if bracketed {
+        let Some(after) = tail.strip_prefix(']') else { return trimmed; };
+        tail = after;
+    }
+    let tail = tail.trim_start();
+    if bracketed {
+        return tail;
+    }
+    if let Some(after) = tail.strip_prefix(':').or_else(|| tail.strip_prefix('.')) {
+        return after.trim_start();
+    }
+    trimmed
+}
+
+fn merge_ledger(mut ledger: Ledger, semantics: Option<&SemanticNote>, epoch: usize) -> Ledger {
+    ledger.ignored_supersedes.clear();
+    if let Some(note) = semantics {
+        // 1. Apply supersedes first so retired entries free budget before eviction.
+        for raw in &note.supersedes {
+            let target = raw.trim().to_ascii_uppercase();
+            if target.is_empty() {
+                continue;
+            }
+            if let Some(pos) = ledger.entries.iter().position(|e| e.id.eq_ignore_ascii_case(&target)) {
+                ledger.entries.remove(pos);
+            } else if !ledger.ignored_supersedes.contains(&target) {
+                ledger.ignored_supersedes.push(target);
+            }
+        }
+        // 2. Append new decisions and dead ends with kernel-assigned D*/X* IDs.
+        for raw in &note.decisions {
+            let text = strip_ledger_label(raw, 'D');
+            if text.is_empty() || ledger.entries.iter().any(|e| e.kind == LedgerKind::Decision && e.text == text) {
+                continue;
+            }
+            let id = format!("D{}", ledger.next_decision_id);
+            ledger.next_decision_id += 1;
+            ledger.entries.push(LedgerEntry { id, kind: LedgerKind::Decision, text: text.to_owned(), epoch });
+        }
+        for raw in &note.dead_ends {
+            let text = strip_ledger_label(raw, 'X');
+            if text.is_empty() || ledger.entries.iter().any(|e| e.kind == LedgerKind::DeadEnd && e.text == text) {
+                continue;
+            }
+            let id = format!("X{}", ledger.next_dead_end_id);
+            ledger.next_dead_end_id += 1;
+            ledger.entries.push(LedgerEntry { id, kind: LedgerKind::DeadEnd, text: text.to_owned(), epoch });
+        }
+    }
+    // 3. Enforce rendered UTF-8 byte ceiling (excluding section headers) by evicting smallest/oldest IDs.
+    while rendered_ledger_bytes(&ledger.entries) > MAX_LEDGER_BYTES && !ledger.entries.is_empty() {
+        evict_oldest_ledger_entry(&mut ledger.entries);
+    }
+    sort_ledger_entries(&mut ledger.entries);
+    ledger
+}
+
 /// Render the deterministic handoff seed. Everything here is derived from the packet, never from the clock.
 fn render_seed(packet: &HandoffPacket) -> String {
     let mut prompt = packet.kernel.original_prompt.clone();
     let mut steering = packet.kernel.steering_history.clone();
+    let mut ledger = packet.ledger.entries.clone();
+    sort_ledger_entries(&mut ledger);
     let mut files = packet.kernel.touched_files.clone();
     let mut semantics = packet.semantics.as_ref();
     loop {
-        let text = compose(packet, &prompt, &steering, &files, semantics);
+        let text = compose(packet, &prompt, &steering, &ledger, &files, semantics);
         if text.len() <= MAX_SEED_BYTES {
             return text;
         }
+        // Retention priority: original prompt -> steering -> ledger -> touched_files -> semantics.
         if semantics.is_some() {
             semantics = None;
             continue;
         }
         if !files.is_empty() {
             files.truncate(files.len() / 2);
+            continue;
+        }
+        if !ledger.is_empty() {
+            evict_oldest_ledger_entry(&mut ledger);
             continue;
         }
         if steering.len() > 1 {
@@ -558,7 +748,8 @@ fn render_seed(packet: &HandoffPacket) -> String {
 }
 
 fn compose(
-    packet: &HandoffPacket, prompt: &str, steering: &[String], files: &[TouchedFile], semantics: Option<&SemanticNote>,
+    packet: &HandoffPacket, prompt: &str, steering: &[String], ledger: &[LedgerEntry],
+    files: &[TouchedFile], semantics: Option<&SemanticNote>,
 ) -> String {
     let mut out = String::new();
     out.push_str("# Original Task\n");
@@ -603,6 +794,24 @@ fn compose(
         }
         out.push('\n');
     }
+    out.push_str("\n# Decisions\n");
+    let mut has_decisions = false;
+    for entry in ledger.iter().filter(|e| e.kind == LedgerKind::Decision) {
+        out.push_str(&ledger_entry_line(entry));
+        has_decisions = true;
+    }
+    if !has_decisions {
+        out.push_str("(none)\n");
+    }
+    out.push_str("\n# Dead Ends\n");
+    let mut has_dead_ends = false;
+    for entry in ledger.iter().filter(|e| e.kind == LedgerKind::DeadEnd) {
+        out.push_str(&ledger_entry_line(entry));
+        has_dead_ends = true;
+    }
+    if !has_dead_ends {
+        out.push_str("(none)\n");
+    }
     out.push_str("\n# Progress & Notes\n");
     let mut noted = false;
     if let Some(note) = semantics {
@@ -615,14 +824,8 @@ fn compose(
         }
         noted |= render_items(&mut out, "Next steps", &note.next_steps);
         noted |= render_items(&mut out, "Read next", &note.next_reads);
-        noted |= render_items(&mut out, "Decisions", &note.decisions);
     }
     if !noted {
-        out.push_str("(none)\n");
-    }
-    out.push_str("\n# Dead Ends\n");
-    let dead = semantics.is_some_and(|note| render_items(&mut out, "Dead ends", &note.dead_ends));
-    if !dead {
         out.push_str("(none)\n");
     }
     out.push_str("\n# Anchors\n");
@@ -902,6 +1105,7 @@ mod tests {
             context_window,
             handoff_soft_pct: 65,
             handoff_hard_pct: 82,
+            max_handoffs_per_run: 12,
         }
     }
 
@@ -926,16 +1130,188 @@ mod tests {
         session.journal.append(1, "user", json!({
             "text": "Do the task.", "profile": {}, "workspace_revision_at_start": base,
         })).unwrap();
+        let mut cfg = gateway_config(1000);
+        cfg.max_handoffs_per_run = 4;
         let mut cp = session.checkpoint().unwrap();
         cp.round = 5;
-        cp.handoff_count = MAX_HANDOFFS_PER_RUN;
+        cp.handoff_count = cfg.max_handoffs_per_run;
         cp.last_input_tokens = 10_000;
-        let client = ResponsesClient::new(gateway_config(1000));
+        let client = ResponsesClient::new(cfg);
         let mut observer = NoopRunObserver;
         let error = session.maybe_handoff(&client, &mut cp, &mut observer).unwrap_err();
-        assert!(error.contains("Handoff limit reached"), "{error}");
+        assert!(error.contains("Handoff limit reached (4 per run)"), "{error}");
         assert_eq!(session.journal.events.iter().filter(|e| e.kind == "handoff").count(), 0);
         let paused = session.journal.events.iter().rev().find(|e| e.kind == "paused").unwrap();
         assert_eq!(paused.data["reason"], "HANDOFF_LIMIT_REACHED");
+        assert_eq!(paused.data["max_handoffs"], 4);
+    }
+
+    #[test]
+    fn ledger_assigns_ids_applies_supersedes_and_inherits_on_manual_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Refactor parser.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+
+        let cp1 = session.checkpoint().unwrap();
+        let note1 = SemanticNote {
+            decisions: vec!["Use streaming lexer".to_owned(), "Keep zero-copy tokens".to_owned()],
+            dead_ends: vec!["Backtracking regex failed".to_owned()],
+            ..SemanticNote::default()
+        };
+        record(&mut session, &cp1, HandoffTrigger::HardBudget, Some(note1), false, None).unwrap();
+        let seed1 = seed_text(&session);
+        assert!(seed1.contains("- [D1] Use streaming lexer"), "{seed1}");
+        assert!(seed1.contains("- [D2] Keep zero-copy tokens"), "{seed1}");
+        assert!(seed1.contains("- [X1] Backtracking regex failed"), "{seed1}");
+
+        // Epoch 2 supersedes D1 and references a non-existent D99 -> ignored, does not fail.
+        let cp2 = session.checkpoint().unwrap();
+        let note2 = SemanticNote {
+            decisions: vec!["Switch to Pratt parser".to_owned()],
+            supersedes: vec!["D1".to_owned(), "D99".to_owned()],
+            ..SemanticNote::default()
+        };
+        record(&mut session, &cp2, HandoffTrigger::HardBudget, Some(note2), false, None).unwrap();
+        let seed2 = seed_text(&session);
+        assert!(!seed2.contains("[D1]"), "superseded D1 must not appear in seed: {seed2}");
+        assert!(seed2.contains("- [D2] Keep zero-copy tokens"), "{seed2}");
+        assert!(seed2.contains("- [D3] Switch to Pratt parser"), "{seed2}");
+        assert!(seed2.contains("- [X1] Backtracking regex failed"), "{seed2}");
+        let ev2 = session.journal.events.iter().rev().find(|e| e.kind == "handoff").unwrap();
+        assert_eq!(ev2.data["ignored_supersedes"], json!(["D99"]));
+
+        // Epoch 3 manual handoff without Note Turn inherits active ledger unchanged.
+        perform(&mut session, Some("Manual checkpoint")).unwrap();
+        let seed3 = seed_text(&session);
+        assert!(seed3.contains("- [D2] Keep zero-copy tokens"), "{seed3}");
+        assert!(seed3.contains("- [D3] Switch to Pratt parser"), "{seed3}");
+        assert!(seed3.contains("- [X1] Backtracking regex failed"), "{seed3}");
+
+        // Reopen replay stays byte-identical.
+        let before = serde_json::to_vec(&session.checkpoint().unwrap().input).unwrap();
+        drop(session);
+        let reopened = open(root.path());
+        assert_eq!(serde_json::to_vec(&reopened.checkpoint().unwrap().input).unwrap(), before);
+    }
+
+    #[test]
+    fn ledger_evicts_oldest_entries_above_1500b_after_applying_supersedes() {
+        let mut prev = Ledger::default();
+        let first_batch = SemanticNote {
+            decisions: (1..=6).map(|i| format!("Decision {i}: {}", "a".repeat(260))).collect(),
+            ..SemanticNote::default()
+        };
+        prev = merge_ledger(prev, Some(&first_batch), 1);
+        assert!(rendered_ledger_bytes(&prev.entries) <= MAX_LEDGER_BYTES);
+        // 6 * ~280B > 1500B, so smallest ID (D1) was evicted while newest (D6) survived.
+        assert!(!prev.entries.iter().any(|e| e.id == "D1"));
+        assert!(prev.entries.iter().any(|e| e.id == "D6"));
+
+        // Superseding an already-evicted ID (D1) is recorded as ignored, not fatal.
+        let second_batch = SemanticNote {
+            supersedes: vec!["D1".to_owned(), "D6".to_owned()],
+            decisions: vec!["Final architecture".to_owned()],
+            ..SemanticNote::default()
+        };
+        let merged = merge_ledger(prev, Some(&second_batch), 2);
+        assert_eq!(merged.ignored_supersedes, vec!["D1".to_owned()]);
+        assert!(!merged.entries.iter().any(|e| e.id == "D6"));
+        assert!(merged.entries.iter().any(|e| e.id == "D7" && e.text == "Final architecture"));
+        assert!(rendered_ledger_bytes(&merged.entries) <= MAX_LEDGER_BYTES);
+    }
+
+    #[test]
+    fn legacy_handoff_packet_without_ledger_deserializes_to_empty_ledger() {
+        let legacy = json!({
+            "epoch": 1,
+            "run": 1,
+            "from_event": 3,
+            "trigger": "manual",
+            "pre_handoff_input_tokens": null,
+            "kernel": {
+                "original_prompt": "Old task",
+                "steering_history": [],
+                "workspace_revision": "rev1",
+                "touched_files": [],
+                "touched_files_complete": true,
+                "check_states": [],
+                "key_refs": []
+            },
+            "semantics": null
+        });
+        let packet: HandoffPacket = serde_json::from_value(legacy).unwrap();
+        assert!(packet.ledger.entries.is_empty());
+        assert_eq!(packet.ledger.next_decision_id, 1);
+        assert_eq!(packet.ledger.next_dead_end_id, 1);
+    }
+
+    #[test]
+    fn seed_truncation_keeps_ledger_over_semantics_and_touched_files() {
+        let ledger = merge_ledger(
+            Ledger::default(),
+            Some(&SemanticNote {
+                decisions: vec!["KEEP_THIS_DECISION".to_owned()],
+                dead_ends: vec!["KEEP_THIS_DEAD_END".to_owned()],
+                ..SemanticNote::default()
+            }),
+            1,
+        );
+        let packet = HandoffPacket {
+            epoch: 1,
+            run: 1,
+            from_event: 10,
+            trigger: HandoffTrigger::HardBudget,
+            pre_handoff_input_tokens: Some(50_000),
+            kernel: KernelFacts {
+                original_prompt: "Core task".to_owned(),
+                steering_history: vec!["Core correction".to_owned()],
+                workspace_revision: "rev1".to_owned(),
+                touched_files: (0..40)
+                    .map(|i| TouchedFile {
+                        path: format!("very/long/path/module_{i:02}/{}.rs", "segment_".repeat(30)),
+                        change: "modified".to_owned(),
+                        lines: Some(100),
+                        bytes: Some(2000),
+                        eol: Some("lf".to_owned()),
+                    })
+                    .collect(),
+                touched_files_complete: true,
+                check_states: vec![],
+                key_refs: vec![],
+            },
+            ledger,
+            semantics: Some(SemanticNote {
+                in_progress: "DROP_ME_SEMANTICS ".repeat(200),
+                ..SemanticNote::default()
+            }),
+        };
+        let seed = render_seed(&packet);
+        assert!(seed.len() <= MAX_SEED_BYTES);
+        assert!(seed.contains("Core task"));
+        assert!(seed.contains("Core correction"));
+        assert!(seed.contains("KEEP_THIS_DECISION"), "{seed}");
+        assert!(seed.contains("KEEP_THIS_DEAD_END"), "{seed}");
+        assert!(!seed.contains("DROP_ME_SEMANTICS"));
+    }
+
+    #[test]
+    fn ledger_strips_echoed_id_labels_from_note_items() {
+        let merged = merge_ledger(
+            Ledger::default(),
+            Some(&SemanticNote {
+                decisions: vec!["D1: Use a streaming lexer".to_owned(), "D9 keeps ids stable".to_owned()],
+                dead_ends: vec!["[X4] Regex backtracking failed".to_owned()],
+                ..SemanticNote::default()
+            }),
+            1,
+        );
+        let texts: Vec<&str> = merged.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["Use a streaming lexer", "D9 keeps ids stable", "Regex backtracking failed"]);
+        let ids: Vec<&str> = merged.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["D1", "D2", "X1"]);
     }
 }

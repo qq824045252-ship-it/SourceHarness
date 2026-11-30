@@ -122,6 +122,7 @@ fn client(url: &str, context_window: usize) -> ResponsesClient {
         context_window,
         handoff_soft_pct: 65,
         handoff_hard_pct: 82,
+        max_handoffs_per_run: 12,
     })
 }
 

@@ -40,6 +40,7 @@ pub struct GatewayConfig {
     pub context_window: usize,
     pub handoff_soft_pct: usize,
     pub handoff_hard_pct: usize,
+    pub max_handoffs_per_run: usize,
 }
 
 impl Default for GatewayConfig {
@@ -62,6 +63,10 @@ impl GatewayConfig {
                 .and_then(|value| value.trim().parse().ok()).unwrap_or(128_000),
             handoff_soft_pct: 65,
             handoff_hard_pct: 82,
+            max_handoffs_per_run: std::env::var("SOURCE_HARNESS_MAX_HANDOFFS").ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(12),
         }
     }
 }
