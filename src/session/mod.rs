@@ -70,7 +70,7 @@ struct Checkpoint {
     stale_read_bytes: u64,
     rolled_back_bytes: u64,
     max_rollback_bytes: u64,
-    epoch_reads: BTreeMap<String, (usize, u64)>,
+    epoch_reads: BTreeMap<String, Vec<(usize, u64)>>,
     stale_read_seqs: BTreeSet<usize>,
     rolled_back_seqs: BTreeSet<usize>,
     accounted_events: usize,

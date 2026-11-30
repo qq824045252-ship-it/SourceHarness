@@ -336,10 +336,12 @@ fn model_output_bytes(journal: &Journal, event: &Event) -> u64 {
     journal.get(hash).map_or(0, |bytes| bytes.len() as u64)
 }
 
-fn mark_read_stale(cp: &mut Checkpoint, path: &str) {
-    if let Some((seq, bytes)) = cp.epoch_reads.remove(path) {
-        if !cp.rolled_back_seqs.contains(&seq) && cp.stale_read_seqs.insert(seq) {
-            cp.stale_read_bytes = cp.stale_read_bytes.saturating_add(bytes);
+fn invalidate_path(cp: &mut Checkpoint, path: &str) {
+    if let Some(reads) = cp.epoch_reads.remove(path) {
+        for (seq, bytes) in reads {
+            if !cp.rolled_back_seqs.contains(&seq) && cp.stale_read_seqs.insert(seq) {
+                cp.stale_read_bytes = cp.stale_read_bytes.saturating_add(bytes);
+            }
         }
     }
 }
@@ -358,21 +360,23 @@ pub(super) fn account_event(cp: &mut Checkpoint, journal: &Journal, event: &Even
                 && event.data["live_observation"] == true
             {
                 if let Some(path) = event.data["source"]["path"].as_str() {
-                    mark_read_stale(cp, path);
-                    cp.epoch_reads.insert(path.to_owned(), (event.seq, bytes));
+                    cp.epoch_reads
+                        .entry(path.to_owned())
+                        .or_default()
+                        .push((event.seq, bytes));
                 }
             }
         }
         "edit_receipt" if event.data["status"] == "ok" => {
             if let Some(path) = event.data["source"]["path"].as_str() {
-                mark_read_stale(cp, path);
+                invalidate_path(cp, path);
             }
         }
         "changeset_receipt" if event.data["status"] == "ok" => {
             if let Some(files) = event.data["files"].as_array() {
                 for file in files {
                     if let Some(path) = file["source"]["path"].as_str() {
-                        mark_read_stale(cp, path);
+                        invalidate_path(cp, path);
                     }
                 }
             }
@@ -384,7 +388,10 @@ pub(super) fn account_event(cp: &mut Checkpoint, journal: &Journal, event: &Even
             if hi <= lo {
                 return;
             }
-            cp.epoch_reads.retain(|_, (seq, _)| *seq <= lo || *seq > hi);
+            for reads in cp.epoch_reads.values_mut() {
+                reads.retain(|(seq, _)| *seq <= lo || *seq > hi);
+            }
+            cp.epoch_reads.retain(|_, reads| !reads.is_empty());
             let mut delta: u64 = 0;
             for prev in &journal.events {
                 if prev.run != cp.run || prev.seq <= lo || prev.seq > hi {
@@ -1801,6 +1808,70 @@ mod tests {
         assert_eq!(cp_after.rolled_back_bytes, 0);
         assert_eq!(cp_after.epoch_tool_output_bytes, 0);
         assert!(cp_after.epoch_reads.is_empty());
+    }
+
+    #[test]
+    fn paging_reads_do_not_count_as_stale() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("big.rs"), "line\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session
+            .journal
+            .append(
+                1,
+                "user",
+                json!({"text": "Page it.", "profile": {}, "workspace_revision_at_start": base}),
+            )
+            .unwrap();
+        for round in 1..=3 {
+            let call = session
+                .journal
+                .store_json(&json!([{
+                    "type": "function_call",
+                    "call_id": format!("c{round}"),
+                    "name": "read",
+                    "arguments": "{\"path\":\"big.rs\"}",
+                }]))
+                .unwrap();
+            session
+                .journal
+                .append(1, "model_response", json!({"round": round, "output": call}))
+                .unwrap();
+            let blob = session.journal.store_json(&json!("x".repeat(1200))).unwrap();
+            session
+                .journal
+                .append(
+                    1,
+                    "tool_result",
+                    json!({
+                        "operation": format!("1.{round}.1"),
+                        "call_id": format!("c{round}"),
+                        "name": "read",
+                        "round": round,
+                        "output": blob,
+                        "model_output": blob,
+                        "live_observation": true,
+                        "source": {"kind": "workspace", "path": "big.rs"},
+                    }),
+                )
+                .unwrap();
+        }
+        let cp = session.checkpoint().unwrap();
+        assert_eq!(cp.stale_read_bytes, 0, "paging the same file is not rot");
+        assert_eq!(cp.epoch_reads.get("big.rs").map(Vec::len), Some(3));
+
+        session
+            .journal
+            .append(
+                1,
+                "edit_receipt",
+                json!({"operation": "4.1.1", "status": "ok", "source": {"path": "big.rs"}}),
+            )
+            .unwrap();
+        let cp = session.checkpoint().unwrap();
+        assert_eq!(cp.stale_read_bytes, cp.epoch_tool_output_bytes);
+        assert!(cp.epoch_reads.is_empty());
     }
 
     #[test]
