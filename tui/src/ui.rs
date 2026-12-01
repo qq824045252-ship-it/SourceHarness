@@ -595,9 +595,9 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     ));
 
     let hints = if state.is_running() {
-        " Enter steer · Shift+Enter newline · Tab tools · Ctrl+O inspect · Ctrl+B/T timeline · PgUp/Dn scroll · Ctrl+C quit"
+        " Enter steer · Tab tools · Ctrl+O inspect · Ctrl+B/T timeline · Ctrl+C detach · :shutdown stop · :restart reload"
     } else {
-        " Enter send · Shift+Enter newline · Tab tools · Ctrl+O inspect · Ctrl+B/T timeline · PgUp/Dn scroll · Ctrl+C quit"
+        " Enter send · Tab tools · Ctrl+O inspect · Ctrl+B/T timeline · Ctrl+C detach · :shutdown stop · :restart reload"
     };
     let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_FAINT)));
 

@@ -1,5 +1,6 @@
 use super::journal::{atomic_write_durable, revision, Journal};
-use crate::budget::{json_byte_len, truncate_head_tail_utf8, MAX_RESPONSE_BYTES};
+use super::output;
+use crate::budget::{json_byte_len, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -209,14 +210,13 @@ pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool,
         stream_limit: 64 * 1024,
         env_overrides: &env,
     })?;
-    let mut out = outcome.stdout;
-    out.extend_from_slice(&outcome.stderr);
-    let mut text = String::from_utf8_lossy(&out).into_owned();
+    let mut text = output::merge_clean_streams(&outcome.stdout, &outcome.stderr, false);
     if let Some(error) = outcome.launch_error {
         if !text.is_empty() { text.push('\n'); }
         text.push_str(&error);
     }
-    let (preview, _) = truncate_head_tail_utf8(&text, 2048, 512);
+    let family = output::detect_tool_from_program(&config.program, &config.args);
+    let (preview, _) = output::build_preview(&text, outcome.exit_code, outcome.timed_out, family);
     Ok((outcome.exit_code == Some(0), outcome.exit_code, outcome.timed_out, preview))
 }
 
@@ -421,22 +421,20 @@ pub(super) fn finalize_executed(ctx: &WorkspaceContext, journal: &mut Journal, r
         journal.append(run, "validation_intent", intent)?;
     }
     let input_revisions_stable = matches!(&input_revisions_after, Ok(after) if *after == input_revisions);
-    let mut bytes = Vec::with_capacity(stdout_bytes.len() + stderr_bytes.len());
-    bytes.extend_from_slice(&stdout_bytes);
-    bytes.extend_from_slice(&stderr_bytes);
     let mut streams = BTreeMap::new();
     streams.insert("stdout", journal.put(&stdout_bytes)?);
     streams.insert("stderr", journal.put(&stderr_bytes)?);
 
-    let output = String::from_utf8_lossy(&bytes);
-    let report = journal.artifact(run, json!({"kind": "validation", "check": check, "workspace_revision": before, "operation": operation}), output.as_bytes())?;
+    let cleaned = output::merge_clean_streams(&stdout_bytes, &stderr_bytes, false);
+    let report = journal.artifact(run, json!({"kind": "validation", "check": check, "workspace_revision": before, "operation": operation}), cleaned.as_bytes())?;
     let after = workspace_version(ctx, journal)?;
     let mut artifacts = BTreeMap::new();
     for (rel, data) in artifact_files {
         artifacts.insert(rel, journal.put(&data)?);
     }
 
-    let (preview, preview_clipped) = truncate_head_tail_utf8(&output, 2048, 512);
+    let family = output::detect_tool_from_program(&config.program, &config.args);
+    let (preview, preview_clipped) = output::build_preview(&cleaned, status, timed_out, family);
     let mut result = json!({
         "status": "ok", "check": check, "operation": operation, "passed": status == Some(0) && input_revisions_stable,
         "exit_code": status, "timed_out": timed_out, "launch_error": launch_error,

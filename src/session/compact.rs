@@ -7,26 +7,20 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write;
 
-#[cfg(windows)]
-pub(super) const INSTRUCTIONS: &str = "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. exec runs Windows cmd.exe (/D /S /C)—do not use POSIX syntax (ls, find, grep, heredocs); pass stdin to commands like python - instead of creating helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.";
-#[cfg(not(windows))]
-pub(super) const INSTRUCTIONS: &str = "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. exec runs POSIX /bin/sh -c—avoid bash-only syntax; pass stdin to commands like python - instead of creating helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.";
+pub(super) const INSTRUCTIONS: &str = "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. For exec, prefer argv=[\"program\", ...] for single commands (e.g. python, pytest, npm, cargo) to avoid shell quoting issues, or use command for POSIX chains/pipes; pass stdin (e.g. argv=[\"python\", \"-\"], stdin=\"...\") instead of creating temporary helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.";
 const MAX_READ_PATHS: usize = 8;
 
 pub(super) fn definitions() -> Vec<Value> {
     let text = json!({"type":"string"});
     let line = json!({"type":"integer","minimum":1});
     let byte = json!({"type":"integer","minimum":0});
-    let exec_desc = if cfg!(windows) {
-        "Run a Windows cmd.exe command in the workspace (not POSIX sh/bash). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of writing temporary helper scripts or complex shell quoting."
-    } else {
-        "Run a POSIX /bin/sh command in the workspace. Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of writing temporary helper scripts."
-    };
+    let exec_desc = "Run a command in the workspace. Supply either argv=[\"program\", \"arg1\", ...] (preferred for single commands like python/pytest/npm/cargo without shell quoting) or command (POSIX shell string for chains/pipes). Pass optional stdin (e.g. argv=[\"python\", \"-\"], stdin=\"...\") instead of writing temporary helper scripts.";
     let mut definitions = vec![
         definition("exec", exec_desc,
-            json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
+            json!({"argv":{"type":"array","items":text,"minItems":1},
+                "command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
-                "timeout_seconds":{"type":"integer","minimum":1,"maximum":exec::MAX_TIMEOUT_SECONDS,"default":exec::DEFAULT_TIMEOUT_SECONDS}}), &["command"]),
+                "timeout_seconds":{"type":"integer","minimum":1,"maximum":exec::MAX_TIMEOUT_SECONDS,"default":exec::DEFAULT_TIMEOUT_SECONDS}}), &[]),
         definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\"), search text with pattern (optional regex=true) in a file, directory, or result_ref, batch up to 8 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"history":{"type":"boolean"},"start_line":line,"end_line":line,"start_byte":byte,"end_byte":byte}), &[]),

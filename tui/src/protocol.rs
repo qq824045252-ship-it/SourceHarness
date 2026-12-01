@@ -1,10 +1,13 @@
 use crossterm::event::{KeyEvent, MouseEvent};
 use serde_json::{json, Value};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -174,13 +177,102 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
     }
 }
 
+#[derive(Debug)]
+struct ServerRecord {
+    port: u16,
+    token: String,
+}
+
+enum Transport {
+    Stdio {
+        child: Child,
+        stdin: Option<ChildStdin>,
+    },
+    Tcp {
+        writer: Option<TcpStream>,
+    },
+}
+
 pub struct BackendClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
+    transport: Transport,
+}
+
+fn read_server_record(root: &Path) -> Option<ServerRecord> {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let raw = fs::read_to_string(canonical.join(".sourceharness").join("server.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let port = val["port"].as_u64()? as u16;
+    let token = val["token"].as_str()?.to_owned();
+    Some(ServerRecord { port, token })
+}
+
+fn try_attach_tcp(record: &ServerRecord, tx: Sender<AppEvent>) -> Result<BackendClient, String> {
+    let addr = format!("127.0.0.1:{}", record.port);
+    let stream = TcpStream::connect_timeout(
+        &addr.parse().map_err(|e| format!("Invalid daemon addr {addr}: {e}"))?,
+        Duration::from_secs(2),
+    )
+    .map_err(|e| format!("Cannot connect to daemon on {addr}: {e}"))?;
+    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+    let auth = json!({"cmd": "auth", "token": record.token});
+    writeln!(writer, "{auth}").map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+
+    thread::spawn(move || {
+        let reader = BufReader::new(stream);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ev) = parse_wire_event(trimmed) {
+                if tx.send(AppEvent::Wire(ev)).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(AppEvent::BackendClosed);
+    });
+
+    Ok(BackendClient {
+        transport: Transport::Tcp {
+            writer: Some(writer),
+        },
+    })
 }
 
 impl BackendClient {
-    pub fn spawn(exe: &PathBuf, extra_args: &[String], tx: Sender<AppEvent>) -> Result<Self, String> {
+    pub fn connect_or_start(
+        exe: &PathBuf,
+        root: &Path,
+        extra_args: &[String],
+        tx: Sender<AppEvent>,
+    ) -> Result<Self, String> {
+        if let Some(record) = read_server_record(root) {
+            if let Ok(client) = try_attach_tcp(&record, tx.clone()) {
+                return Ok(client);
+            }
+        }
+        let status = Command::new(exe)
+            .arg("serve")
+            .arg("start")
+            .args(extra_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Failed to start background daemon `{}`: {e}", exe.display()))?;
+        if !status.status.success() {
+            let err = String::from_utf8_lossy(&status.stderr);
+            return Err(format!("`source_harness serve start` failed: {}", err.trim()));
+        }
+        let record = read_server_record(root)
+            .ok_or_else(|| "Daemon started but `.sourceharness/server.json` was not found.".to_owned())?;
+        try_attach_tcp(&record, tx)
+    }
+
+    pub fn spawn_stdio(exe: &PathBuf, extra_args: &[String], tx: Sender<AppEvent>) -> Result<Self, String> {
         let mut cmd = Command::new(exe);
         cmd.arg("serve")
             .arg("--stdio")
@@ -214,16 +306,29 @@ impl BackendClient {
             let _ = tx.send(AppEvent::BackendClosed);
         });
 
-        Ok(Self { child, stdin })
+        Ok(Self {
+            transport: Transport::Stdio { child, stdin },
+        })
     }
 
     fn send(&mut self, payload: Value) -> Result<(), String> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err("Backend stdin is closed".to_owned());
-        };
         let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-        writeln!(stdin, "{line}").map_err(|e| e.to_string())?;
-        stdin.flush().map_err(|e| e.to_string())
+        match &mut self.transport {
+            Transport::Stdio { stdin, .. } => {
+                let Some(s) = stdin.as_mut() else {
+                    return Err("Backend stdin is closed".to_owned());
+                };
+                writeln!(s, "{line}").map_err(|e| e.to_string())?;
+                s.flush().map_err(|e| e.to_string())
+            }
+            Transport::Tcp { writer } => {
+                let Some(w) = writer.as_mut() else {
+                    return Err("Daemon connection is closed".to_owned());
+                };
+                writeln!(w, "{line}").map_err(|e| e.to_string())?;
+                w.flush().map_err(|e| e.to_string())
+            }
+        }
     }
 
     pub fn send_prompt(&mut self, text: &str) -> Result<(), String> {
@@ -256,17 +361,43 @@ impl BackendClient {
         self.send(json!({"cmd": "inspect", "result_ref": result_ref}))
     }
 
-    pub fn send_quit(&mut self) {
-        let _ = self.send(json!({"cmd": "quit"}));
-        self.stdin.take();
+    pub fn send_detach(&mut self) {
+        let is_tcp = matches!(self.transport, Transport::Tcp { .. });
+        let _ = self.send(if is_tcp {
+            json!({"cmd": "detach"})
+        } else {
+            json!({"cmd": "quit"})
+        });
+        match &mut self.transport {
+            Transport::Tcp { writer } => {
+                writer.take();
+            }
+            Transport::Stdio { stdin, .. } => {
+                stdin.take();
+            }
+        }
+    }
+
+    pub fn send_shutdown(&mut self) {
+        let _ = self.send(json!({"cmd": "shutdown"}));
+        match &mut self.transport {
+            Transport::Tcp { writer } => {
+                writer.take();
+            }
+            Transport::Stdio { stdin, .. } => {
+                stdin.take();
+            }
+        }
     }
 }
 
 impl Drop for BackendClient {
     fn drop(&mut self) {
-        self.send_quit();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.send_detach();
+        if let Transport::Stdio { child, .. } = &mut self.transport {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

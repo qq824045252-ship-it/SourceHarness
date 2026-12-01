@@ -75,17 +75,58 @@ fn run_cli() -> Result<(), String> {
             run_session_chat(session, ResponsesClient::new(cfg))
         }
         "serve" => {
-            if !args[1..].iter().any(|a| a == "--stdio") {
-                return Err("Use `source_harness serve --stdio ...`.".to_owned());
+            let sub = args.get(1).map(String::as_str);
+            match sub {
+                Some("status") => {
+                    let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+                    let report = session::serve_status(&root)?;
+                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                    Ok(())
+                }
+                Some("stop") => {
+                    let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+                    let report = session::serve_stop(&root)?;
+                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                    Ok(())
+                }
+                Some("start") => {
+                    let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+                    let report = session::serve_start(&root, &args[2..])?;
+                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                    Ok(())
+                }
+                Some("restart") => {
+                    let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+                    let report = session::serve_restart(&root, &args[2..])?;
+                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                    Ok(())
+                }
+                _ if args[1..].iter().any(|a| a == "--daemon") => {
+                    let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+                    let name = parse_flag(&args[1..], "--session")?.unwrap_or_else(|| "default".to_owned());
+                    let commands = match parse_flag(&args[1..], "--checks")? {
+                        Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
+                        None => Commands::default(),
+                    };
+                    let idle_timeout: u64 = match parse_flag(&args[1..], "--idle-timeout")? {
+                        Some(raw) => raw.parse().map_err(|_| format!("Invalid --idle-timeout `{raw}`"))?,
+                        None => session::DEFAULT_IDLE_TIMEOUT_SECS,
+                    };
+                    let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
+                    session::serve_daemon(&root, &name, commands, &cfg, idle_timeout)
+                }
+                _ if args[1..].iter().any(|a| a == "--stdio") => {
+                    let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
+                    let name = parse_flag(&args[1..], "--session")?.unwrap_or_else(|| "default".to_owned());
+                    let commands = match parse_flag(&args[1..], "--checks")? {
+                        Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
+                        None => Commands::default(),
+                    };
+                    let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
+                    session::serve_stdio(&root, &name, commands, &cfg)
+                }
+                _ => Err("Use `source_harness serve (start | status | stop | restart | --daemon | --stdio) ...`.".to_owned()),
             }
-            let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let name = parse_flag(&args[1..], "--session")?.unwrap_or_else(|| "default".to_owned());
-            let commands = match parse_flag(&args[1..], "--checks")? {
-                Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
-                None => Commands::default(),
-            };
-            let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
-            session::serve_stdio(&root, &name, commands, &cfg)
         }
         "history" => {
             let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
@@ -371,7 +412,7 @@ fn print_usage() {
          source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness serve (start | status | stop | restart | --daemon [--idle-timeout <s>] | --stdio) --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq>]\n  \
          source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>\n  \
          source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \

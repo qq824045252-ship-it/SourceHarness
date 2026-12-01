@@ -27,15 +27,24 @@ fn main() {
     }
 }
 
-fn parse_cli() -> Result<(PathBuf, Vec<String>), String> {
+struct CliOpts {
+    exe: PathBuf,
+    root: PathBuf,
+    stdio_mode: bool,
+    forwarded: Vec<String>,
+}
+
+fn parse_cli() -> Result<CliOpts, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "Usage:\n  source_harness-tui [--exe <path-to-source_harness>] [--root <dir>] [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]"
+            "Usage:\n  source_harness-tui [--exe <path-to-source_harness>] [--stdio] [--root <dir>] [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>] [--idle-timeout <s>]"
         );
         std::process::exit(0);
     }
     let mut exe_override: Option<PathBuf> = None;
+    let mut root = PathBuf::from(".");
+    let mut stdio_mode = false;
     let mut forwarded = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -43,13 +52,27 @@ fn parse_cli() -> Result<(PathBuf, Vec<String>), String> {
             let val = args.get(i + 1).ok_or("Missing value for --exe")?;
             exe_override = Some(PathBuf::from(val));
             i += 2;
+        } else if args[i] == "--stdio" {
+            stdio_mode = true;
+            i += 1;
+        } else if args[i] == "--root" {
+            let val = args.get(i + 1).ok_or("Missing value for --root")?;
+            root = PathBuf::from(val);
+            forwarded.push(args[i].clone());
+            forwarded.push(val.clone());
+            i += 2;
         } else {
             forwarded.push(args[i].clone());
             i += 1;
         }
     }
     let exe = exe_override.unwrap_or_else(default_backend_exe);
-    Ok((exe, forwarded))
+    Ok(CliOpts {
+        exe,
+        root,
+        stdio_mode,
+        forwarded,
+    })
 }
 
 fn default_backend_exe() -> PathBuf {
@@ -76,9 +99,13 @@ fn restore_terminal() {
 }
 
 fn run() -> Result<(), String> {
-    let (exe, forwarded) = parse_cli()?;
+    let opts = parse_cli()?;
     let (tx, rx) = mpsc::channel::<AppEvent>();
-    let mut backend = BackendClient::spawn(&exe, &forwarded, tx.clone())?;
+    let mut backend = if opts.stdio_mode {
+        BackendClient::spawn_stdio(&opts.exe, &opts.forwarded, tx.clone())?
+    } else {
+        BackendClient::connect_or_start(&opts.exe, &opts.root, &opts.forwarded, tx.clone())?
+    };
 
     // Install panic hook so terminal raw mode is always restored on crash.
     let prev_hook = std::panic::take_hook();
@@ -127,7 +154,7 @@ fn run() -> Result<(), String> {
     });
 
     // 100ms tick thread for Thinking timer & streaming tok/s refresh
-    let tx_tick = tx;
+    let tx_tick = tx.clone();
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(100));
         if tx_tick.send(AppEvent::Tick).is_err() {
@@ -163,34 +190,65 @@ fn run() -> Result<(), String> {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                if handle_key(&mut state, &mut backend, key) {
-                    should_quit = true;
+                match handle_key(&mut state, &mut backend, key) {
+                    KeyOutcome::Continue => {}
+                    KeyOutcome::Detach => should_quit = true,
+                    KeyOutcome::Shutdown => {
+                        backend.send_shutdown();
+                        should_quit = true;
+                    }
+                    KeyOutcome::Restart => {
+                        backend.send_shutdown();
+                        thread::sleep(Duration::from_millis(150));
+                        let reconnect = if opts.stdio_mode {
+                            BackendClient::spawn_stdio(&opts.exe, &opts.forwarded, tx.clone())
+                        } else {
+                            BackendClient::connect_or_start(&opts.exe, &opts.root, &opts.forwarded, tx.clone())
+                        };
+                        match reconnect {
+                            Ok(new_backend) => {
+                                backend = new_backend;
+                                state.activity = ActivityMode::Idle;
+                                state.push_system("↻ Backend restarted and re-attached.".to_owned());
+                            }
+                            Err(err) => {
+                                state.push_system(format!("✗ restart failed: {err}"));
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    backend.send_quit();
+    backend.send_detach();
     drop(terminal);
     restore_terminal();
     Ok(())
+}
+
+enum KeyOutcome {
+    Continue,
+    Detach,
+    Shutdown,
+    Restart,
 }
 
 fn handle_key(
     state: &mut AppState,
     backend: &mut BackendClient,
     key: crossterm::event::KeyEvent,
-) -> bool {
+) -> KeyOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-        return true;
+        return KeyOutcome::Detach;
     }
     if ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
         state.toggle_sidebar();
-        return false;
+        return KeyOutcome::Continue;
     }
     if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
         if !state.sidebar_open {
@@ -201,29 +259,29 @@ fn handle_key(
         } else {
             FocusPane::Timeline
         };
-        return false;
+        return KeyOutcome::Continue;
     }
     if ctrl && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) {
         if let Some(reference) = state.toggle_selected_tool_detail() {
             let _ = backend.send_inspect(&reference);
         }
-        return false;
+        return KeyOutcome::Continue;
     }
     if ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
         state.toggle_latest_thinking();
-        return false;
+        return KeyOutcome::Continue;
     }
     if key.code == KeyCode::PageUp {
         state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(10);
-        return false;
+        return KeyOutcome::Continue;
     }
     if key.code == KeyCode::PageDown {
         state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(10);
-        return false;
+        return KeyOutcome::Continue;
     }
     if key.code == KeyCode::Tab && !ctrl && !alt {
         state.toggle_latest_tool_group();
-        return false;
+        return KeyOutcome::Continue;
     }
 
     if state.focus == FocusPane::Timeline {
@@ -257,7 +315,7 @@ fn handle_key(
             }
             _ => {}
         }
-        return false;
+        return KeyOutcome::Continue;
     }
 
     // Input pane keys
@@ -269,19 +327,25 @@ fn handle_key(
             let text = state.take_input();
             let trimmed = text.trim();
             if trimmed.is_empty() {
-                return false;
+                return KeyOutcome::Continue;
             }
             if trimmed == ":resume" {
                 let _ = backend.send_resume();
                 state.push_system("Resuming session...".to_owned());
-                return false;
+                return KeyOutcome::Continue;
             }
             if trimmed == ":handoff" {
                 let _ = backend.send_handoff(None);
-                return false;
+                return KeyOutcome::Continue;
             }
-            if trimmed == ":quit" || trimmed == ":exit" {
-                return true;
+            if trimmed == ":detach" || trimmed == ":quit" || trimmed == ":exit" {
+                return KeyOutcome::Detach;
+            }
+            if trimmed == ":shutdown" {
+                return KeyOutcome::Shutdown;
+            }
+            if trimmed == ":restart" {
+                return KeyOutcome::Restart;
             }
             if state.is_running() {
                 state.push_steer(trimmed.to_owned());
@@ -304,5 +368,5 @@ fn handle_key(
         KeyCode::Char(c) if !ctrl => state.insert_char(c),
         _ => {}
     }
-    false
+    KeyOutcome::Continue
 }

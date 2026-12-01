@@ -7,15 +7,17 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const SCRUB_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
-const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+pub(super) const SCRUB_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+pub(super) const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("GIT_TERMINAL_PROMPT", "0"),
     ("CI", "true"),
     ("NO_COLOR", "1"),
+    ("PYTHONUTF8", "1"),
+    ("PYTHONIOENCODING", "utf-8"),
 ];
 
 pub(super) enum Launch<'a> {
@@ -42,9 +44,25 @@ pub(super) struct RunOutcome {
     pub stderr: Vec<u8>,
     pub stderr_clipped: bool,
     pub elapsed_ms: u128,
+    pub backend: &'static str,
 }
 
 pub(super) fn run(spec: &RunSpec<'_>) -> Result<RunOutcome, String> {
+    #[cfg(windows)]
+    let git_bash = matches!(spec.launch, Launch::Shell(_)).then(find_git_bash).flatten();
+    #[cfg(windows)]
+    let mut force_cmd_fallback = false;
+    #[cfg(windows)]
+    if let Launch::Shell(command) = spec.launch {
+        match super::mini_shell::try_run(spec, command, git_bash.is_some())? {
+            super::mini_shell::ExecAttempt::Ran(outcome) => return Ok(outcome),
+            super::mini_shell::ExecAttempt::Fallback(super::mini_shell::Fallback::Cmd) => {
+                force_cmd_fallback = true;
+            }
+            super::mini_shell::ExecAttempt::Fallback(super::mini_shell::Fallback::Posix) => {}
+        }
+    }
+
     let started = Instant::now();
     let mut stdout_file = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut stderr_file = tempfile::tempfile().map_err(|e| e.to_string())?;
@@ -59,12 +77,25 @@ pub(super) fn run(spec: &RunSpec<'_>) -> Result<RunOutcome, String> {
         None => Stdio::null(),
     };
 
-    let mut cmd = match spec.launch {
-        Launch::Shell(command) => shell_command(command),
+    let (mut cmd, backend) = match spec.launch {
+        Launch::Shell(command) => {
+            #[cfg(windows)]
+            {
+                match (!force_cmd_fallback).then_some(git_bash.as_deref()).flatten() {
+                    Some(bash) => (git_bash_command(bash, command), "git_bash"),
+                    None => (shell_command(command), "cmd"),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                (shell_command(command), "sh")
+            }
+        }
         Launch::Direct { program, args } => {
-            let mut cmd = Command::new(program);
+            let resolved = resolve_direct_program(program, spec.cwd);
+            let mut cmd = Command::new(resolved);
             cmd.args(args);
-            cmd
+            (cmd, "direct")
         }
     };
     cmd.current_dir(spec.cwd)
@@ -111,6 +142,7 @@ pub(super) fn run(spec: &RunSpec<'_>) -> Result<RunOutcome, String> {
         stderr,
         stderr_clipped,
         elapsed_ms: started.elapsed().as_millis(),
+        backend,
     })
 }
 
@@ -131,7 +163,116 @@ fn shell_command(command: &str) -> Command {
     }
 }
 
-fn read_stream(file: &mut File, limit: u64) -> io::Result<(Vec<u8>, bool)> {
+#[cfg(windows)]
+fn git_bash_command(bash: &Path, command: &str) -> Command {
+    let mut cmd = Command::new(bash);
+    cmd.args(["-c", command]);
+    cmd.env("MSYS_NO_PATHCONV", "1");
+    cmd.env("MSYS2_ARG_CONV_EXCL", "*");
+    cmd
+}
+
+#[cfg(windows)]
+fn find_git_bash() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("SOURCE_HARNESS_SHELL") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() && p.is_file() {
+            return Some(p);
+        }
+    }
+    static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    if !dir.join("git.exe").is_file() {
+                        continue;
+                    }
+                    if let Some(root) = dir.parent() {
+                        for rel in [r"bin\bash.exe", r"usr\bin\bash.exe"] {
+                            let cand = root.join(rel);
+                            if cand.is_file() {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            for fixed in [
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+                r"C:\Program Files (x86)\Git\bin\bash.exe",
+            ] {
+                let cand = PathBuf::from(fixed);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+fn resolve_direct_program(program: &Path, cwd: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if program.components().count() == 1 && !program.is_absolute() {
+            if let Some(name) = program.to_str() {
+                let path_var = std::env::var("PATH").ok();
+                let pathext = std::env::var("PATHEXT").ok();
+                return resolve_program_in_env(name, cwd, path_var.as_deref(), pathext.as_deref());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cwd;
+    program.to_path_buf()
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn resolve_program_in_env(
+    prog: &str,
+    cwd: &Path,
+    path_var: Option<&str>,
+    pathext: Option<&str>,
+) -> PathBuf {
+    let p = Path::new(prog);
+    if p.components().count() > 1 || p.is_absolute() {
+        return if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+    }
+    #[cfg(windows)]
+    {
+        let pathext = pathext.unwrap_or(".EXE;.CMD;.BAT;.COM");
+        let exts: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+        let has_ext = p.extension().is_some();
+        if let Some(path_var) = path_var {
+            for dir in std::env::split_paths(path_var) {
+                if has_ext {
+                    let cand = dir.join(prog);
+                    if cand.is_file() {
+                        return cand;
+                    }
+                } else {
+                    for ext in &exts {
+                        let cand = dir.join(format!("{prog}{ext}"));
+                        if cand.is_file() {
+                            return cand;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (path_var, pathext);
+    PathBuf::from(prog)
+}
+
+pub(super) fn read_stream(file: &mut File, limit: u64) -> io::Result<(Vec<u8>, bool)> {
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
@@ -140,7 +281,7 @@ fn read_stream(file: &mut File, limit: u64) -> io::Result<(Vec<u8>, bool)> {
     Ok((bytes, clipped))
 }
 
-struct ChildGuard {
+pub(super) struct ChildGuard {
     child: Child,
     exited: bool,
     #[cfg(windows)]
@@ -149,7 +290,7 @@ struct ChildGuard {
 
 impl ChildGuard {
     #[cfg_attr(unix, allow(unused_mut))]
-    fn spawn(mut cmd: Command) -> io::Result<Self> {
+    pub(super) fn spawn(mut cmd: Command) -> io::Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -227,7 +368,7 @@ impl ChildGuard {
         }
     }
 
-    fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
         match self.child.try_wait()? {
             Some(status) => {
                 self.exited = true;

@@ -17,6 +17,16 @@ fn empty_lookup(args: &Value, result: &Value) -> bool {
     if result["status"] != "ok" || result["preview"] != "" || result["output_complete"] != true {
         return false;
     }
+    if let Some(argv) = args["argv"].as_array() {
+        let program = argv
+            .first()
+            .and_then(Value::as_str)
+            .and_then(|name| name.rsplit(['/', '\\']).next());
+        return program == Some("find")
+            && !argv.iter().skip(1).filter_map(Value::as_str).any(|w| {
+                matches!(w, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-quit")
+            });
+    }
     let Some(command) = args["command"].as_str() else { return false };
     let mut words = command.split_ascii_whitespace();
     let program = words.next().and_then(|name| name.rsplit(['/', '\\']).next());

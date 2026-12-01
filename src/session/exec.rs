@@ -1,10 +1,11 @@
 use super::journal::Journal;
+use super::output;
 use super::tools::{parse, rejected, Reply};
 use super::validation::save_workspace;
-use crate::budget::truncate_head_tail_utf8;
 use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::time::Duration;
 
 pub(super) const MAX_COMMAND_BYTES: usize = 32768;
@@ -14,29 +15,60 @@ pub(super) const MAX_TIMEOUT_SECONDS: u64 = 300;
 const STREAM_LIMIT: u64 = 512 * 1024;
 
 #[derive(Deserialize)]
-struct Args { command: String, timeout_seconds: Option<u64>, stdin: Option<String> }
+struct Args {
+    command: Option<String>,
+    argv: Option<Vec<String>>,
+    timeout_seconds: Option<u64>,
+    stdin: Option<String>,
+}
 
 pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value) -> Reply {
     let args: Args = match parse(args) { Ok(args) => args, Err(error) => return Ok(error) };
     let timeout = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
-    if args.command.trim().is_empty() || args.command.len() > MAX_COMMAND_BYTES
-        || !(1..=MAX_TIMEOUT_SECONDS).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES
-    {
-        return Ok(rejected("INVALID_ARGUMENT", "Supply a command of at most 32768 bytes, optional stdin up to 65536 bytes, and a timeout of 1–300 seconds."));
+    if !(1..=MAX_TIMEOUT_SECONDS).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES {
+        return Ok(rejected("INVALID_ARGUMENT", "Supply optional stdin up to 65536 bytes and a timeout of 1–300 seconds."));
     }
+    let (launch_mode, tool_family) = match (&args.command, &args.argv) {
+        (Some(cmd), None) => {
+            if cmd.trim().is_empty() || cmd.len() > MAX_COMMAND_BYTES {
+                return Ok(rejected("INVALID_ARGUMENT", "Supply a non-empty command of at most 32768 bytes."));
+            }
+            (super::runner::Launch::Shell(cmd.as_str()), output::detect_tool_from_command(cmd))
+        }
+        (None, Some(argv)) => {
+            let total_bytes: usize = argv.iter().map(String::len).sum();
+            if argv.is_empty()
+                || argv[0].trim().is_empty()
+                || total_bytes > MAX_COMMAND_BYTES
+                || argv.iter().any(|a| a.contains('\0'))
+            {
+                return Ok(rejected("INVALID_ARGUMENT", "Supply a non-empty argv array with a valid program and total length up to 32768 bytes."));
+            }
+            (
+                super::runner::Launch::Direct { program: Path::new(&argv[0]), args: &argv[1..] },
+                output::detect_tool_from_argv(argv),
+            )
+        }
+        _ => {
+            return Ok(rejected("INVALID_ARGUMENT", "Supply either command (shell string) or argv (program and arguments array), not both."));
+        }
+    };
     if let Some(saved) = journal.events.iter().find(|e| e.kind == "exec_receipt" && e.data["operation"] == operation) {
         return Ok(saved.data.clone());
     }
     let before_workspace_revision = save_workspace(ctx, journal)?;
     if !journal.events.iter().any(|e| e.kind == "exec_intent" && e.data["operation"] == operation) {
-        journal.append(run, "exec_intent", json!({
-            "operation": operation, "command": args.command, "timeout_seconds": timeout,
+        let mut intent = json!({
+            "operation": operation, "timeout_seconds": timeout,
             "stdin_bytes": stdin_bytes, "before_workspace_revision": before_workspace_revision,
-        }))?;
+        });
+        if let Some(cmd) = &args.command { intent["command"] = json!(cmd); }
+        if let Some(argv) = &args.argv { intent["argv"] = json!(argv); }
+        journal.append(run, "exec_intent", intent)?;
     }
     let outcome = super::runner::run(&super::runner::RunSpec {
-        launch: super::runner::Launch::Shell(&args.command),
+        launch: launch_mode,
         cwd: ctx.root(),
         timeout: Duration::from_secs(timeout),
         poll_interval: Duration::from_millis(20),
@@ -50,18 +82,14 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     let (code, timed_out) = (outcome.exit_code, outcome.timed_out);
     let (out, err) = (outcome.stdout, outcome.stderr);
     let complete = !outcome.stdout_clipped && !outcome.stderr_clipped;
-    let mut text = String::from_utf8_lossy(&out).into_owned();
-    if !err.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
-        text.push_str("stderr:\n");
-        text.push_str(&String::from_utf8_lossy(&err));
-    }
-    let (preview, clipped) = truncate_head_tail_utf8(&text, 2048, 512);
+    let text = output::merge_clean_streams(&out, &err, true);
+    let (preview, clipped) = output::build_preview(&text, code, timed_out, tool_family);
     let folded = clipped || !complete;
     let workspace_revision = save_workspace(ctx, journal)?;
     let artifact = journal.artifact(run, json!({"kind": "exec", "operation": operation}), text.as_bytes())?;
     let mut receipt = json!({
         "status": if code == Some(0) { "ok" } else { "error" }, "operation": operation,
+        "backend": outcome.backend,
         "before_workspace_revision": before_workspace_revision, "workspace_revision": workspace_revision,
         "exit_code": code, "timed_out": timed_out,
         "streams": {"stdout": journal.put(&out)?, "stderr": journal.put(&err)?},
