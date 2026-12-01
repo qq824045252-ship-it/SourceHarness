@@ -1,0 +1,59 @@
+# Test run reports
+
+Checked-in evidence for the two evaluation layers. Both are reproducible; these
+files are the output of the runs described by the commit history, kept so a
+reviewer does not have to burn an hour of model calls to see the numbers.
+
+## `deterministic-1000/results.json`
+
+The scripted corpus (`scripts/harness_task_corpus.py`). A mock gateway replays
+one tool call per turn, so the tool layer and the projected event tree are
+fully determined.
+
+- 1000 tasks, **1000 passed**
+- Asserts tool name, status, error code, `workspace_changed`, whether a
+  checkpoint was recorded, the `user_checkpoint` count, the timeline node
+  sequence, and the resulting files.
+
+```bash
+python -B scripts/eval_tool_event_tree.py --exe target/debug/source_harness --workers 6
+```
+
+## `live-1000/results.json`
+
+The live corpus (`scripts/live_task_corpus.py`). A real model receives a
+natural-language instruction, 16 families, 5-way parallelism, 3 retries for
+transport faults.
+
+- 1000 tasks, **998 passed**
+- 3 tasks needed a retry (`attempts: 2`); every retry succeeded, so no transport
+  fault is counted as a failure.
+- Graded on the exact workspace afterwards plus the projected timeline, never
+  on which tools the model chose.
+
+```bash
+python -B scripts/eval_live_tasks.py --exe target/debug/source_harness \
+    --corpus scripts/live_tasks.jsonl --workers 5 --retries 3
+```
+
+### The two failures
+
+`LV-MULTI-0021` and `LV-MULTI-0059`, both multi-file updates. The expected
+content of `b.txt` was `tag=v22\n` and `tag=v60\n`; the agent wrote a hex dump
+into the file instead:
+
+```
+00000000: 7461 673d 7632 320a                      tag=v22.\n
+```
+
+Both runs used roughly a dozen `exec` calls to verify bytes and then a final
+`edit`. The agent overwrote the target with the diagnostic dump it had just
+produced. That is a real destructive-verification defect, reproducible in
+about 3% of the multi-file family, not a harness artefact. Worth fixing before
+trusting the agent on multi-file work: a verification step must never be able
+to become the file's new contents.
+
+Note that the earlier run (before retries existed) failed differently: five
+transport faults and one dropped trailing newline. Those were transient and
+all passed on immediate retry, which is why the runner now retries only runs
+that never reached a verdict.

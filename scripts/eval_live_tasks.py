@@ -271,6 +271,29 @@ def workspace_files(root):
     return out
 
 
+def is_transient(failures):
+    """True when the run never reached a verdict, so retrying is honest.
+
+    A wrong file or a missing timeline node is a real result and is never
+    retried; only a dead agent process or an unreachable upstream qualifies.
+    """
+    markers = ("agent exited", "agent timed out", "daemon start failed",
+               "no timeline_snapshot")
+    return any(f.startswith(m) or m in f for f in failures for m in markers)
+
+
+def run_with_retries(task, exe, out_dir, base_url, model, retries):
+    attempt = 0
+    while True:
+        result = run_task(task, exe, out_dir, base_url, model)
+        result["attempts"] = attempt + 1
+        if not result["failures"] or attempt >= retries:
+            return result
+        if not is_transient(result["failures"]):
+            return result
+        attempt += 1
+
+
 def run_task(task, exe, out_dir, base_url, model):
     tid = task["id"]
     root = out_dir / "ws" / tid
@@ -335,6 +358,14 @@ def run_task(task, exe, out_dir, base_url, model):
             "timeline": timeline["kinds"] if not err else None, "transcript": transcript}
 
 
+def slim(result):
+    """Keep the committed artifact small: transcripts only where they explain a failure."""
+    out = dict(result)
+    if not result["failures"]:
+        out.pop("transcript", None)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exe", default="target/debug/source_harness")
@@ -348,6 +379,8 @@ def main():
     ap.add_argument("--corpus", type=Path, default=None,
                     help="JSONL task corpus; defaults to the built-in curated set")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--retries", type=int, default=0,
+                    help="retry a task when the run died on a transport fault")
     args = ap.parse_args()
 
     exe = str(Path(args.exe).resolve())
@@ -369,12 +402,13 @@ def main():
     stream = (args.out / "results.jsonl").open("w", encoding="utf-8", newline="\n")
     try:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = [pool.submit(run_task, t, exe, args.out, args.base_url, args.model)
+            futures = [pool.submit(run_with_retries, t, exe, args.out,
+                                   args.base_url, args.model, args.retries)
                        for t in selected]
             for fut in as_completed(futures):
                 result = fut.result()
                 results.append(result)
-                stream.write(json.dumps(result) + "\n")
+                stream.write(json.dumps(slim(result)) + "\n")
                 stream.flush()
                 mark = "ok" if not result["failures"] else "FAIL"
                 print(f"[{len(results):4d}/{len(selected)}] {mark:4s} {result['id']}", flush=True)
@@ -396,7 +430,8 @@ def main():
     print(f"\n{len(results) - len(failed)}/{len(results)} live tasks passed")
     for name, (total, bad) in sorted(fams.items()):
         print(f"  {name:16s} {total - bad:5d}/{total:<5d}")
-    (args.out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    (args.out / "results.json").write_text(
+        json.dumps([slim(r) for r in results], indent=2), encoding="utf-8")
     sys.exit(1 if failed else 0)
 
 
