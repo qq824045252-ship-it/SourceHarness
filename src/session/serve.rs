@@ -123,6 +123,43 @@ fn remove_server_record_if_pid(root: &Path, pid: u32) {
     }
 }
 
+/// Upper bound on one coalesced delta line. A pathological stream still has to
+/// stay replayable without letting a single turn hold unbounded memory.
+const MAX_COALESCED_BYTES: usize = 128 * 1024;
+
+/// Appends `next_line` onto `prev_line` when both are streaming deltas of the
+/// same turn and the same kind. Returns whether it merged.
+fn try_coalesce_delta(prev_line: &mut String, next_line: &str) -> bool {
+    let (Ok(mut prev), Ok(next)) = (
+        serde_json::from_str::<Value>(prev_line),
+        serde_json::from_str::<Value>(next_line),
+    ) else {
+        return false;
+    };
+    let ev = next["event"].as_str();
+    if !matches!(ev, Some("text_delta" | "reasoning_delta")) {
+        return false;
+    }
+    if prev["event"].as_str() != ev || prev["turn"] != next["turn"] {
+        return false;
+    }
+    let (Some(p_delta), Some(n_delta)) = (prev["delta"].as_str(), next["delta"].as_str()) else {
+        return false;
+    };
+    if p_delta.len() + n_delta.len() > MAX_COALESCED_BYTES {
+        return false;
+    }
+    let mut merged = String::with_capacity(p_delta.len() + n_delta.len());
+    merged.push_str(p_delta);
+    merged.push_str(n_delta);
+    prev["delta"] = json!(merged);
+    let Ok(serialized) = serde_json::to_string(&prev) else {
+        return false;
+    };
+    *prev_line = serialized;
+    true
+}
+
 struct EventHub {
     session_ready: Option<String>,
     timeline_snapshot: Option<String>,
@@ -147,15 +184,21 @@ impl EventHub {
             self.session_ready = Some(line.clone());
         } else if line.contains(r#""event":"timeline_snapshot""#) {
             self.timeline_snapshot = Some(line.clone());
-        } else if !line.contains(r#""event":"text_delta""#)
-            && !line.contains(r#""event":"reasoning_delta""#)
-        {
-            // Keep transient streaming deltas out of the replay ring so they never
-            // evict structured timeline/tool events on detach + re-attach.
-            if self.history.len() >= MAX_REPLAY_EVENTS {
-                self.history.pop_front();
+        } else {
+            // Coalesce adjacent streaming deltas of the same turn into one history
+            // slot instead of dropping them. A whole streamed turn then costs a
+            // single replay slot, so it neither evicts structured timeline events
+            // nor loses the text a re-attaching client has not read yet.
+            let coalesced = self
+                .history
+                .back_mut()
+                .is_some_and(|prev| try_coalesce_delta(prev, &line));
+            if !coalesced {
+                if self.history.len() >= MAX_REPLAY_EVENTS {
+                    self.history.pop_front();
+                }
+                self.history.push_back(line.clone());
             }
-            self.history.push_back(line.clone());
         }
         self.clients.retain(|(_, tx)| tx.send(line.clone()).is_ok());
     }
@@ -260,7 +303,9 @@ pub fn serve_stdio(
         cfg.max_turns,
         cfg.rot_gc_pct,
     );
-    observer.emit_timeline_snapshot(project_timeline_epochs(&session));
+    if !session.journal.events.is_empty() {
+        observer.emit_timeline_snapshot(project_timeline_epochs(&session));
+    }
 
     let (sender, input) = mpsc::channel();
     let inbox = session.input_inbox();
@@ -392,7 +437,9 @@ pub fn serve_daemon(
         cfg.max_turns,
         cfg.rot_gc_pct,
     );
-    observer.emit_timeline_snapshot(project_timeline_epochs(&session));
+    if !session.journal.events.is_empty() {
+        observer.emit_timeline_snapshot(project_timeline_epochs(&session));
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind loopback daemon socket: {e}"))?;
@@ -1403,15 +1450,58 @@ mod tests {
         let mut hub = EventHub::new();
         hub.push_line(r#"{"event":"session_ready","session":"work"}"#.to_owned());
         hub.push_line(r#"{"event":"turn_start","turn":1}"#.to_owned());
-        hub.push_line(r#"{"event":"text_delta","delta":"hi"}"#.to_owned());
-        hub.push_line(r#"{"event":"reasoning_delta","delta":"thinking"}"#.to_owned());
+        hub.push_line(r#"{"event":"text_delta","turn":1,"delta":"hi"}"#.to_owned());
+        hub.push_line(r#"{"event":"reasoning_delta","turn":1,"delta":"thinking"}"#.to_owned());
         hub.push_line(r#"{"event":"tool_call","name":"edit"}"#.to_owned());
         let (replay, _rx, _id) = hub.subscribe();
-        // Streaming deltas are transient and must never occupy the replay ring.
-        assert_eq!(replay.len(), 3);
+        // Streamed text survives a re-attach, so a client that detached mid-turn
+        // still receives every byte it had not read yet.
+        assert_eq!(replay.len(), 5);
         assert!(replay[0].contains("session_ready"));
         assert!(replay[1].contains("turn_start"));
-        assert!(replay[2].contains("tool_call"));
+        assert!(replay[2].contains(r#""delta":"hi""#));
+        assert!(replay[3].contains(r#""delta":"thinking""#));
+        assert!(replay[4].contains("tool_call"));
+    }
+
+    #[test]
+    fn event_hub_coalesces_adjacent_deltas_into_one_replay_slot() {
+        let mut hub = EventHub::new();
+        for chunk in ["CHUNK0 ", "CHUNK1 ", "CHUNK2 "] {
+            hub.push_line(format!(r#"{{"event":"text_delta","turn":1,"delta":"{chunk}"}}"#));
+        }
+        hub.push_line(r#"{"event":"turn_start","turn":2}"#.to_owned());
+        for chunk in ["more ", "text"] {
+            hub.push_line(format!(r#"{{"event":"text_delta","turn":2,"delta":"{chunk}"}}"#));
+        }
+        let (replay, _rx, _id) = hub.subscribe();
+        // One slot per streamed turn, and the turn boundary is not crossed.
+        assert_eq!(replay.len(), 3);
+        let first: Value = serde_json::from_str(&replay[0]).unwrap();
+        assert_eq!(first["event"], "text_delta");
+        assert_eq!(first["turn"], 1);
+        assert_eq!(first["delta"], "CHUNK0 CHUNK1 CHUNK2 ");
+        assert!(replay[1].contains("turn_start"));
+        let second: Value = serde_json::from_str(&replay[2]).unwrap();
+        assert_eq!(second["turn"], 2);
+        assert_eq!(second["delta"], "more text");
+    }
+
+    #[test]
+    fn event_hub_keeps_delta_kinds_apart_and_stops_at_the_byte_cap() {
+        let mut hub = EventHub::new();
+        hub.push_line(r#"{"event":"text_delta","turn":1,"delta":"a"}"#.to_owned());
+        hub.push_line(r#"{"event":"reasoning_delta","turn":1,"delta":"b"}"#.to_owned());
+        let big = "x".repeat(MAX_COALESCED_BYTES);
+        hub.push_line(format!(r#"{{"event":"reasoning_delta","turn":1,"delta":"{big}"}}"#));
+        hub.push_line(r#"{"event":"reasoning_delta","turn":1,"delta":"tail"}"#.to_owned());
+        let (replay, _rx, _id) = hub.subscribe();
+        // text vs reasoning never merge; an over-cap line starts a fresh slot.
+        assert_eq!(replay.len(), 4);
+        assert!(replay[0].contains(r#""event":"text_delta""#));
+        assert!(replay[1].contains(r#""delta":"b""#));
+        assert!(replay[2].contains(&big));
+        assert!(replay[3].contains(r#""delta":"tail""#));
     }
 
     #[test]
