@@ -118,7 +118,8 @@ fn remove_server_record_if_pid(root: &Path, pid: u32) {
 struct EventHub {
     session_ready: Option<String>,
     history: VecDeque<String>,
-    clients: Vec<mpsc::Sender<String>>,
+    clients: Vec<(u64, mpsc::Sender<String>)>,
+    next_client_id: u64,
 }
 
 impl EventHub {
@@ -127,6 +128,7 @@ impl EventHub {
             session_ready: None,
             history: VecDeque::with_capacity(MAX_REPLAY_EVENTS),
             clients: Vec::new(),
+            next_client_id: 1,
         }
     }
 
@@ -139,23 +141,47 @@ impl EventHub {
             }
             self.history.push_back(line.clone());
         }
-        self.clients.retain(|tx| tx.send(line.clone()).is_ok());
+        self.clients.retain(|(_, tx)| tx.send(line.clone()).is_ok());
     }
 
-    fn subscribe(&mut self) -> (Vec<String>, mpsc::Receiver<String>) {
+    fn subscribe(&mut self) -> (Vec<String>, mpsc::Receiver<String>, u64) {
         let mut replay = Vec::with_capacity(self.history.len() + 1);
         if let Some(ready) = &self.session_ready {
             replay.push(ready.clone());
         }
         replay.extend(self.history.iter().cloned());
         let (tx, rx) = mpsc::channel();
-        self.clients.push(tx);
-        (replay, rx)
+        let id = self.next_client_id;
+        self.next_client_id += 1;
+        self.clients.push((id, tx));
+        (replay, rx, id)
+    }
+
+    /// Drops a subscriber by id. Without this a client that only ever read a
+    /// status reply leaves a live channel behind, so `client_count` stays above
+    /// zero and the idle timeout never fires.
+    fn detach(&mut self, id: u64) {
+        self.clients.retain(|(cid, _)| *cid != id);
     }
 
     fn client_count(&mut self) -> usize {
-        self.clients.retain(|tx| tx.send(String::new()).is_ok());
+        self.clients.retain(|(_, tx)| tx.send(String::new()).is_ok());
         self.clients.len()
+    }
+}
+
+/// Removes this connection from the hub on every return path, including the
+/// early ones taken when the peer has already gone away.
+struct ClientGuard {
+    hub: Arc<Mutex<EventHub>>,
+    id: u64,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        if let Ok(mut hub) = self.hub.lock() {
+            hub.detach(self.id);
+        }
     }
 }
 
@@ -440,9 +466,13 @@ fn handle_tcp_client(
     let _ = reader.get_ref().set_read_timeout(None);
 
     // Subscribe & replay buffered events before streaming live lines.
-    let (replay, rx) = {
+    let (replay, rx, client_id) = {
         let Ok(mut guard) = hub.lock() else { return };
         guard.subscribe()
+    };
+    let _client_guard = ClientGuard {
+        hub: hub.clone(),
+        id: client_id,
     };
     for line in replay {
         if writeln!(writer_stream, "{line}").is_err() {
@@ -744,51 +774,247 @@ fn query_daemon_status(record: &ServerRecord) -> Result<Value, String> {
     Err("Daemon did not respond to status query.".to_owned())
 }
 
+/// Checks whether a process is still running, by pid.
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let queried = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        queried && code == STILL_ACTIVE as u32
+    }
+}
+
+/// Checks whether a process is still running, by pid.
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// Last-resort termination for a daemon that ignored the graceful shutdown.
+#[cfg(windows)]
+fn force_kill(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let killed = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        killed
+    }
+}
+
+/// Last-resort termination for a daemon that ignored the graceful shutdown.
+#[cfg(unix)]
+fn force_kill(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 }
+}
+
+/// Asks the daemon to exit and waits for its `stopping` acknowledgement.
+///
+/// Waiting for the ack is the whole point: the daemon replays its event buffer
+/// as soon as the client authenticates, so a client that writes `shutdown` and
+/// immediately drops the socket leaves that replay unread. Windows then resets
+/// the connection, and the reset can discard the `shutdown` line before the
+/// server thread reads it, producing a daemon that never learns it was told to
+/// stop. Reading the ack keeps the socket alive until the command is consumed.
+fn request_shutdown(record: &ServerRecord) -> Result<(), String> {
+    let addr = format!("127.0.0.1:{}", record.port);
+    let stream = TcpStream::connect_timeout(
+        &addr.parse().map_err(|e| format!("Invalid address {addr}: {e}"))?,
+        Duration::from_secs(2),
+    )
+    .map_err(|e| format!("Cannot connect to daemon on {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+    let auth = json!({"cmd": "auth", "token": record.token});
+    writeln!(writer, "{auth}").map_err(|e| e.to_string())?;
+    writeln!(writer, r#"{{"cmd":"shutdown"}}"#).map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                return Err("Daemon closed the connection before acknowledging shutdown.".to_owned())
+            }
+            Ok(_) => {}
+            Err(err) => return Err(format!("Daemon did not acknowledge shutdown: {err}")),
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if val.get("status").and_then(Value::as_str) == Some("stopping") {
+            return Ok(());
+        }
+    }
+}
+
 pub fn serve_status(root: &Path) -> Result<Value, String> {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let Some(record) = read_server_record(&canonical) else {
         return Ok(json!({"status": "stopped", "root": canonical}));
     };
-    match query_daemon_status(&record) {
-        Ok(val) => Ok(val),
-        Err(_) => {
-            let _ = fs::remove_file(server_record_path(&canonical));
-            Ok(json!({"status": "stopped", "cleaned_stale_pid": record.pid, "root": canonical}))
-        }
+    if let Ok(val) = query_daemon_status(&record) {
+        return Ok(val);
     }
+    // A silent daemon is not a dead daemon. Only claim `stopped` once the pid is
+    // gone, otherwise the record file is the only thing that can still find it.
+    if process_is_alive(record.pid) {
+        return Ok(json!({
+            "status": "unresponsive",
+            "pid": record.pid,
+            "port": record.port,
+            "root": canonical,
+            "hint": "Process is alive but did not answer a status query; try `serve stop`.",
+        }));
+    }
+    let _ = fs::remove_file(server_record_path(&canonical));
+    Ok(json!({"status": "stopped", "cleaned_stale_pid": record.pid, "root": canonical}))
 }
+
+const STOP_GRACE: Duration = Duration::from_secs(5);
+const STOP_KILL_GRACE: Duration = Duration::from_secs(3);
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn serve_stop(root: &Path) -> Result<Value, String> {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let Some(record) = read_server_record(&canonical) else {
         return Ok(json!({"status": "stopped", "was_running": false}));
     };
-    if let Ok((_, mut writer)) = connect_and_auth(&record) {
-        let _ = writeln!(writer, r#"{{"cmd":"shutdown"}}"#);
-        let _ = writer.flush();
+    let record_path = server_record_path(&canonical);
+
+    if !process_is_alive(record.pid) {
+        let _ = fs::remove_file(&record_path);
+        return Ok(json!({
+            "status": "stopped",
+            "was_running": false,
+            "cleaned_stale_pid": record.pid,
+            "root": canonical,
+        }));
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let ack_error = request_shutdown(&record).err();
+    let deadline = Instant::now() + STOP_GRACE;
     while Instant::now() < deadline {
-        if read_server_record(&canonical).is_none() || query_daemon_status(&record).is_err() {
-            let _ = fs::remove_file(server_record_path(&canonical));
-            return Ok(json!({"status": "stopped", "was_running": true, "pid": record.pid}));
+        if !process_is_alive(record.pid) {
+            let _ = fs::remove_file(&record_path);
+            return Ok(json!({
+                "status": "stopped",
+                "was_running": true,
+                "pid": record.pid,
+                "root": canonical,
+            }));
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let _ = fs::remove_file(server_record_path(&canonical));
-    Ok(json!({"status": "stopped", "was_running": true, "pid": record.pid}))
+
+    // The process outlived the grace period, usually because its loop is inside a
+    // turn. Escalate, but only after confirming the pid is still our daemon so a
+    // recycled pid cannot get killed by mistake.
+    let still_ours = query_daemon_status(&record)
+        .map(|val| val.get("pid").and_then(Value::as_u64) == Some(u64::from(record.pid)))
+        .unwrap_or(false);
+    if !still_ours {
+        return Err(format!(
+            "Daemon pid {} is still running but no longer answers on port {}; kept {} for inspection.{}",
+            record.pid,
+            record.port,
+            record_path.display(),
+            ack_error.map(|e| format!(" Shutdown request failed: {e}.")).unwrap_or_default()
+        ));
+    }
+    if !force_kill(record.pid) {
+        return Err(format!(
+            "Daemon pid {} ignored shutdown and could not be terminated; kept {}.",
+            record.pid,
+            record_path.display()
+        ));
+    }
+    let deadline = Instant::now() + STOP_KILL_GRACE;
+    while Instant::now() < deadline {
+        if !process_is_alive(record.pid) {
+            let _ = fs::remove_file(&record_path);
+            return Ok(json!({
+                "status": "stopped",
+                "was_running": true,
+                "pid": record.pid,
+                "forced": true,
+                "root": canonical,
+            }));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!(
+        "Daemon pid {} was terminated but is still alive after {}s; kept {}.",
+        record.pid,
+        STOP_KILL_GRACE.as_secs(),
+        record_path.display()
+    ))
 }
+
+/// Clears the inherit flag on this process's standard handles so a spawned
+/// daemon cannot keep the caller's stdout/stderr pipe open. Without it,
+/// `serve start` returns its JSON but `cmd | cat` never sees EOF and the calling
+/// shell hangs on a pipe that a detached grandchild still holds.
+#[cfg(windows)]
+fn detach_std_handles_from_children() {
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            let handle = GetStdHandle(std_handle);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn detach_std_handles_from_children() {}
 
 pub fn serve_start(root: &Path, forwarded_args: &[String]) -> Result<Value, String> {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     if let Some(existing) = read_server_record(&canonical) {
-        if let Ok(status) = query_daemon_status(&existing) {
+        if !process_is_alive(existing.pid) {
+            // A record left behind by a daemon that is already gone. Clearing it
+            // up front avoids a pointless multi-second connect attempt and, before
+            // this, let the stale record be mistaken for a wedged daemon.
+            let _ = fs::remove_file(server_record_path(&canonical));
+        } else if let Ok(status) = query_daemon_status(&existing) {
             return Ok(status);
+        } else {
+            return Err(format!(
+                "A daemon record for pid {} exists but the process does not answer on port {}; \
+                 run `serve stop` first. If that pid is not a SourceHarness daemon, end it or \
+                 delete the record file, then retry.",
+                existing.pid, existing.port
+            ));
         }
-        let _ = fs::remove_file(server_record_path(&canonical));
     }
 
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve current exe: {e}"))?;
+    // Do this before spawning: the child inherits handles at creation time.
+    detach_std_handles_from_children();
     let mut cmd = Command::new(&exe);
     cmd.arg("serve")
         .arg("--daemon")
@@ -800,9 +1026,10 @@ pub fn serve_start(root: &Path, forwarded_args: &[String]) -> Result<Value, Stri
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS alone is enough: it creates no console window and
+        // inherits none. CREATE_NO_WINDOW is mutually exclusive with it.
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        cmd.creation_flags(DETACHED_PROCESS);
     }
     #[cfg(unix)]
     {
@@ -810,19 +1037,42 @@ pub fn serve_start(root: &Path, forwarded_args: &[String]) -> Result<Value, Stri
         cmd.process_group(0);
     }
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to spawn background daemon `{}`: {e}", exe.display()))?;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    loop {
+        // A daemon that dies during startup must be reported as such instead of
+        // burning the whole timeout and looking like "start needs a second try".
+        if let Ok(Some(status)) = child.try_wait() {
+            let code = status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            let _ = fs::remove_file(server_record_path(&canonical));
+            return Err(format!(
+                "Background daemon exited during startup (exit code {code}). \
+                 Run `{} serve --daemon --root {}` in the foreground to see why.",
+                exe.display(),
+                canonical.display()
+            ));
+        }
         if let Some(record) = read_server_record(&canonical) {
             if let Ok(status) = query_daemon_status(&record) {
                 return Ok(status);
             }
         }
+        if Instant::now() >= deadline {
+            break;
+        }
         thread::sleep(Duration::from_millis(50));
     }
-    Err("Background daemon did not become ready within 5 seconds.".to_owned())
+    Err(format!(
+        "Background daemon did not become ready within {}s; it may still be starting. \
+         Check `serve status`, or run `serve --daemon` in the foreground to see why.",
+        DAEMON_READY_TIMEOUT.as_secs()
+    ))
 }
 
 pub fn serve_restart(root: &Path, forwarded_args: &[String]) -> Result<Value, String> {
@@ -853,12 +1103,49 @@ mod tests {
     }
 
     #[test]
+    fn process_helpers_detect_and_kill_a_live_child() {
+        #[cfg(windows)]
+        let mut child = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "ping -n 30 127.0.0.1 > NUL"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn().expect("spawn sleeper")
+        };
+        #[cfg(unix)]
+        let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleeper");
+
+        let pid = child.id();
+        assert!(process_is_alive(pid), "freshly spawned child should be alive");
+        assert!(force_kill(pid), "force_kill should report success");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && process_is_alive(pid) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!process_is_alive(pid), "child should be gone after force_kill");
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn event_hub_detaches_a_client_by_id() {
+        let mut hub = EventHub::new();
+        let (_replay, _rx, id) = hub.subscribe();
+        assert_eq!(hub.client_count(), 1);
+        hub.detach(id);
+        assert_eq!(hub.client_count(), 0, "detached client must not be counted");
+    }
+
+    #[test]
     fn event_hub_replays_session_ready_and_recent_history() {
         let mut hub = EventHub::new();
         hub.push_line(r#"{"event":"session_ready","session":"work"}"#.to_owned());
         hub.push_line(r#"{"event":"turn_start","turn":1}"#.to_owned());
         hub.push_line(r#"{"event":"text_delta","delta":"hi"}"#.to_owned());
-        let (replay, _rx) = hub.subscribe();
+        let (replay, _rx, _id) = hub.subscribe();
         assert_eq!(replay.len(), 3);
         assert!(replay[0].contains("session_ready"));
         assert!(replay[2].contains("text_delta"));
