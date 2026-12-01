@@ -43,9 +43,19 @@ pub enum WireEvent {
     TextDelta {
         delta: String,
     },
+    UserCheckpoint {
+        run: usize,
+        checkpoint_seq: usize,
+        summary: String,
+    },
+    TimelineSnapshot {
+        epochs: Value,
+    },
     ToolCall {
         turn: usize,
         event_seq: usize,
+        checkpoint_seq: Option<usize>,
+        workspace_changed: bool,
         name: String,
         arguments: String,
         status: String,
@@ -122,9 +132,19 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
         "text_delta" => Some(WireEvent::TextDelta {
             delta: val["delta"].as_str().unwrap_or("").to_owned(),
         }),
+        "user_checkpoint" => Some(WireEvent::UserCheckpoint {
+            run: val["run"].as_u64().unwrap_or(0) as usize,
+            checkpoint_seq: val["checkpoint_seq"].as_u64().unwrap_or(0) as usize,
+            summary: val["summary"].as_str().unwrap_or("").to_owned(),
+        }),
+        "timeline_snapshot" => Some(WireEvent::TimelineSnapshot {
+            epochs: val["epochs"].clone(),
+        }),
         "tool_call" => Some(WireEvent::ToolCall {
             turn: val["turn"].as_u64().unwrap_or(0) as usize,
             event_seq: val["event_seq"].as_u64().unwrap_or(0) as usize,
+            checkpoint_seq: val["checkpoint_seq"].as_u64().map(|n| n as usize),
+            workspace_changed: val["workspace_changed"].as_bool().unwrap_or(false),
             name: val["name"].as_str().unwrap_or("tool").to_owned(),
             arguments: val["arguments"].as_str().unwrap_or("").to_owned(),
             status: val["status"].as_str().unwrap_or("ok").to_owned(),
@@ -347,8 +367,12 @@ impl BackendClient {
         self.send(json!({"cmd": "handoff", "note": note}))
     }
 
+    pub fn send_rollback_preview(&mut self, to_event: usize) -> Result<(), String> {
+        self.send(json!({"cmd": "rollback", "to_event": to_event, "dry_run": true}))
+    }
+
     pub fn send_rollback(&mut self, to_event: usize) -> Result<(), String> {
-        self.send(json!({"cmd": "rollback", "to_event": to_event}))
+        self.send(json!({"cmd": "rollback", "to_event": to_event, "dry_run": false}))
     }
 
     /// Forks the timeline at `from_event` into a new session. The source session stays live and keeps

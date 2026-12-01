@@ -247,6 +247,7 @@ impl Session {
             data["workspace_revision_at_start"] = json!(validation::save_workspace(&self.ctx, &self.journal)?);
             let run = self.journal.events.len() + 1;
             let user_seq = self.journal.append(run, "user", data.clone())?;
+            observer.on_user_checkpoint(run, user_seq, data["text"].as_str().unwrap_or(""));
             self.apply_user(&mut cp, run, user_seq, &data)?;
             cp.accounted_events = self.journal.events.len();
         }
@@ -575,7 +576,7 @@ impl Session {
             "name": call.name, "arguments": args, "output": output,
             "model_output": self.journal.store_json(&presented)?, "status": result["status"], "code": result["code"],
         }))?;
-        observer.on_tool_call(&tool_trace(call, round, &result, 0, seq));
+        observer.on_tool_call(&tool_trace(call, round, &result, 0, seq, None, false));
         Ok(function_output(call, &presented))
     }
 
@@ -705,8 +706,28 @@ impl Session {
         });
         if let Some(files) = result["files"].as_array() { data["live_observations"] = json!(compact::batch_observations(files)); }
         if let Some(path) = result["observed_absent"].as_str() { data["observed_absent"] = json!(path); }
+        let (checkpoint_seq, workspace_changed) = self.journal.events.iter().rev()
+            .find(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "edit_receipt" | "changeset_receipt" | "exec_receipt" | "validation_receipt" | "rollback_receipt"
+                ) && e.data["operation"].as_str() == Some(call.operation.as_str())
+            })
+            .map(|e| {
+                let changed = match e.kind.as_str() {
+                    "edit_receipt" | "changeset_receipt" => e.data["status"] == "ok",
+                    "exec_receipt" => matches!(
+                        (e.data["before_workspace_revision"].as_str(), e.data["workspace_revision"].as_str()),
+                        (Some(b), Some(a)) if b != a
+                    ),
+                    "rollback_receipt" => e.data["paths"].as_array().is_some_and(|a| !a.is_empty()),
+                    _ => false,
+                };
+                (Some(e.seq), changed)
+            })
+            .unwrap_or((None, false));
         let seq = self.journal.append(run, "tool_result", data)?;
-        let mut trace = tool_trace(call, round, &result, elapsed, seq);
+        let mut trace = tool_trace(call, round, &result, elapsed, seq, checkpoint_seq, workspace_changed);
         if let Some(text) = delivered.as_str() { trace.response_bytes = text.len(); }
         observer.on_tool_call(&trace);
         Ok((function_output(call, &delivered), signal.filter(|s| s["state"] == "pause")))
@@ -731,9 +752,12 @@ fn function_output(call: &Call, value: &Value) -> Value {
     json!({"type": "function_call_output", "call_id": call.call_id, "output": text})
 }
 
-fn tool_trace(call: &Call, turn: usize, result: &Value, duration_ms: u128, event_seq: usize) -> ToolCallTrace {
+fn tool_trace(
+    call: &Call, turn: usize, result: &Value, duration_ms: u128,
+    event_seq: usize, checkpoint_seq: Option<usize>, workspace_changed: bool,
+) -> ToolCallTrace {
     ToolCallTrace {
-        turn, event_seq, name: call.name.clone(), arguments: call.raw_args.clone(), response_bytes: json_byte_len(result),
+        turn, event_seq, checkpoint_seq, workspace_changed, name: call.name.clone(), arguments: call.raw_args.clone(), response_bytes: json_byte_len(result),
         status: result["status"].as_str().unwrap_or("unknown").to_owned(),
         delivery: result["delivery"].as_str().map(str::to_owned),
         result_ref: result["result_ref"].as_str().map(str::to_owned),

@@ -84,6 +84,8 @@ impl GatewayConfig {
 pub struct ToolCallTrace {
     pub turn: usize,
     pub event_seq: usize,
+    pub checkpoint_seq: Option<usize>,
+    pub workspace_changed: bool,
     pub name: String,
     pub arguments: String,
     pub response_bytes: usize,
@@ -114,6 +116,7 @@ pub struct HandoffEvent {
 }
 
 pub trait RunObserver {
+    fn on_user_checkpoint(&mut self, _run: usize, _event_seq: usize, _text: &str) {}
     fn on_turn_start(&mut self, _turn: usize) {}
     fn on_text_delta(&mut self, _delta: &str) {}
     fn on_reasoning_delta(&mut self, _delta: &str) {}

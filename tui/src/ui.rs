@@ -356,8 +356,10 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         );
     frame.render_widget(header, parts[0]);
 
-    // Epoch tree
-    let mut tree_lines: Vec<Line<'static>> = Vec::new();
+    // Epoch tree (wrapped + viewport-scrolled to follow bottom or focused selection)
+    let tree_w = parts[1].width.max(1);
+    let mut visual_tree: Vec<Line<'static>> = Vec::new();
+    let mut selected_visual_row: Option<usize> = None;
     let mut flat_idx = 0usize;
     for ep in &state.epochs {
         let icon_color = if ep.active {
@@ -382,29 +384,46 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         } else if let Some(tag) = &ep.ledger_tag {
             ep_spans.push(Span::styled(tag.clone(), Style::default().fg(AMBER)));
         }
-        tree_lines.push(Line::from(ep_spans));
+        visual_tree.extend(wrap_lines_exact(vec![Line::from(ep_spans)], tree_w));
 
         for node in &ep.children {
             let is_sel = focused && flat_idx == state.selected_timeline_idx;
+            if is_sel {
+                selected_visual_row = Some(visual_tree.len());
+            }
             flat_idx += 1;
             let row_bg = if is_sel { BG_TOP } else { BG_SIDEBAR };
             let tone = match node.kind {
+                TimelineNodeKind::RunStart => SKY,
+                TimelineNodeKind::Edit | TimelineNodeKind::ExecChanged => AMBER,
+                TimelineNodeKind::ExecOk => FG_MUTED,
+                TimelineNodeKind::ExecFail | TimelineNodeKind::ValidFail => ROSE,
                 TimelineNodeKind::ValidPass => EMERALD,
-                TimelineNodeKind::ValidFail => ROSE,
                 TimelineNodeKind::Rollback => AMBER,
                 TimelineNodeKind::Merge => CYAN,
-                TimelineNodeKind::EditSummary => FG_MUTED,
             };
             let anchor = match (node.kind, node.target_seq, node.seq) {
                 (TimelineNodeKind::Rollback, Some(t), _) => format!(" →#{t}"),
                 (_, _, Some(s)) => format!(" #{s}"),
                 _ => String::new(),
             };
-            tree_lines.push(Line::from(vec![
-                Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
-                Span::styled(node.label.clone(), Style::default().fg(tone).bg(row_bg)),
-                Span::styled(anchor, Style::default().fg(FG_FAINT).bg(row_bg)),
-            ]));
+            visual_tree.extend(wrap_lines_exact(
+                vec![Line::from(vec![
+                    Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                    Span::styled(node.label.clone(), Style::default().fg(tone).bg(row_bg)),
+                    Span::styled(anchor, Style::default().fg(FG_FAINT).bg(row_bg)),
+                ])],
+                tree_w,
+            ));
+            for bname in &node.branches {
+                visual_tree.extend(wrap_lines_exact(
+                    vec![Line::from(vec![
+                        Span::styled("  │   ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                        Span::styled(format!("⎇ {bname}"), Style::default().fg(CYAN).bg(row_bg)),
+                    ])],
+                    tree_w,
+                ));
+            }
         }
 
         if ep.active {
@@ -425,27 +444,78 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                     Span::styled(format!("· T{} ready", m.turn), Style::default().fg(FG_FAINT)),
                 ]),
             };
-            tree_lines.push(live_line);
+            visual_tree.extend(wrap_lines_exact(vec![live_line], tree_w));
         }
-        tree_lines.push(Line::raw(""));
+        visual_tree.push(Line::raw(""));
     }
 
-    let tree = Paragraph::new(tree_lines)
-        .style(Style::default().bg(BG_SIDEBAR))
-        .wrap(Wrap { trim: false });
+    let visible_h = parts[1].height as usize;
+    let total_rows = visual_tree.len();
+    let max_start = total_rows.saturating_sub(visible_h);
+    let start = if focused {
+        selected_visual_row
+            .map(|row| row.saturating_sub(visible_h / 2).min(max_start))
+            .unwrap_or(max_start)
+    } else {
+        max_start
+    };
+    let end = (start + visible_h).min(total_rows);
+    let tree_page = visual_tree[start..end].to_vec();
+
+    let tree = Paragraph::new(tree_page).style(Style::default().bg(BG_SIDEBAR));
     frame.render_widget(tree, parts[1]);
 
     // Sidebar footer
     let footer_lines = if focused {
         if let Some((_, node)) = state.selected_timeline_node() {
-            vec![
-                Line::from(Span::styled(format!(" {}", node.detail), Style::default().fg(FG_MUTED))),
-                Line::from(Span::styled(
-                    " [r] Rollback  [b] Branch  [h] Handoff",
-                    Style::default().fg(AMBER),
-                )),
-                Line::from(Span::styled(" [↑/↓] Select  [Esc] Back", Style::default().fg(FG_DIM))),
-            ]
+            let target_seq = node.target_seq.or(node.seq);
+            let pending = state
+                .pending_rollback
+                .as_ref()
+                .filter(|p| Some(p.to_event) == target_seq);
+            if let Some(preview) = pending {
+                let summary = if preview.paths.is_empty() {
+                    format!(" Rollback #{}: no file diffs", preview.to_event)
+                } else {
+                    let shown: Vec<&str> = preview.paths.iter().take(2).map(String::as_str).collect();
+                    let extra = if preview.paths.len() > 2 {
+                        format!(" +{}", preview.paths.len() - 2)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        " Rollback #{} ({} files): {}{}",
+                        preview.to_event,
+                        preview.paths.len(),
+                        shown.join(", "),
+                        extra
+                    )
+                };
+                vec![
+                    Line::from(Span::styled(summary, Style::default().fg(AMBER))),
+                    Line::from(Span::styled(
+                        " [r] Confirm rollback  [Esc] Cancel",
+                        Style::default().fg(ROSE).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(" [↑/↓] Select another node", Style::default().fg(FG_DIM))),
+                ]
+            } else {
+                let detail_line = if let Some(last_branch) = node.branches.last() {
+                    format!(" {} · --session {last_branch}", node.detail)
+                } else {
+                    format!(" {}", node.detail)
+                };
+                let actions = if target_seq.is_some() {
+                    " [r] Rollback  [b] Branch  [h] Handoff"
+                } else {
+                    " [h] Handoff  (no checkpoint seq)"
+                };
+                vec![
+                    Line::from(Span::styled(detail_line, Style::default().fg(FG_MUTED))),
+                    Line::from(Span::styled(actions, Style::default().fg(AMBER))),
+                    Line::from(Span::styled(" [↑/↓] Select  [Esc] Back", Style::default().fg(FG_DIM))),
+                ]
+            }
         } else {
             vec![
                 Line::from(Span::styled(" No timeline nodes yet", Style::default().fg(FG_DIM))),
@@ -776,6 +846,8 @@ mod tests {
         state.apply_wire(WireEvent::ToolCall {
             turn: 1,
             event_seq: 10,
+            checkpoint_seq: None,
+            workspace_changed: false,
             name: "read".to_owned(),
             arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
             status: "ok".to_owned(),
@@ -787,7 +859,9 @@ mod tests {
         });
         state.apply_wire(WireEvent::ToolCall {
             turn: 1,
-            event_seq: 11,
+            event_seq: 12,
+            checkpoint_seq: Some(11),
+            workspace_changed: false,
             name: "validate".to_owned(),
             arguments: r#"{"check":"unit"}"#.to_owned(),
             status: "failed".to_owned(),
@@ -906,6 +980,29 @@ mod tests {
         let head = render_at(60, 20, &state);
         assert!(head.contains("L00"), "scrolling up must reach the first line");
         assert!(!head.contains("L39"));
+    }
+
+    #[test]
+    fn sidebar_scrolls_to_latest_nodes_when_unfocused() {
+        let mut state = sample_state();
+        for i in 1..=30 {
+            state.apply_wire(WireEvent::ToolCall {
+                turn: 2,
+                event_seq: 100 + i * 2,
+                checkpoint_seq: Some(99 + i * 2),
+                workspace_changed: true,
+                name: "edit".to_owned(),
+                arguments: format!(r#"{{"path":"src/file_{i:02}.rs"}}"#),
+                status: "ok".to_owned(),
+                delivery: None,
+                result_ref: None,
+                error_code: None,
+                response_bytes: 32,
+                duration_ms: 4,
+            });
+        }
+        let rendered = render_at(110, 22, &state);
+        assert!(rendered.contains("file_30.rs"), "latest timeline node must stay visible");
     }
 
     #[test]

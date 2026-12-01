@@ -132,6 +132,10 @@ impl JsonlObserver {
         }
     }
 
+    pub fn emit_timeline_snapshot(&self, epochs: Value) {
+        self.emit_event("timeline_snapshot", json!({ "epochs": epochs }));
+    }
+
     pub fn emit_timeline_action(&self, action: &str, status: &str, detail: Value) {
         self.emit_event(
             "timeline_action",
@@ -176,6 +180,19 @@ impl JsonlObserver {
 }
 
 impl RunObserver for JsonlObserver {
+    fn on_user_checkpoint(&mut self, run: usize, event_seq: usize, text: &str) {
+        let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let (summary, _) = truncate_utf8_bytes(first_line, 48);
+        self.emit_event(
+            "user_checkpoint",
+            json!({
+                "run": run,
+                "checkpoint_seq": event_seq,
+                "summary": summary,
+            }),
+        );
+    }
+
     fn on_turn_start(&mut self, turn: usize) {
         self.current_turn = turn;
         self.emit_event("turn_start", json!({ "turn": turn }));
@@ -200,6 +217,8 @@ impl RunObserver for JsonlObserver {
             json!({
                 "turn": trace.turn,
                 "event_seq": trace.event_seq,
+                "checkpoint_seq": trace.checkpoint_seq,
+                "workspace_changed": trace.workspace_changed,
                 "name": trace.name,
                 "arguments": args_preview,
                 "status": trace.status,

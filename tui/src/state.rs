@@ -55,7 +55,11 @@ pub enum ConversationEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineNodeKind {
-    EditSummary,
+    RunStart,
+    Edit,
+    ExecChanged,
+    ExecOk,
+    ExecFail,
     ValidPass,
     ValidFail,
     Rollback,
@@ -69,6 +73,13 @@ pub struct TimelineChildNode {
     pub seq: Option<usize>,
     pub target_seq: Option<usize>,
     pub detail: String,
+    pub branches: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RollbackPreview {
+    pub to_event: usize,
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +90,6 @@ pub struct TimelineEpoch {
     pub steps: usize,
     pub ledger_tag: Option<String>,
     pub active: bool,
-    pub edit_files_count: usize,
     pub children: Vec<TimelineChildNode>,
 }
 
@@ -144,8 +154,10 @@ pub struct AppState {
     pub input: String,
     pub cursor_byte: usize,
     pub selected_timeline_idx: usize,
+    pub pending_rollback: Option<RollbackPreview>,
     pub inspect_cache: BTreeMap<String, Vec<String>>,
     pub step_in_turn: usize,
+    run_counter: usize,
     stream_samples: VecDeque<(Instant, f64)>,
 }
 
@@ -167,7 +179,6 @@ impl AppState {
                 steps: 0,
                 ledger_tag: None,
                 active: true,
-                edit_files_count: 0,
                 children: Vec::new(),
             }],
             activity: ActivityMode::Idle,
@@ -182,8 +193,10 @@ impl AppState {
             input: String::new(),
             cursor_byte: 0,
             selected_timeline_idx: 0,
+            pending_rollback: None,
             inspect_cache: BTreeMap::new(),
             step_in_turn: 0,
+            run_counter: 0,
             stream_samples: VecDeque::new(),
         }
     }
@@ -215,6 +228,7 @@ impl AppState {
         self.sidebar_user_override = Some(self.sidebar_open);
         if !self.sidebar_open && self.focus == FocusPane::Timeline {
             self.focus = FocusPane::Input;
+            self.pending_rollback = None;
         }
     }
 
@@ -385,6 +399,7 @@ impl AppState {
     }
 
     pub fn move_timeline_selection(&mut self, delta: isize) {
+        self.pending_rollback = None;
         let count = self.flat_timeline_nodes().len();
         if count == 0 {
             self.selected_timeline_idx = 0;
@@ -498,9 +513,42 @@ impl AppState {
                     }
                 }
             }
+            WireEvent::TimelineSnapshot { epochs } => {
+                self.hydrate_timeline(&epochs);
+            }
+            WireEvent::UserCheckpoint {
+                run,
+                checkpoint_seq,
+                summary,
+            } => {
+                if checkpoint_seq == 0 || self.has_timeline_seq(checkpoint_seq) {
+                    return;
+                }
+                self.run_counter = self.run_counter.saturating_add(1);
+                let run_num = self.run_counter;
+                let short: String = summary.chars().take(20).collect();
+                let label = if short.is_empty() {
+                    format!("▶ Run #{run_num}")
+                } else {
+                    format!("▶ R{run_num} {short}")
+                };
+                if let Some(ep) = self.epochs.iter_mut().find(|e| e.active) {
+                    ep.children.push(TimelineChildNode {
+                        kind: TimelineNodeKind::RunStart,
+                        label,
+                        seq: Some(checkpoint_seq),
+                        target_seq: None,
+                        detail: format!("Run #{run_num} (id {run}) start checkpoint (#{checkpoint_seq})"),
+                        branches: Vec::new(),
+                    });
+                }
+                self.select_latest_timeline_if_unfocused();
+            }
             WireEvent::ToolCall {
                 turn,
                 event_seq,
+                checkpoint_seq,
+                workspace_changed,
                 name,
                 arguments,
                 status,
@@ -548,7 +596,16 @@ impl AppState {
                 self.running_tool_label = format!("[{turn_step}] {name} {target}");
                 self.activity = ActivityMode::Thinking;
                 self.phase_started = Some(Instant::now());
-                self.record_timeline_tool(&name, &target, &card_status, event_seq, duration_ms);
+                self.record_timeline_tool(
+                    &name,
+                    &target,
+                    &status,
+                    &card_status,
+                    checkpoint_seq,
+                    workspace_changed,
+                    event_seq,
+                    duration_ms,
+                );
             }
             WireEvent::Handoff {
                 epoch,
@@ -566,16 +623,19 @@ impl AppState {
                         }
                     }
                 }
-                self.epochs.push(TimelineEpoch {
-                    epoch,
-                    icon: "✂",
-                    turns: 0,
-                    steps: 0,
-                    ledger_tag: ledger_tag.clone(),
-                    active: true,
-                    edit_files_count: 0,
-                    children: Vec::new(),
-                });
+                if !self.epochs.iter().any(|e| e.epoch == epoch) {
+                    self.epochs.push(TimelineEpoch {
+                        epoch,
+                        icon: "✂",
+                        turns: 0,
+                        steps: 0,
+                        ledger_tag: ledger_tag.clone(),
+                        active: true,
+                        children: Vec::new(),
+                    });
+                } else if let Some(ep) = self.epochs.iter_mut().find(|e| e.epoch == epoch) {
+                    ep.active = true;
+                }
                 self.metrics.epoch = epoch;
                 self.metrics.active_ledger = ledger_tag.clone();
                 // Approximate seed token occupancy immediately after epoch reset.
@@ -629,8 +689,10 @@ impl AppState {
                         seq: None,
                         target_seq: None,
                         detail,
+                        branches: Vec::new(),
                     });
                 }
+                self.select_latest_timeline_if_unfocused();
             }
             WireEvent::RunEnd {
                 status,
@@ -698,16 +760,35 @@ impl AppState {
                                 ledger_tag: self.metrics.active_ledger.clone(),
                             });
                         }
+                        "rollback_preview" => {
+                            let to_event = detail["checkpoint_event"].as_u64().unwrap_or(0) as usize;
+                            let paths: Vec<String> = detail["paths"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            self.pending_rollback = Some(RollbackPreview { to_event, paths });
+                        }
                         "rollback" => {
+                            self.pending_rollback = None;
                             let target = detail["checkpoint_event"].as_u64().map(|n| n as usize);
-                            if let Some(ep) = self.epochs.iter_mut().find(|e| e.active) {
-                                ep.children.push(TimelineChildNode {
-                                    kind: TimelineNodeKind::Rollback,
-                                    label: "↺ rollback".to_owned(),
-                                    seq: None,
-                                    target_seq: target,
-                                    detail: format!("Restored workspace to #{}.", target.unwrap_or(0)),
-                                });
+                            let receipt_seq = detail["receipt_seq"].as_u64().map(|n| n as usize);
+                            let dup = receipt_seq.is_some_and(|s| self.has_timeline_seq(s));
+                            if !dup {
+                                if let Some(ep) = self.epochs.iter_mut().find(|e| e.active) {
+                                    ep.children.push(TimelineChildNode {
+                                        kind: TimelineNodeKind::Rollback,
+                                        label: "↺ rollback".to_owned(),
+                                        seq: receipt_seq,
+                                        target_seq: target,
+                                        detail: format!("Restored workspace to #{}.", target.unwrap_or(0)),
+                                        branches: Vec::new(),
+                                    });
+                                }
+                                self.select_latest_timeline_if_unfocused();
                             }
                             self.push_system(format!(
                                 "↺ Rolled back workspace to #{}",
@@ -716,11 +797,28 @@ impl AppState {
                         }
                         "branch" => {
                             let bname = detail["session"].as_str().unwrap_or("branch");
-                            self.push_system(format!("⎇ Forked timeline branch `{bname}`"));
+                            let fork_seq = detail["fork_event"].as_u64().map(|n| n as usize);
+                            if let Some(seq) = fork_seq {
+                                for ep in &mut self.epochs {
+                                    for node in &mut ep.children {
+                                        if node.seq == Some(seq)
+                                            && !node.branches.iter().any(|b| b == bname)
+                                        {
+                                            node.branches.push(bname.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                            self.push_system(format!(
+                                "⎇ Forked branch `{bname}` (resume: source_harness-tui --session {bname})"
+                            ));
                         }
                         _ => {}
                     }
                 } else {
+                    if action == "rollback_preview" || action == "rollback" {
+                        self.pending_rollback = None;
+                    }
                     let err = detail["error"]
                         .as_str()
                         .or_else(|| detail["reason"].as_str())
@@ -731,46 +829,195 @@ impl AppState {
         }
     }
 
+    fn has_timeline_seq(&self, seq: usize) -> bool {
+        self.epochs
+            .iter()
+            .any(|ep| ep.children.iter().any(|n| n.seq == Some(seq)))
+    }
+
+    fn select_latest_timeline_if_unfocused(&mut self) {
+        if self.focus != FocusPane::Timeline {
+            let len = self.flat_timeline_nodes().len();
+            if len > 0 {
+                self.selected_timeline_idx = len - 1;
+            }
+        }
+    }
+
+    fn hydrate_timeline(&mut self, epochs_val: &serde_json::Value) {
+        let Some(arr) = epochs_val.as_array() else {
+            return;
+        };
+        if arr.is_empty() {
+            return;
+        }
+        let mut hydrated = Vec::with_capacity(arr.len());
+        let mut total_steps = 0usize;
+        let mut run_starts = 0usize;
+        for item in arr {
+            let epoch = item["epoch"].as_u64().unwrap_or(0) as usize;
+            let icon = match item["icon"].as_str().unwrap_or("◉") {
+                "✂" => "✂",
+                "●" => "●",
+                _ => "◉",
+            };
+            let turns = item["turns"].as_u64().unwrap_or(0) as usize;
+            let steps = item["steps"].as_u64().unwrap_or(0) as usize;
+            total_steps = total_steps.saturating_add(steps);
+            let ledger_tag = item["ledger_tag"].as_str().map(str::to_owned);
+            let active = item["active"].as_bool().unwrap_or(false);
+            let mut children = Vec::new();
+            if let Some(ch_arr) = item["children"].as_array() {
+                for ch in ch_arr {
+                    let kind = match ch["kind"].as_str().unwrap_or("") {
+                        "run_start" => {
+                            run_starts += 1;
+                            TimelineNodeKind::RunStart
+                        }
+                        "edit" => TimelineNodeKind::Edit,
+                        "exec_changed" => TimelineNodeKind::ExecChanged,
+                        "exec_ok" => TimelineNodeKind::ExecOk,
+                        "exec_fail" => TimelineNodeKind::ExecFail,
+                        "valid_pass" => TimelineNodeKind::ValidPass,
+                        "valid_fail" => TimelineNodeKind::ValidFail,
+                        "rollback" => TimelineNodeKind::Rollback,
+                        "merge" => TimelineNodeKind::Merge,
+                        _ => continue,
+                    };
+                    children.push(TimelineChildNode {
+                        kind,
+                        label: ch["label"].as_str().unwrap_or("").to_owned(),
+                        seq: ch["seq"].as_u64().map(|n| n as usize),
+                        target_seq: ch["target_seq"].as_u64().map(|n| n as usize),
+                        detail: ch["detail"].as_str().unwrap_or("").to_owned(),
+                        branches: Vec::new(),
+                    });
+                }
+            }
+            hydrated.push(TimelineEpoch {
+                epoch,
+                icon,
+                turns,
+                steps,
+                ledger_tag,
+                active,
+                children,
+            });
+        }
+        if !hydrated.iter().any(|e| e.active) {
+            if let Some(last) = hydrated.last_mut() {
+                last.active = true;
+            }
+        }
+        if let Some(active_ep) = hydrated.iter().find(|e| e.active) {
+            self.metrics.epoch = active_ep.epoch;
+            self.metrics.active_ledger = active_ep.ledger_tag.clone();
+        }
+        self.metrics.total_steps = total_steps;
+        self.run_counter = run_starts;
+        self.epochs = hydrated;
+        self.select_latest_timeline_if_unfocused();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_timeline_tool(
         &mut self,
         name: &str,
         target: &str,
-        status: &str,
+        raw_status: &str,
+        card_status: &str,
+        checkpoint_seq: Option<usize>,
+        workspace_changed: bool,
         event_seq: usize,
         duration_ms: u64,
     ) {
+        if let Some(seq) = checkpoint_seq {
+            if self.has_timeline_seq(seq) {
+                return;
+            }
+        }
         let Some(ep) = self.epochs.iter_mut().find(|e| e.active) else {
             return;
         };
         ep.steps += 1;
+        let seq_tag = checkpoint_seq.unwrap_or(event_seq);
         match name {
-            "edit" | "write" if status == "ok" => {
-                ep.edit_files_count += 1;
-                let label = if ep.edit_files_count == 1 {
-                    "✎ 1 file".to_owned()
-                } else {
-                    format!("✎ {} files", ep.edit_files_count)
-                };
-                if let Some(existing) = ep
-                    .children
-                    .iter_mut()
-                    .find(|n| n.kind == TimelineNodeKind::EditSummary)
-                {
-                    existing.label = label;
-                    existing.seq = Some(event_seq);
-                    existing.detail = format!("Latest edit: {target} (event #{event_seq})");
+            "edit" | "write" if raw_status == "ok" => {
+                let short = compact_path_label(target);
+                ep.children.push(TimelineChildNode {
+                    kind: TimelineNodeKind::Edit,
+                    label: format!("✎ {short}"),
+                    seq: checkpoint_seq,
+                    target_seq: None,
+                    detail: format!("Modified {target} (#{seq_tag}, {duration_ms}ms)"),
+                    branches: Vec::new(),
+                });
+            }
+            "exec" if checkpoint_seq.is_some() => {
+                let short_cmd: String = target.chars().take(20).collect();
+                if workspace_changed {
+                    ep.children.push(TimelineChildNode {
+                        kind: TimelineNodeKind::ExecChanged,
+                        label: format!("⚡ {short_cmd}"),
+                        seq: checkpoint_seq,
+                        target_seq: None,
+                        detail: format!(
+                            "exec `{target}` [changed files] ({duration_ms}ms, #{seq_tag})"
+                        ),
+                        branches: Vec::new(),
+                    });
+                } else if raw_status == "ok" {
+                    let base = format!("› {short_cmd}");
+                    let merged = if let Some(last) = ep.children.last_mut() {
+                        if last.kind == TimelineNodeKind::ExecOk {
+                            let prefix = format!("{base} ×");
+                            if last.label == base {
+                                last.label = format!("{base} ×2");
+                                last.seq = checkpoint_seq;
+                                last.detail = format!(
+                                    "exec `{target}` ×2 ok ({duration_ms}ms, #{seq_tag})"
+                                );
+                                true
+                            } else if let Some(rest) = last.label.strip_prefix(&prefix) {
+                                let n = rest.parse::<usize>().unwrap_or(2) + 1;
+                                last.label = format!("{base} ×{n}");
+                                last.seq = checkpoint_seq;
+                                last.detail = format!(
+                                    "exec `{target}` ×{n} ok ({duration_ms}ms, #{seq_tag})"
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !merged {
+                        ep.children.push(TimelineChildNode {
+                            kind: TimelineNodeKind::ExecOk,
+                            label: base,
+                            seq: checkpoint_seq,
+                            target_seq: None,
+                            detail: format!("exec `{target}` ok ({duration_ms}ms, #{seq_tag})"),
+                            branches: Vec::new(),
+                        });
+                    }
                 } else {
                     ep.children.push(TimelineChildNode {
-                        kind: TimelineNodeKind::EditSummary,
-                        label,
-                        seq: Some(event_seq),
+                        kind: TimelineNodeKind::ExecFail,
+                        label: format!("✗ {short_cmd}"),
+                        seq: checkpoint_seq,
                         target_seq: None,
-                        detail: format!("Modified {target} (event #{event_seq})"),
+                        detail: format!("exec `{target}` failed ({duration_ms}ms, #{seq_tag})"),
+                        branches: Vec::new(),
                     });
                 }
             }
             "validate" => {
-                let passed = status == "pass" || status == "ok";
+                let passed = card_status == "pass" || raw_status == "ok";
                 ep.children.push(TimelineChildNode {
                     kind: if passed {
                         TimelineNodeKind::ValidPass
@@ -778,25 +1025,28 @@ impl AppState {
                         TimelineNodeKind::ValidFail
                     },
                     label: format!("{} {target}", if passed { "✓" } else { "✗" }),
-                    seq: Some(event_seq),
+                    seq: checkpoint_seq,
                     target_seq: None,
                     detail: format!(
-                        "event_seq #{event_seq} · validate {target} {} ({duration_ms}ms)",
+                        "validate {target} {} ({duration_ms}ms, #{seq_tag})",
                         if passed { "PASS" } else { "FAIL" }
                     ),
+                    branches: Vec::new(),
                 });
             }
-            "rollback" if status == "ok" => {
+            "rollback" if raw_status == "ok" => {
                 ep.children.push(TimelineChildNode {
                     kind: TimelineNodeKind::Rollback,
                     label: "↺ rollback".to_owned(),
-                    seq: Some(event_seq),
+                    seq: checkpoint_seq,
                     target_seq: None,
-                    detail: format!("event_seq #{event_seq} · workspace rollback ({duration_ms}ms)"),
+                    detail: format!("workspace rollback ({duration_ms}ms, #{seq_tag})"),
+                    branches: Vec::new(),
                 });
             }
             _ => {}
         }
+        self.select_latest_timeline_if_unfocused();
     }
 
     pub fn insert_char(&mut self, c: char) {
@@ -891,6 +1141,16 @@ fn estimate_tokens(delta: &str) -> f64 {
     est.max(0.25)
 }
 
+fn compact_path_label(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        norm
+    } else {
+        format!("…/{}", parts[parts.len() - 1])
+    }
+}
+
 fn compact_cwd(cwd: &str) -> String {
     let norm = cwd.replace('\\', "/");
     let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
@@ -968,6 +1228,8 @@ mod tests {
         state.apply_wire(WireEvent::ToolCall {
             turn: 1,
             event_seq: 10,
+            checkpoint_seq: None,
+            workspace_changed: false,
             name: "read".to_owned(),
             arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
             status: "ok".to_owned(),
@@ -979,7 +1241,9 @@ mod tests {
         });
         state.apply_wire(WireEvent::ToolCall {
             turn: 1,
-            event_seq: 11,
+            event_seq: 12,
+            checkpoint_seq: Some(11),
+            workspace_changed: false,
             name: "validate".to_owned(),
             arguments: r#"{"check":"unit"}"#.to_owned(),
             status: "ok".to_owned(),
@@ -1002,6 +1266,84 @@ mod tests {
         assert!(all_pass);
         assert_eq!(state.epochs[0].steps, 2);
         assert_eq!(state.epochs[0].children.len(), 1);
+        assert_eq!(state.epochs[0].children[0].seq, Some(11));
+    }
+
+    #[test]
+    fn timeline_grows_across_edits_exec_and_attaches_branch_badges() {
+        let mut state = AppState::new();
+        state.apply_wire(WireEvent::UserCheckpoint {
+            run: 1,
+            checkpoint_seq: 1,
+            summary: "Fix parser".to_owned(),
+        });
+        state.apply_wire(WireEvent::ToolCall {
+            turn: 1,
+            event_seq: 4,
+            checkpoint_seq: Some(3),
+            workspace_changed: true,
+            name: "edit".to_owned(),
+            arguments: r#"{"path":"src/a.rs"}"#.to_owned(),
+            status: "ok".to_owned(),
+            delivery: None,
+            result_ref: None,
+            error_code: None,
+            response_bytes: 40,
+            duration_ms: 5,
+        });
+        state.apply_wire(WireEvent::ToolCall {
+            turn: 1,
+            event_seq: 6,
+            checkpoint_seq: Some(5),
+            workspace_changed: true,
+            name: "edit".to_owned(),
+            arguments: r#"{"path":"src/b.rs"}"#.to_owned(),
+            status: "ok".to_owned(),
+            delivery: None,
+            result_ref: None,
+            error_code: None,
+            response_bytes: 40,
+            duration_ms: 5,
+        });
+        state.apply_wire(WireEvent::ToolCall {
+            turn: 2,
+            event_seq: 8,
+            checkpoint_seq: Some(7),
+            workspace_changed: false,
+            name: "exec".to_owned(),
+            arguments: r#"{"command":"cargo test"}"#.to_owned(),
+            status: "ok".to_owned(),
+            delivery: None,
+            result_ref: Some("r1".to_owned()),
+            error_code: None,
+            response_bytes: 120,
+            duration_ms: 200,
+        });
+        state.apply_wire(WireEvent::ToolCall {
+            turn: 2,
+            event_seq: 10,
+            checkpoint_seq: Some(9),
+            workspace_changed: false,
+            name: "exec".to_owned(),
+            arguments: r#"{"command":"cargo test"}"#.to_owned(),
+            status: "ok".to_owned(),
+            delivery: None,
+            result_ref: Some("r2".to_owned()),
+            error_code: None,
+            response_bytes: 120,
+            duration_ms: 180,
+        });
+        state.apply_wire(WireEvent::TimelineAction {
+            action: "branch".to_owned(),
+            status: "ok".to_owned(),
+            detail: serde_json::json!({"session": "exp-from-5", "fork_event": 5}),
+        });
+        assert_eq!(state.epochs[0].children.len(), 4);
+        assert_eq!(state.epochs[0].children[1].seq, Some(3));
+        assert_eq!(state.epochs[0].children[2].seq, Some(5));
+        assert_eq!(state.epochs[0].children[2].branches, vec!["exp-from-5".to_owned()]);
+        assert_eq!(state.epochs[0].children[3].label, "› cargo test ×2");
+        assert_eq!(state.epochs[0].children[3].seq, Some(9));
     }
 
     #[test]

@@ -4,11 +4,12 @@ use super::handoff;
 use super::journal::atomic_write_durable;
 use super::rollback;
 use super::{inspect, Commands, Options, Session};
+use crate::budget::truncate_utf8_bytes;
 use crate::transport::{GatewayConfig, ResponsesClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -41,7 +42,11 @@ enum ServeCommand {
     Steer { text: String },
     Resume,
     Handoff { note: Option<String> },
-    Rollback { to_event: usize },
+    Rollback {
+        to_event: usize,
+        #[serde(default)]
+        dry_run: bool,
+    },
     Branch {
         from_event: usize,
         name: String,
@@ -62,7 +67,10 @@ enum LoopSignal {
     Correction,
     Resume,
     Handoff(Option<String>),
-    Rollback(usize),
+    Rollback {
+        to_event: usize,
+        dry_run: bool,
+    },
     Branch {
         from_event: usize,
         name: String,
@@ -117,6 +125,7 @@ fn remove_server_record_if_pid(root: &Path, pid: u32) {
 
 struct EventHub {
     session_ready: Option<String>,
+    timeline_snapshot: Option<String>,
     history: VecDeque<String>,
     clients: Vec<(u64, mpsc::Sender<String>)>,
     next_client_id: u64,
@@ -126,6 +135,7 @@ impl EventHub {
     fn new() -> Self {
         Self {
             session_ready: None,
+            timeline_snapshot: None,
             history: VecDeque::with_capacity(MAX_REPLAY_EVENTS),
             clients: Vec::new(),
             next_client_id: 1,
@@ -135,7 +145,13 @@ impl EventHub {
     fn push_line(&mut self, line: String) {
         if line.contains(r#""event":"session_ready""#) {
             self.session_ready = Some(line.clone());
-        } else {
+        } else if line.contains(r#""event":"timeline_snapshot""#) {
+            self.timeline_snapshot = Some(line.clone());
+        } else if !line.contains(r#""event":"text_delta""#)
+            && !line.contains(r#""event":"reasoning_delta""#)
+        {
+            // Keep transient streaming deltas out of the replay ring so they never
+            // evict structured timeline/tool events on detach + re-attach.
             if self.history.len() >= MAX_REPLAY_EVENTS {
                 self.history.pop_front();
             }
@@ -145,9 +161,12 @@ impl EventHub {
     }
 
     fn subscribe(&mut self) -> (Vec<String>, mpsc::Receiver<String>, u64) {
-        let mut replay = Vec::with_capacity(self.history.len() + 1);
+        let mut replay = Vec::with_capacity(self.history.len() + 2);
         if let Some(ready) = &self.session_ready {
             replay.push(ready.clone());
+        }
+        if let Some(snapshot) = &self.timeline_snapshot {
+            replay.push(snapshot.clone());
         }
         replay.extend(self.history.iter().cloned());
         let (tx, rx) = mpsc::channel();
@@ -241,6 +260,7 @@ pub fn serve_stdio(
         cfg.max_turns,
         cfg.rot_gc_pct,
     );
+    observer.emit_timeline_snapshot(project_timeline_epochs(&session));
 
     let (sender, input) = mpsc::channel();
     let inbox = session.input_inbox();
@@ -304,7 +324,9 @@ pub fn serve_stdio(
                 }
                 ServeCommand::Resume => LoopSignal::Resume,
                 ServeCommand::Handoff { note } => LoopSignal::Handoff(note),
-                ServeCommand::Rollback { to_event } => LoopSignal::Rollback(to_event),
+                ServeCommand::Rollback { to_event, dry_run } => {
+                    LoopSignal::Rollback { to_event, dry_run }
+                }
                 ServeCommand::Branch {
                     from_event,
                     name,
@@ -370,6 +392,7 @@ pub fn serve_daemon(
         cfg.max_turns,
         cfg.rot_gc_pct,
     );
+    observer.emit_timeline_snapshot(project_timeline_epochs(&session));
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind loopback daemon socket: {e}"))?;
@@ -568,7 +591,9 @@ fn handle_tcp_client(
             }
             ServeCommand::Resume => LoopSignal::Resume,
             ServeCommand::Handoff { note } => LoopSignal::Handoff(note),
-            ServeCommand::Rollback { to_event } => LoopSignal::Rollback(to_event),
+            ServeCommand::Rollback { to_event, dry_run } => {
+                LoopSignal::Rollback { to_event, dry_run }
+            }
             ServeCommand::Branch {
                 from_event,
                 name: bname,
@@ -676,22 +701,35 @@ fn run_session_loop(
                     observer.emit_timeline_action("handoff", "error", json!({"error": err}));
                 }
             },
-            LoopSignal::Rollback(to_event) => {
+            LoopSignal::Rollback { to_event, dry_run } => {
                 let run = session.checkpoint().map(|cp| cp.run.max(1)).unwrap_or(1);
-                let op = format!("{run}.0.rb{to_event}");
+                let op = if dry_run {
+                    format!("{run}.0.rb{to_event}.dry")
+                } else {
+                    format!("{run}.0.rb{to_event}")
+                };
+                let action = if dry_run { "rollback_preview" } else { "rollback" };
                 match rollback::run(
                     &session.ctx,
                     &mut session.journal,
                     run,
                     &op,
-                    &json!({"to_event": to_event}),
+                    &json!({"to_event": to_event, "dry_run": dry_run}),
                 ) {
-                    Ok(res) => {
+                    Ok(mut res) => {
                         let status = if res["status"] == "ok" { "ok" } else { "error" };
-                        observer.emit_timeline_action("rollback", status, res);
+                        if !dry_run && status == "ok" {
+                            if let Some(receipt) = session.journal.events.iter().rev().find(|e| {
+                                e.kind == "rollback_receipt"
+                                    && e.data["operation"].as_str() == Some(op.as_str())
+                            }) {
+                                res["receipt_seq"] = json!(receipt.seq);
+                            }
+                        }
+                        observer.emit_timeline_action(action, status, res);
                     }
                     Err(err) => {
-                        observer.emit_timeline_action("rollback", "error", json!({"error": err}));
+                        observer.emit_timeline_action(action, "error", json!({"error": err}));
                     }
                 }
             }
@@ -717,6 +755,227 @@ fn run_session_loop(
         }
     }
     Ok(())
+}
+
+fn compact_path_label(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        norm
+    } else {
+        format!("…/{}", parts[parts.len() - 1])
+    }
+}
+
+/// Projects durable causal checkpoints from `session.journal.events` into a TUI-ready
+/// epoch tree so cold starts and daemon re-attaches hydrate the full timeline.
+fn project_timeline_epochs(session: &Session) -> Value {
+    struct EpProj {
+        epoch: usize,
+        icon: &'static str,
+        turns: usize,
+        steps: usize,
+        ledger_tag: Option<String>,
+        active: bool,
+        children: Vec<Value>,
+    }
+
+    let mut epochs = vec![EpProj {
+        epoch: 0,
+        icon: "◉",
+        turns: 0,
+        steps: 0,
+        ledger_tag: None,
+        active: true,
+        children: Vec::new(),
+    }];
+    let mut exec_cmds: BTreeMap<String, String> = BTreeMap::new();
+    let mut run_idx = 0usize;
+
+    for e in &session.journal.events {
+        match e.kind.as_str() {
+            "model_request" => {
+                if let Some(ep) = epochs.last_mut() {
+                    ep.turns += 1;
+                }
+            }
+            "tool_result" => {
+                if let Some(ep) = epochs.last_mut() {
+                    ep.steps += 1;
+                }
+            }
+            "exec_intent" => {
+                if let Some(op) = e.data["operation"].as_str() {
+                    let cmd = e.data["command"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            e.data["argv"].as_array().map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                        })
+                        .unwrap_or_else(|| "exec".to_owned());
+                    let first = cmd.lines().next().unwrap_or(&cmd).trim();
+                    let (short, _) = truncate_utf8_bytes(first, 24);
+                    exec_cmds.insert(op.to_owned(), short.to_owned());
+                }
+            }
+            "user" => {
+                run_idx += 1;
+                let text = e.data["text"].as_str().unwrap_or("");
+                let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                let (short, _) = truncate_utf8_bytes(first, 20);
+                let label = if short.is_empty() {
+                    format!("▶ Run #{run_idx}")
+                } else {
+                    format!("▶ R{run_idx} {short}")
+                };
+                if let Some(ep) = epochs.last_mut() {
+                    ep.children.push(json!({
+                        "kind": "run_start",
+                        "label": label,
+                        "seq": e.seq,
+                        "target_seq": null,
+                        "detail": format!("Run #{run_idx} start checkpoint (#{})", e.seq),
+                    }));
+                }
+            }
+            "edit_receipt" if e.data["status"] == "ok" && e.data["tx_id"].is_null() => {
+                let path = e.data["source"]["path"].as_str().unwrap_or("file");
+                if let Some(ep) = epochs.last_mut() {
+                    ep.children.push(json!({
+                        "kind": "edit",
+                        "label": format!("✎ {}", compact_path_label(path)),
+                        "seq": e.seq,
+                        "target_seq": null,
+                        "detail": format!("Edit {path} (#{})", e.seq),
+                    }));
+                }
+            }
+            "changeset_receipt" if e.data["status"] == "ok" => {
+                let files: Vec<&str> = e.data["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f["source"]["path"].as_str())
+                    .collect();
+                let label = if files.len() == 1 {
+                    format!("✎ {}", compact_path_label(files[0]))
+                } else {
+                    format!("✎ {} files", files.len())
+                };
+                let detail = if files.is_empty() {
+                    format!("Changeset (#{})", e.seq)
+                } else {
+                    format!("Changeset: {} (#{})", files.join(", "), e.seq)
+                };
+                if let Some(ep) = epochs.last_mut() {
+                    ep.children.push(json!({
+                        "kind": "edit",
+                        "label": label,
+                        "seq": e.seq,
+                        "target_seq": null,
+                        "detail": detail,
+                    }));
+                }
+            }
+            "exec_receipt" => {
+                let op = e.data["operation"].as_str().unwrap_or("");
+                let cmd = exec_cmds.get(op).map(String::as_str).unwrap_or("exec");
+                let changed = matches!(
+                    (e.data["before_workspace_revision"].as_str(), e.data["workspace_revision"].as_str()),
+                    (Some(b), Some(a)) if b != a
+                );
+                let ok = e.data["exit_code"].as_i64() == Some(0);
+                let (kind, glyph) = if changed {
+                    ("exec_changed", "⚡")
+                } else if ok {
+                    ("exec_ok", "›")
+                } else {
+                    ("exec_fail", "✗")
+                };
+                let exit_str = e.data["exit_code"]
+                    .as_i64()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "timeout".to_owned());
+                if let Some(ep) = epochs.last_mut() {
+                    ep.children.push(json!({
+                        "kind": kind,
+                        "label": format!("{glyph} {cmd}"),
+                        "seq": e.seq,
+                        "target_seq": null,
+                        "detail": format!("exec `{cmd}` exit={exit_str}{} (#{})", if changed { " [changed files]" } else { "" }, e.seq),
+                    }));
+                }
+            }
+            "validation_receipt" => {
+                let check = e.data["check"].as_str().unwrap_or("check");
+                let passed = e.data["passed"] == true;
+                if let Some(ep) = epochs.last_mut() {
+                    ep.children.push(json!({
+                        "kind": if passed { "valid_pass" } else { "valid_fail" },
+                        "label": format!("{} {check}", if passed { "✓" } else { "✗" }),
+                        "seq": e.seq,
+                        "target_seq": null,
+                        "detail": format!("validate {check} {} (#{})", if passed { "PASS" } else { "FAIL" }, e.seq),
+                    }));
+                }
+            }
+            "rollback_receipt" => {
+                let target = e.data["checkpoint_event"].as_u64();
+                if let Some(ep) = epochs.last_mut() {
+                    ep.children.push(json!({
+                        "kind": "rollback",
+                        "label": "↺ rollback",
+                        "seq": e.seq,
+                        "target_seq": target,
+                        "detail": format!("Restored workspace to #{} (#{})", target.unwrap_or(0), e.seq),
+                    }));
+                }
+            }
+            "handoff" => {
+                if let Some(prev) = epochs.last_mut() {
+                    prev.active = false;
+                    if prev.icon == "◉" {
+                        prev.icon = "●";
+                    }
+                }
+                let epoch = e.data["epoch"].as_u64().unwrap_or(epochs.len() as u64) as usize;
+                let ledger_entries = e.data["ledger_entries"].as_u64().unwrap_or(0);
+                let ledger_tag = (ledger_entries > 0).then(|| format!("L{ledger_entries}"));
+                epochs.push(EpProj {
+                    epoch,
+                    icon: "✂",
+                    turns: 0,
+                    steps: 0,
+                    ledger_tag,
+                    active: true,
+                    children: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Value::Array(
+        epochs
+            .into_iter()
+            .map(|ep| {
+                json!({
+                    "epoch": ep.epoch,
+                    "icon": ep.icon,
+                    "turns": ep.turns,
+                    "steps": ep.steps,
+                    "ledger_tag": ep.ledger_tag,
+                    "active": ep.active,
+                    "children": ep.children,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn run_observed_turn(
@@ -1145,9 +1404,32 @@ mod tests {
         hub.push_line(r#"{"event":"session_ready","session":"work"}"#.to_owned());
         hub.push_line(r#"{"event":"turn_start","turn":1}"#.to_owned());
         hub.push_line(r#"{"event":"text_delta","delta":"hi"}"#.to_owned());
+        hub.push_line(r#"{"event":"reasoning_delta","delta":"thinking"}"#.to_owned());
+        hub.push_line(r#"{"event":"tool_call","name":"edit"}"#.to_owned());
         let (replay, _rx, _id) = hub.subscribe();
+        // Streaming deltas are transient and must never occupy the replay ring.
         assert_eq!(replay.len(), 3);
         assert!(replay[0].contains("session_ready"));
-        assert!(replay[2].contains("text_delta"));
+        assert!(replay[1].contains("turn_start"));
+        assert!(replay[2].contains("tool_call"));
+    }
+
+    #[test]
+    fn event_hub_replays_the_latest_timeline_snapshot_once() {
+        let mut hub = EventHub::new();
+        hub.push_line(r#"{"event":"session_ready","session":"work"}"#.to_owned());
+        hub.push_line(r#"{"event":"timeline_snapshot","epochs":[]}"#.to_owned());
+        hub.push_line(r#"{"event":"turn_start","turn":1}"#.to_owned());
+        hub.push_line(r#"{"event":"timeline_snapshot","epochs":[{"id":2}]}"#.to_owned());
+        let (replay, _rx, _id) = hub.subscribe();
+        let snapshots = replay
+            .iter()
+            .filter(|l| l.contains("timeline_snapshot"))
+            .count();
+        assert_eq!(snapshots, 1, "only the newest snapshot is replayed");
+        assert_eq!(replay.len(), 3);
+        assert!(replay[0].contains("session_ready"));
+        assert!(replay[1].contains(r#""id":2"#), "replay carries the newest snapshot");
+        assert!(replay[2].contains("turn_start"));
     }
 }

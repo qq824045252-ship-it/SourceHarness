@@ -255,6 +255,7 @@ fn handle_key(
             state.toggle_sidebar();
         }
         state.focus = if state.focus == FocusPane::Timeline {
+            state.pending_rollback = None;
             FocusPane::Input
         } else {
             FocusPane::Timeline
@@ -286,14 +287,29 @@ fn handle_key(
 
     if state.focus == FocusPane::Timeline {
         match key.code {
-            KeyCode::Esc => state.focus = FocusPane::Input,
+            KeyCode::Esc => {
+                if state.pending_rollback.is_some() {
+                    state.pending_rollback = None;
+                } else {
+                    state.focus = FocusPane::Input;
+                }
+            }
             KeyCode::Up => state.move_timeline_selection(-1),
             KeyCode::Down => state.move_timeline_selection(1),
             KeyCode::Char('r') => {
                 if let Some((_, node)) = state.selected_timeline_node() {
                     if let Some(target) = node.target_seq.or(node.seq) {
-                        if let Err(err) = backend.send_rollback(target) {
-                            state.push_system(format!("✗ rollback failed: {err}"));
+                        let confirmed = state
+                            .pending_rollback
+                            .as_ref()
+                            .is_some_and(|p| p.to_event == target);
+                        if confirmed {
+                            state.pending_rollback = None;
+                            if let Err(err) = backend.send_rollback(target) {
+                                state.push_system(format!("✗ rollback failed: {err}"));
+                            }
+                        } else if let Err(err) = backend.send_rollback_preview(target) {
+                            state.push_system(format!("✗ rollback preview failed: {err}"));
                         }
                     }
                 }
