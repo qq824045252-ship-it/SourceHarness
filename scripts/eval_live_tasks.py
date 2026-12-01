@@ -24,7 +24,7 @@ import os
 import shutil
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -331,7 +331,7 @@ def run_task(task, exe, out_dir, base_url, model):
 
     events = read_events(log)
     tools = [e.get("name") for e in events if e.get("event") == "tool_call"]
-    return {"id": tid, "failures": failures, "tools": tools,
+    return {"id": tid, "family": task.get("family", "curated"), "failures": failures, "tools": tools,
             "timeline": timeline["kinds"] if not err else None, "transcript": transcript}
 
 
@@ -345,6 +345,9 @@ def main():
                                                       "openkodo/deepseek-v4.1-flash-1017"))
     ap.add_argument("--filter", default="")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--corpus", type=Path, default=None,
+                    help="JSONL task corpus; defaults to the built-in curated set")
+    ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
 
     exe = str(Path(args.exe).resolve())
@@ -353,23 +356,46 @@ def main():
     if not Path(exe).exists():
         sys.exit(f"binary not found: {exe}")
 
-    selected = [t for t in TASKS if not args.filter or args.filter in t["id"]]
+    if args.corpus:
+        pool = [json.loads(line) for line in
+                args.corpus.read_text(encoding="utf-8").splitlines() if line.strip()]
+    else:
+        pool = TASKS
+    selected = [t for t in pool if not args.filter or args.filter in t["id"]]
+    if args.limit:
+        selected = selected[:args.limit]
     args.out.mkdir(parents=True, exist_ok=True)
     results = []
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(run_task, t, exe, args.out, args.base_url, args.model)
-                   for t in selected]
-        for fut in futures:
-            results.append(fut.result())
+    stream = (args.out / "results.jsonl").open("w", encoding="utf-8", newline="\n")
+    try:
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futures = [pool.submit(run_task, t, exe, args.out, args.base_url, args.model)
+                       for t in selected]
+            for fut in as_completed(futures):
+                result = fut.result()
+                results.append(result)
+                stream.write(json.dumps(result) + "\n")
+                stream.flush()
+                mark = "ok" if not result["failures"] else "FAIL"
+                print(f"[{len(results):4d}/{len(selected)}] {mark:4s} {result['id']}", flush=True)
+    finally:
+        stream.close()
 
     failed = [r for r in results if r["failures"]]
-    for r in results:
-        mark = "FAIL" if r["failures"] else "ok  "
+    for r in failed:
         tools = " ".join(r["tools"]) if r["tools"] else "-"
-        print(f"{mark} {r['id']:22s} tools=[{tools}]")
+        print(f"FAIL {r['id']:22s} tools=[{tools}]")
         for f in r["failures"][:3]:
             print(f"       {f}")
+    fams = {}
+    for r in results:
+        row = fams.setdefault(r["family"], [0, 0])
+        row[0] += 1
+        if r["failures"]:
+            row[1] += 1
     print(f"\n{len(results) - len(failed)}/{len(results)} live tasks passed")
+    for name, (total, bad) in sorted(fams.items()):
+        print(f"  {name:16s} {total - bad:5d}/{total:<5d}")
     (args.out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     sys.exit(1 if failed else 0)
 
