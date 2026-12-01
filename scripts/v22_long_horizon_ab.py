@@ -370,7 +370,7 @@ def main() -> int:
     ap.add_argument("--context-window", type=int, default=12000, help="Context window for Arm B")
     ap.add_argument("--max-turns", type=int, default=45)
     ap.add_argument("--base-url", default="http://127.0.0.1:3425/v1")
-    ap.add_argument("--model", default="auto/deepseek-v4.1-flash-1017")
+    ap.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     ap.add_argument("--key", default="loopback-benchmark")
     ap.add_argument("--timeout", type=int, default=300)
     args = ap.parse_args()

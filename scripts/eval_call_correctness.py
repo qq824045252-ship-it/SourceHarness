@@ -57,7 +57,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--model", default="auto/deepseek-v4.1-flash-1017")
+    parser.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     root = args.out / "workspace"

@@ -56,7 +56,7 @@ impl GatewayConfig {
         Self {
             base_url: env_or("OPENAI_BASE_URL", "http://127.0.0.1:3425/v1"),
             api_key: env_or("OPENAI_API_KEY", "magpie"),
-            model: env_or("OPENAI_MODEL", "auto/deepseek-v4.1-flash-1017"),
+            model: env_or("OPENAI_MODEL", "openkodo/deepseek-v4.1-flash-1017"),
             reasoning_effort: Some(env_or("OPENAI_REASONING_EFFORT", "low")),
             max_turns: 50,
             timeout_secs: 120,

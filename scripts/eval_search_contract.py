@@ -230,7 +230,7 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--model", default="auto/deepseek-v4.1-flash-1017")
+    parser.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     parser.add_argument("--effort", default="low")
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--include-samples", action="store_true")

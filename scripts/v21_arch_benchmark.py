@@ -9,7 +9,7 @@ Usage:
 
   # Full Track L (100 live LLM cases):
   python -B scripts/v21_arch_benchmark.py --exe target/debug/source_harness.exe --track live --workers 8 \
-      --base-url http://127.0.0.1:3425/v1 --model auto/deepseek-v4.1-flash-1017 --out ./tmp-v21-arch
+      --base-url http://127.0.0.1:3425/v1 --model openkodo/deepseek-v4.1-flash-1017 --out ./tmp-v21-arch
 """
 
 import argparse
@@ -743,7 +743,7 @@ def main() -> int:
     ap.add_argument("--smoke", action="store_true", help="Run 1 variant per shape (10 per track)")
     ap.add_argument("--filter", default="", help="Only run cases whose case_id contains this substring")
     ap.add_argument("--base-url", default="http://127.0.0.1:3425/v1")
-    ap.add_argument("--model", default="auto/deepseek-v4.1-flash-1017")
+    ap.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     ap.add_argument("--key", default="loopback-benchmark")
     ap.add_argument("--timeout", type=int, default=180)
     args = ap.parse_args()

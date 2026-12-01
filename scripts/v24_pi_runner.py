@@ -292,7 +292,7 @@ def main() -> int:
     ap.add_argument("--per-shape", type=int, default=0)
     ap.add_argument("--filter", default="")
     ap.add_argument("--smoke", action="store_true")
-    ap.add_argument("--model", default="auto/deepseek-v4.1-flash-1017")
+    ap.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     ap.add_argument("--provider", default="magpie")
     ap.add_argument("--effort", default="low")
     ap.add_argument("--thinking", default="low")

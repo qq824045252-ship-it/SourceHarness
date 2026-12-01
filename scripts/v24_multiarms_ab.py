@@ -291,7 +291,7 @@ def main() -> int:
     parser.add_argument("--exe-v23", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--workers", type=int, default=50)
-    parser.add_argument("--model", default="auto/deepseek-v4.1-flash-1017")
+    parser.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     parser.add_argument("--base-url", default="http://127.0.0.1:3425/v1")
     parser.add_argument("--key", default="loopback-benchmark")
     parser.add_argument("--timeout", type=int, default=300)

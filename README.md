@@ -24,7 +24,7 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
 ```powershell
 $env:OPENAI_BASE_URL = "http://127.0.0.1:3425/v1"
 $env:OPENAI_API_KEY  = "magpie"
-$env:OPENAI_MODEL    = "auto/deepseek-v4.1-flash-1017"
+$env:OPENAI_MODEL    = "openkodo/deepseek-v4.1-flash-1017"
 ```
 
 ## CLI Subcommands
