@@ -24,7 +24,7 @@ pub(super) fn definitions() -> Vec<Value> {
         definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\"), search text with pattern (optional regex=true) in a file, directory, or result_ref, batch up to 8 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"history":{"type":"boolean"},"start_line":line,"end_line":line,"start_byte":byte,"end_byte":byte}), &[]),
-        definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once.",
+        definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
             json!({"path":text,
                 "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
                 "files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":text,
@@ -302,6 +302,15 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                     }
                 }
                 if result["output_complete"] == false { text.push_str("\nCapture limit reached."); }
+            }
+            let changed: Vec<&str> = result["changed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !changed.is_empty() {
+                let _ = write!(text, "\nWorkspace changed: {}.", changed.join(", "));
             }
             text
         }

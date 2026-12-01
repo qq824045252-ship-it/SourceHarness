@@ -28,50 +28,82 @@ costs one slot and text survives. Fixed in `065384f`.
 children: []`) that the following history immediately superseded. Now emitted
 only when the journal is non-empty. Fixed in `065384f`.
 
-## Open defect: silent corruption behind a confident answer
+## Silent corruption behind a confident answer (fixed)
 
-This is the one worth acting on.
+**My first attribution of this was wrong, and the guard I proposed would not
+have caught it.** The trace shows what actually happened.
 
-In the 1000-task live run two multi-file tasks failed, and the failures were not
-wrong edits. In both, a long exec-heavy trajectory (9 and 16 tool calls) piped a
-byte dump into the very file being inspected, so `b.txt` became a hex dump of
-itself. The agent then reported success and claimed the file had *always* been a
-hex dump, citing the corrupted content as evidence:
+The destructive write is the *first* command of the run, not the end of a long
+exec-heavy sequence:
+
+```
+[11] exec_intent argv=["xxd", "a.txt", "b.txt"]
+[13] exec_receipt exit=0 changed=True
+[14] tool_result  exec status=ok  preview=""  total_bytes=0
+```
+
+`xxd`'s second positional argument is an *output* file, so `xxd a.txt b.txt`
+wrote a hex dump of `a.txt` over `b.txt` and printed nothing. There is no shell
+redirect and the file read is not the file written, so "refuse a redirect onto a
+file being read" would have matched neither condition. Sequence length was a
+consequence of the confusion, not its cause: `LV-MULTI-0048` hit the same
+first-exec overwrite (`exec_changed`) and passed, because it called `rollback`
+and recovered. Across all 70 multi-file runs only 3 ever produced
+`exec_changed`, and all 3 did so on the first exec.
+
+The real defect is that the overwrite was silent. The workspace moved from
+revision `f902…` to `5163…`, the receipt knew it, and the model was told
+nothing: empty stdout, empty stderr, `Exit 0.`. It then read `b.txt`, saw a hex
+dump, had no record of having created it, and rationalised it as the file's
+original content:
 
 > `b.txt` is *not* plain text — it's a 60-byte hex-dump line of a file
 > containing `tag=v59\n`
 
-So: the workspace is destroyed, the event tree shows a reassuring `exec_changed`,
-and the answer invents a rationale. Nothing in the replay or the timeline
-distinguishes this from a normal edit.
+It then "helpfully" edited both the hex and the ASCII column. Silent corruption,
+plus a fabricated explanation, plus a reassuring `exec_changed` in the tree.
 
-Rate: 2 in 170 targeted attempts, about 1% (95% CI roughly 0.1–4.3%). A
-concentrated 100-task rerun of that exact family produced 0 failures and used at
-most 7 calls per run, so the trigger is a rare degenerate trajectory rather than
-the task shape.
+Fixed by telling the model what it changed. When the before and after workspace
+revisions differ, `exec` now returns the changed paths and the presented result
+ends with `Workspace changed: b.txt.` The manifest diff already existed for the
+`read(history=true)` view; it is now one helper (`tools::changed_paths`) used by
+both, and the receipt carries the list, so the fact also lands in the journal.
 
-A guard belongs in the tool layer: an exec whose stdout redirects onto a file it
-also reads should be refused, or at least surfaced in the event tree. More test
-cases cannot pin a 1% trajectory, which is why this is filed as a defect rather
-than a coverage gap.
+Because a model that knows it wrote the file recovers the way `LV-MULTI-0048`
+did, this addresses the failure at its cause rather than blocking commands.
+
+Rate: 2 of 170 targeted attempts, about 1%. A 100-task rerun of the same family
+did not reproduce it, which is why a behavioural fix and a deterministic
+regression case were the right shape, not more live cases.
 
 ## Behaviour worth knowing, not a bug
 
-**The model routes around `edit`.** On CRLF files and large files it often
-rewrites through `exec` + Python instead. Results were byte-correct in every
-case observed, but that path skips `edit`'s guarantees: anchor uniqueness,
-atomic changesets, automatic line-ending preservation. If edits are meant to go
-through `edit`, that needs an instruction or a guard; the test suite can only
-see the result and it looked fine.
+**The model routes around `edit` more than it looks.** In the CRLF family,
+25 of 40 runs (62.5%) changed the file through `exec` and only 15 used `edit`.
+Results were byte-correct in every case, but that path skips `edit`'s
+guarantees: anchor uniqueness, atomic changesets, line-ending preservation.
+
+The likely cause is that nothing told the model `edit` was safe for CRLF, so it
+reached for Python to be sure. `edit`'s description now states that existing
+line endings are preserved. Whether that halves the bypass rate is an open
+question; it is cheap to observe on the next run and needs no guard.
 
 ## Structural debt
 
 **`src/` is 12,139 lines against an AGENTS.md target under 3,500.** Pre-existing,
 not introduced here; this patch added about 340. `handoff.rs` alone is 1,823.
 
-**`--checks` requires an absolute path** to the validation executable, and
-rejects a bare `python`. Nothing documents it; the error appears only at run
-time. Tests now substitute an absolute interpreter.
+**`--checks` requires an absolute path, and that is deliberate.**
+`validation.rs` canonicalises the program and refuses to run anything inside the
+workspace, so an agent cannot drop `./python.exe` into the workspace and hijack
+the check. This is a security boundary, not debt. It needs a line of
+documentation, not relaxation; tests substitute an absolute interpreter.
+
+**Line counts** are `src/` 12,247, `src/` + `tests/` 13,762, all Rust including
+`tui/` 15,304. The AGENTS.md target of under 3,500 was written before
+handoff/orchestrate/mini_shell/serve existed, so either the target means "kernel
+modules" and should say so, or it is stale. Splitting code to satisfy a stale
+number would be the wrong trade.
 
 ## My own mistakes
 
@@ -99,3 +131,12 @@ re-run for an hour to have an artifact worth committing.
 pushed it. Corrected with `git rm --cached`, `.gitignore` entries for
 `reports/*/ws/` and `reports/*/logs/`, an amend and a `--force-with-lease`
 push. The stray commit is unreachable and will be collected.
+
+**I diagnosed the corruption from its shape instead of reading the trace.** I
+described a long exec sequence piping a dump into a file, and proposed blocking
+stdout redirects onto a file being read. The trace shows a single `xxd a.txt
+b.txt`: first command of the run, no redirect, different file read than written.
+The guard would have blocked nothing while adding a fragile static check, and
+the length I attributed causality to was downstream of the failure. The evidence
+was in the logs the whole time; pattern-matching a plausible story replaced
+reading it.

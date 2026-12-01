@@ -234,6 +234,34 @@ pub(super) fn workspace_revision(ctx: &WorkspaceContext, path: &str) -> Option<V
     file_bytes(&file, ctx.config().max_file_bytes).ok().map(|b| json!(b.as_deref().map(revision)))
 }
 
+/// Paths whose content differs between two stored workspace manifests.
+///
+/// Capped for display; callers treat an empty list as "nothing changed".
+pub(super) fn changed_paths(journal: &Journal, before: &str, after: &str) -> Vec<String> {
+    if before == after {
+        return Vec::new();
+    }
+    let load = |hash: &str| {
+        journal
+            .get(hash)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+    };
+    let (Some(before_map), Some(after_map)) = (load(before), load(after)) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = before_map
+        .keys()
+        .chain(after_map.keys())
+        .filter(|path| before_map.get(*path) != after_map.get(*path))
+        .cloned()
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths.truncate(6);
+    paths
+}
+
 fn detect_eol(text: &str) -> &'static str {
     let lf = text.bytes().filter(|&b| b == b'\n').count();
     if lf == 0 { return "none"; }
@@ -627,13 +655,9 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
                 }
                 "exec_receipt" => {
                     let ch = match (e.data["before_workspace_revision"].as_str(), e.data["workspace_revision"].as_str()) {
-                        (Some(bh), Some(ah)) if bh != ah => {
-                            let load = |h| journal.get(h).and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).map_err(|err| err.to_string()));
-                            if let (Ok(bm), Ok(am)) = (load(bh), load(ah)) {
-                                let mut p: Vec<&str> = bm.keys().chain(am.keys()).filter(|k| bm.get(*k) != am.get(*k)).map(String::as_str).collect();
-                                p.sort_unstable(); p.dedup(); p.truncate(6);
-                                if p.is_empty() { String::new() } else { format!(" changed={p:?}") }
-                            } else { String::new() }
+                        (Some(bh), Some(ah)) => {
+                            let paths = changed_paths(journal, bh, ah);
+                            if paths.is_empty() { String::new() } else { format!(" changed={paths:?}") }
                         }
                         _ => String::new(),
                     };

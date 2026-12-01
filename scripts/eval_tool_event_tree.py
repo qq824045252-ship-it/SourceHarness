@@ -28,8 +28,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-def make_handler(script):
-    """One scripted gateway per task, so parallel workers never share state."""
+def make_handler(script, capture_path=None):
+    """One scripted gateway per task, so parallel workers never share state.
+
+    When ``capture_path`` is given, every request body is appended to it so a
+    task can assert on the text the model actually received.
+    """
     state = {"idx": 0}
 
     class Handler(BaseHTTPRequestHandler):
@@ -38,7 +42,10 @@ def make_handler(script):
 
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
-            self.rfile.read(n)
+            raw = self.rfile.read(n)
+            if capture_path is not None:
+                with open(capture_path, "ab") as fh:
+                    fh.write(raw + b"\n")
             i = state["idx"]
             state["idx"] += 1
             if i < len(script):
@@ -130,7 +137,11 @@ def run_task(task, exe, out_dir, verify_timeline):
         path.write_text(content, encoding="utf-8", newline="")
 
     script = substitute_script(task["script"])
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(script))
+    capture = out_dir / "requests" / f"{tid}.jsonl"
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    if capture.exists():
+        capture.unlink()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(script, capture))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     gateway = f"http://127.0.0.1:{server.server_address[1]}/v1"
     env = dict(os.environ, OPENAI_BASE_URL=gateway, OPENAI_API_KEY="corpus", OPENAI_MODEL="mock")
@@ -180,6 +191,14 @@ def run_task(task, exe, out_dir, verify_timeline):
             actual = path.read_text(encoding="utf-8", newline="")
             if actual != content:
                 failures.append(f"file {name} = {actual!r}, expected {content!r}")
+
+    seen = capture.read_text(encoding="utf-8", errors="replace") if capture.exists() else ""
+    for needle in task["expect"].get("result_contains", []):
+        if needle not in seen:
+            failures.append(f"model never received {needle!r}")
+    for needle in task["expect"].get("result_not_contains", []):
+        if needle in seen:
+            failures.append(f"model unexpectedly received {needle!r}")
 
     if verify_timeline:
         timeline, err = read_timeline(exe, root, "s", env)

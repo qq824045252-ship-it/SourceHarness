@@ -1,6 +1,6 @@
 use super::journal::Journal;
 use super::output;
-use super::tools::{parse, rejected, Reply};
+use super::tools::{changed_paths, parse, rejected, Reply};
 use super::validation::save_workspace;
 use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
@@ -86,11 +86,15 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     let (preview, clipped) = output::build_preview(&text, code, timed_out, tool_family);
     let folded = clipped || !complete;
     let workspace_revision = save_workspace(ctx, journal)?;
+    // The model must be told when a command it believed was read-only wrote to
+    // the workspace, otherwise a silent overwrite looks like the file's content.
+    let changed = changed_paths(journal, &before_workspace_revision, &workspace_revision);
     let artifact = journal.artifact(run, json!({"kind": "exec", "operation": operation}), text.as_bytes())?;
     let mut receipt = json!({
         "status": if code == Some(0) { "ok" } else { "error" }, "operation": operation,
         "backend": outcome.backend,
         "before_workspace_revision": before_workspace_revision, "workspace_revision": workspace_revision,
+        "changed": changed,
         "exit_code": code, "timed_out": timed_out,
         "streams": {"stdout": journal.put(&out)?, "stderr": journal.put(&err)?},
         "preview": preview, "output_complete": complete, "result_ref": artifact.result_ref,

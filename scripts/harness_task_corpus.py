@@ -47,7 +47,7 @@ def call(name, expect, workspace_changed=False, checkpoint=True):
 
 
 def task(tid, group, tool, title, seed, script, calls, timeline, *, checks=None,
-         files=None, note=""):
+         files=None, note="", result_contains=(), result_not_contains=()):
     return {
         "id": tid,
         "group": group,
@@ -63,6 +63,8 @@ def task(tid, group, tool, title, seed, script, calls, timeline, *, checks=None,
             "epochs": 1,
             "user_checkpoints": 1,
             "files": files or {},
+            "result_contains": list(result_contains),
+            "result_not_contains": list(result_not_contains),
         },
     }
 
@@ -533,7 +535,7 @@ def chains():
          ["run_start", "exec_fail"],
          [call("exec", err("EXEC_FAILED")), call("read", OK, checkpoint=False)]),
     ]
-    for i in range(90):
+    for i in range(85):
         steps, timeline, calls = plans[i % len(plans)]
         script = [{"name": n, "args": a} for n, a in steps]
         out.append(task(
@@ -543,6 +545,54 @@ def chains():
             script, calls, timeline,
             note="Chained calls must keep their order and their own node kinds.",
         ))
+    return out
+
+
+def tool_feedback():
+    """An exec that writes without being asked must say so in its result.
+
+    The model cannot tell a silent overwrite from the file's real content: in
+    the live run it dumped a.txt onto b.txt with ``xxd a.txt b.txt``, then
+    treated the dump as b.txt's original bytes. The result text is therefore
+    asserted, not just the workspace revision.
+    """
+    out = []
+    for i in range(3):
+        out.append(task(
+            f"FEEDBACK-WRITE-{i:03d}", "tool_feedback", "exec",
+            f"exec rewrites b.txt while only a.txt was read ({i})",
+            {"a.txt": f"alpha {i}\n"},
+            [{"name": "exec", "args": {"argv": [PYTHON, "-c",
+                "import pathlib;pathlib.Path('b.txt').write_bytes("
+                "pathlib.Path('a.txt').read_bytes())"]}}],
+            [call("exec", OK, workspace_changed=True)],
+            ["run_start", "exec_changed"],
+            files={"a.txt": f"alpha {i}\n", "b.txt": f"alpha {i}\n"},
+            result_contains=["Workspace changed: b.txt"],
+            note="Without the line, the overwrite reads as the file's real content.",
+        ))
+    out.append(task(
+        "FEEDBACK-CREATE-000", "tool_feedback", "exec",
+        "exec creating a file names that file in the result",
+        {"seed.txt": "seed\n"},
+        [{"name": "exec", "args": {"argv": [PYTHON, "-c",
+            "import pathlib;pathlib.Path('generated.txt').write_bytes(b'x\\n')"]}}],
+        [call("exec", OK, workspace_changed=True)],
+        ["run_start", "exec_changed"],
+        files={"seed.txt": "seed\n", "generated.txt": "x\n"},
+        result_contains=["Workspace changed: generated.txt"],
+    ))
+    out.append(task(
+        "FEEDBACK-QUIET-000", "tool_feedback", "exec",
+        "a read-only exec must not claim a workspace change",
+        {"a.txt": "alpha\n"},
+        [{"name": "exec", "args": {"argv": py("print(open('a.txt').read())")}}],
+        [call("exec", OK, workspace_changed=False)],
+        ["run_start", "exec_ok"],
+        files={"a.txt": "alpha\n"},
+        result_not_contains=["Workspace changed"],
+        note="A false positive would teach the model to distrust the line.",
+    ))
     return out
 
 
@@ -589,7 +639,8 @@ GROUPS = [
     ("write", write_group, 60),
     ("validate", validate_group, 50),
     ("rollback", rollback_group, 50),
-    ("chains", chains, 90),
+    ("chains", chains, 85),
+    ("tool_feedback", tool_feedback, 5),
     ("protocol_events", protocol_events, 80),
 ]
 
