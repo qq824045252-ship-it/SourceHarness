@@ -236,7 +236,8 @@ pub(super) fn workspace_revision(ctx: &WorkspaceContext, path: &str) -> Option<V
 
 /// Paths whose content differs between two stored workspace manifests.
 ///
-/// Capped for display; callers treat an empty list as "nothing changed".
+/// Returns every path; callers decide how much to show so an overflow can be
+/// reported rather than silently cut.
 pub(super) fn changed_paths(journal: &Journal, before: &str, after: &str) -> Vec<String> {
     if before == after {
         return Vec::new();
@@ -258,7 +259,6 @@ pub(super) fn changed_paths(journal: &Journal, before: &str, after: &str) -> Vec
         .collect();
     paths.sort_unstable();
     paths.dedup();
-    paths.truncate(6);
     paths
 }
 
@@ -656,7 +656,8 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
                 "exec_receipt" => {
                     let ch = match (e.data["before_workspace_revision"].as_str(), e.data["workspace_revision"].as_str()) {
                         (Some(bh), Some(ah)) => {
-                            let paths = changed_paths(journal, bh, ah);
+                            let mut paths = changed_paths(journal, bh, ah);
+                            paths.truncate(6);
                             if paths.is_empty() { String::new() } else { format!(" changed={paths:?}") }
                         }
                         _ => String::new(),

@@ -84,9 +84,23 @@ Results were byte-correct in every case, but that path skips `edit`'s
 guarantees: anchor uniqueness, atomic changesets, line-ending preservation.
 
 The likely cause is that nothing told the model `edit` was safe for CRLF, so it
-reached for Python to be sure. `edit`'s description now states that existing
-line endings are preserved. Whether that halves the bypass rate is an open
-question; it is cheap to observe on the next run and needs no guard.
+reached for Python to be sure. `edit`'s description now says existing line
+endings are preserved.
+
+That one sentence is the whole fix, and it is measured rather than assumed. The
+CRLF family was rerun three times, 40 tasks each, varying only what was
+deployed:
+
+| deployed | used edit | exec_changed | bypass |
+|---|---:|---:|---:|
+| neither change | 15 | 25 | 62.5% |
+| exec feedback only | 12 | 28 | 70.0% |
+| description + feedback | 40 | 0 | 0.0% |
+
+So the description accounts for all of it, and the exec feedback — which
+addresses a different failure — has no measurable effect on tool choice. The
+middle row is why the split run was worth 3 minutes: without it the obvious
+claim, that both changes helped, would have been wrong.
 
 ## Structural debt
 

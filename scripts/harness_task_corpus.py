@@ -535,7 +535,7 @@ def chains():
          ["run_start", "exec_fail"],
          [call("exec", err("EXEC_FAILED")), call("read", OK, checkpoint=False)]),
     ]
-    for i in range(85):
+    for i in range(84):
         steps, timeline, calls = plans[i % len(plans)]
         script = [{"name": n, "args": a} for n, a in steps]
         out.append(task(
@@ -593,6 +593,19 @@ def tool_feedback():
         result_not_contains=["Workspace changed"],
         note="A false positive would teach the model to distrust the line.",
     ))
+    out.append(task(
+        "FEEDBACK-OVERFLOW-000", "tool_feedback", "exec",
+        "an exec touching many files reports how many were hidden",
+        {"seed.txt": "seed\n"},
+        [{"name": "exec", "args": {"argv": [PYTHON, "-c",
+            "import pathlib;[pathlib.Path(f'f{n}.txt').write_bytes(b'x\\n') "
+            "for n in range(8)]"]}}],
+        [call("exec", OK, workspace_changed=True)],
+        ["run_start", "exec_changed"],
+        files={"seed.txt": "seed\n", **{f"f{n}.txt": "x\n" for n in range(8)}},
+        result_contains=["(+2 more)"],
+        note="Truncating silently would hide that 2 more files also changed.",
+    ))
     return out
 
 
@@ -639,8 +652,8 @@ GROUPS = [
     ("write", write_group, 60),
     ("validate", validate_group, 50),
     ("rollback", rollback_group, 50),
-    ("chains", chains, 85),
-    ("tool_feedback", tool_feedback, 5),
+    ("chains", chains, 84),
+    ("tool_feedback", tool_feedback, 6),
     ("protocol_events", protocol_events, 80),
 ]
 

@@ -76,3 +76,21 @@ been a hex dump. That is silent corruption plus a fabricated explanation, not a
 mere wrong edit, and it is worth a guard: an exec whose stdout is redirected
 onto a file it also reads should be refused or at least surfaced in the event
 tree.
+
+That diagnosis was later corrected; see `FINDINGS.md`. The command was a single
+`xxd a.txt b.txt` on the first turn, and the fix is to report the changed paths
+in the exec result.
+
+## `live-crlf-nodesc/` and `live-crlf-after/`
+
+Two 40-task reruns of the CRLF family, used to attribute the drop in `exec`
+bypass rather than assume it. Only what was deployed differs:
+
+| deployed | used edit | exec_changed | bypass |
+|---|---:|---:|---:|
+| neither change (`live-1000` baseline) | 15 | 25 | 62.5% |
+| exec feedback only (`live-crlf-nodesc`) | 12 | 28 | 70.0% |
+| description + feedback (`live-crlf-after`) | 40 | 0 | 0.0% |
+
+All three runs passed 40/40; only the route changed. The description sentence is
+the entire cause, and the exec feedback does not affect tool choice.

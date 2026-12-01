@@ -310,7 +310,13 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                 .filter_map(Value::as_str)
                 .collect();
             if !changed.is_empty() {
-                let _ = write!(text, "\nWorkspace changed: {}.", changed.join(", "));
+                let shown: Vec<&str> = changed.iter().take(6).copied().collect();
+                let hidden = changed.len() - shown.len();
+                if hidden > 0 {
+                    let _ = write!(text, "\nWorkspace changed: {} (+{hidden} more).", shown.join(", "));
+                } else {
+                    let _ = write!(text, "\nWorkspace changed: {}.", shown.join(", "));
+                }
             }
             text
         }

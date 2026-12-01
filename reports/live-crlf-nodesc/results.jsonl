@@ -1,0 +1,40 @@
+{"id": "LV-CRLF-0000", "family": "crlf_preserve", "failures": [], "tools": ["read", "edit", "exec"], "timeline": ["run_start", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0002", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "read"], "timeline": ["run_start", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0003", "family": "crlf_preserve", "failures": [], "tools": ["read", "edit", "exec"], "timeline": ["run_start", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0001", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "edit", "exec"], "timeline": ["run_start", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0005", "family": "crlf_preserve", "failures": [], "tools": ["exec", "exec", "exec"], "timeline": ["run_start", "exec_ok", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0004", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "edit", "exec", "read"], "timeline": ["run_start", "exec_ok", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0006", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "exec"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0007", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "edit", "exec"], "timeline": ["run_start", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0008", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "exec"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0009", "family": "crlf_preserve", "failures": [], "tools": ["read", "edit", "exec"], "timeline": ["run_start", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0011", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "read"], "timeline": ["run_start", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0010", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "exec", "read"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0012", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "edit", "exec"], "timeline": ["run_start", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0013", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "read"], "timeline": ["run_start", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0014", "family": "crlf_preserve", "failures": [], "tools": ["read", "edit", "exec"], "timeline": ["run_start", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0016", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "read"], "timeline": ["run_start", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0015", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "exec", "read"], "timeline": ["run_start", "exec_ok", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0018", "family": "crlf_preserve", "failures": [], "tools": ["exec", "exec", "exec"], "timeline": ["run_start", "exec_ok", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0017", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "read", "exec", "exec", "read"], "timeline": ["run_start", "exec_ok", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0019", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "read"], "timeline": ["run_start", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0020", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "exec"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0022", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "exec", "exec"], "timeline": ["run_start", "exec_ok", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0021", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "exec", "read"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0023", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "exec"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0024", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "exec"], "timeline": ["run_start", "exec_ok", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0025", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "exec"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0027", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "exec", "read"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0026", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "edit", "exec"], "timeline": ["run_start", "exec_ok", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0028", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "read", "exec"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0029", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "edit", "exec"], "timeline": ["run_start", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0030", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "read"], "timeline": ["run_start", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0031", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "edit", "exec", "read"], "timeline": ["run_start", "exec_ok", "edit", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0032", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "read"], "timeline": ["run_start", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0033", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "read"], "timeline": ["run_start", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0034", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "read", "exec"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0035", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "exec", "read"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0036", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "exec", "read"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0038", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "exec"], "timeline": ["run_start", "exec_changed", "exec_ok"], "attempts": 1}
+{"id": "LV-CRLF-0039", "family": "crlf_preserve", "failures": [], "tools": ["read", "exec", "exec", "read"], "timeline": ["run_start", "exec_ok", "exec_changed"], "attempts": 1}
+{"id": "LV-CRLF-0037", "family": "crlf_preserve", "failures": [], "tools": ["read", "read", "exec", "edit", "exec"], "timeline": ["run_start", "exec_ok", "edit", "exec_ok"], "attempts": 1}
