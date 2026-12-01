@@ -57,3 +57,22 @@ Note that the earlier run (before retries existed) failed differently: five
 transport faults and one dropped trailing newline. Those were transient and
 all passed on immediate retry, which is why the runner now retries only runs
 that never reached a verdict.
+
+## `live-multifile-100/results.json`
+
+A targeted rerun of the family that failed, 100 new tasks
+(`scripts/live_multifile_corpus.py`): tag bumps, key/value changes, renames,
+three-file updates and mixed CRLF/LF updates.
+
+- 100 tasks, **100 passed**, none needed a retry
+- Tool use was ordinary: at most 7 calls per run, 43 exec calls in total
+
+So the defect did not reproduce in 100 attempts. Combined with the first run it
+is about 2 in 170, roughly 1%. The two failures share a signature the passing
+runs never showed: an unusually long tool sequence (9 and 16 calls, mostly
+exec) in which the agent piped a byte dump into the file it was inspecting,
+`b.txt` became the dump, and the final answer then claimed the file had always
+been a hex dump. That is silent corruption plus a fabricated explanation, not a
+mere wrong edit, and it is worth a guard: an exec whose stdout is redirected
+onto a file it also reads should be refused or at least surfaced in the event
+tree.
