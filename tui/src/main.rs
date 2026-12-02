@@ -4,7 +4,7 @@ mod ui;
 
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -13,9 +13,10 @@ use crossterm::terminal::{
 use protocol::{AppEvent, BackendClient};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use state::{ActivityMode, AppState, FocusPane};
-use std::io;
+use state::{ActivityMode, AppState, FocusPane, HitTarget, TextSelection};
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -165,7 +166,7 @@ fn run() -> Result<(), String> {
     let mut should_quit = false;
     while !should_quit {
         terminal
-            .draw(|f| ui::draw(f, &state))
+            .draw(|f| ui::draw(f, &mut state))
             .map_err(|e| e.to_string())?;
 
         let Ok(ev) = rx.recv() else { break };
@@ -177,15 +178,7 @@ fn run() -> Result<(), String> {
                 state.activity = ActivityMode::Exited;
                 state.push_system("Backend process exited. Press Ctrl+C to close.".to_owned());
             }
-            AppEvent::Mouse(m) => match m.kind {
-                MouseEventKind::ScrollUp => {
-                    state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
-                }
-                MouseEventKind::ScrollDown => {
-                    state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
-                }
-                _ => {}
-            },
+            AppEvent::Mouse(m) => handle_mouse(&mut state, &mut backend, m),
             AppEvent::Key(key) => {
                 if key.kind != KeyEventKind::Press {
                     continue;
@@ -272,6 +265,17 @@ fn handle_key(
         state.toggle_latest_thinking();
         return KeyOutcome::Continue;
     }
+    if ctrl && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+        let to_copy = state
+            .extract_selection_text()
+            .or_else(|| state.latest_assistant_text().map(str::to_owned));
+        if let Some(text) = to_copy {
+            copy_and_report(state, &text);
+        } else {
+            state.set_copy_toast("Nothing to copy yet".to_owned());
+        }
+        return KeyOutcome::Continue;
+    }
     if key.code == KeyCode::PageUp {
         state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(10);
         return KeyOutcome::Continue;
@@ -296,6 +300,7 @@ fn handle_key(
             }
             KeyCode::Up => state.move_timeline_selection(-1),
             KeyCode::Down => state.move_timeline_selection(1),
+            KeyCode::Enter | KeyCode::Char(' ') => state.toggle_selected_timeline_node_expanded(),
             KeyCode::Char('r') => {
                 if let Some((_, node)) = state.selected_timeline_node() {
                     if let Some(target) = node.target_seq.or(node.seq) {
@@ -354,6 +359,14 @@ fn handle_key(
                 let _ = backend.send_handoff(None);
                 return KeyOutcome::Continue;
             }
+            if trimmed == ":copy" {
+                if let Some(text) = state.latest_assistant_text().map(str::to_owned) {
+                    copy_and_report(state, &text);
+                } else {
+                    state.set_copy_toast("No assistant reply to copy".to_owned());
+                }
+                return KeyOutcome::Continue;
+            }
             if trimmed == ":detach" || trimmed == ":quit" || trimmed == ":exit" {
                 return KeyOutcome::Detach;
             }
@@ -385,4 +398,230 @@ fn handle_key(
         _ => {}
     }
     KeyOutcome::Continue
+}
+
+fn handle_mouse(
+    state: &mut AppState,
+    backend: &mut BackendClient,
+    m: crossterm::event::MouseEvent,
+) {
+    match m.kind {
+        MouseEventKind::ScrollUp => {
+            if state.sidebar_pane_area.contains(m.column, m.row) {
+                state.scroll_timeline(3);
+            } else {
+                state.selection = None;
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if state.sidebar_pane_area.contains(m.column, m.row) {
+                state.scroll_timeline(-3);
+            } else {
+                state.selection = None;
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if state.sidebar_area.contains(m.column, m.row) {
+                state.selection = None;
+                let rel_row = (m.row - state.sidebar_area.y) as usize;
+                match state.sidebar_hits.get(rel_row).copied().flatten() {
+                    Some(HitTarget::TimelineEpoch(ep_idx)) => {
+                        state.focus = FocusPane::Timeline;
+                        state.toggle_epoch_collapsed(ep_idx);
+                    }
+                    Some(HitTarget::TimelineNode(flat_idx)) => {
+                        state.click_timeline_node(flat_idx);
+                    }
+                    _ => {
+                        state.focus = FocusPane::Timeline;
+                    }
+                }
+            } else if state.convo_area.contains(m.column, m.row) {
+                state.focus = FocusPane::Input;
+                state.pending_rollback = None;
+                let rel = (m.column - state.convo_area.x, m.row - state.convo_area.y);
+                state.selection = Some(TextSelection {
+                    anchor: rel,
+                    cursor: rel,
+                    dragging: true,
+                });
+            } else {
+                state.selection = None;
+                state.focus = FocusPane::Input;
+                state.pending_rollback = None;
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(sel) = &mut state.selection {
+                if sel.dragging && state.convo_area.width > 0 && state.convo_area.height > 0 {
+                    let clamped_col = m.column.clamp(
+                        state.convo_area.x,
+                        state.convo_area.x.saturating_add(state.convo_area.width),
+                    ) - state.convo_area.x;
+                    let clamped_row = m.row.clamp(
+                        state.convo_area.y,
+                        state.convo_area.y.saturating_add(state.convo_area.height.saturating_sub(1)),
+                    ) - state.convo_area.y;
+                    sel.cursor = (clamped_col, clamped_row);
+                }
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            let Some(mut sel) = state.selection else {
+                return;
+            };
+            if !sel.dragging {
+                return;
+            }
+            sel.dragging = false;
+            if sel.is_empty() {
+                state.selection = None;
+                let rel_row = sel.anchor.1 as usize;
+                match state.convo_hits.get(rel_row).copied().flatten() {
+                    Some(HitTarget::ThinkingHeader(entry_idx)) => {
+                        state.toggle_thinking_at(entry_idx);
+                    }
+                    Some(HitTarget::ToolGroupHeader(entry_idx)) => {
+                        state.toggle_tool_group_at(entry_idx);
+                    }
+                    Some(HitTarget::ToolItem {
+                        entry_idx,
+                        tool_idx,
+                    }) => {
+                        if let Some(reference) = state.toggle_tool_detail_at(entry_idx, tool_idx) {
+                            let _ = backend.send_inspect(&reference);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                state.selection = Some(sel);
+                if let Some(text) = state.extract_selection_text() {
+                    copy_and_report(state, &text);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CopySink {
+    Native,
+    Osc52,
+}
+
+impl CopySink {
+    fn label(self) -> &'static str {
+        match self {
+            CopySink::Native => "clipboard",
+            CopySink::Osc52 => "OSC 52",
+        }
+    }
+}
+
+fn copy_and_report(state: &mut AppState, text: &str) {
+    let count = text.chars().count();
+    match copy_to_clipboard(text) {
+        Ok(sink) => state.set_copy_toast(format!("✓ Copied {count} chars via {}", sink.label())),
+        Err(err) => state.set_copy_toast(format!("✗ copy failed: {err}")),
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> Result<CopySink, String> {
+    // 1. Emit OSC 52 so modern terminals (Windows Terminal, iTerm2, WezTerm, Alacritty, tmux)
+    //    update the clipboard even over SSH. Terminals acknowledge nothing, so a clean write
+    //    only proves the escape sequence reached stdout.
+    let encoded = base64_encode(text.as_bytes());
+    let mut stdout = io::stdout();
+    let osc_written = write!(stdout, "\x1b]52;c;{encoded}\x07").is_ok() && stdout.flush().is_ok();
+
+    // 2. Also write via the native OS clipboard utility when available.
+    let candidates: &[(&str, &[&str])] = if cfg!(windows) {
+        &[("clip", &[])]
+    } else if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+    for (prog, args) in candidates {
+        let Ok(mut child) = Command::new(prog)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let mut stdin_ok = true;
+        if let Some(mut stdin) = child.stdin.take() {
+            if cfg!(windows) {
+                // Windows clip.exe reads UTF-16LE cleanly when prefixed with a BOM,
+                // avoiding ACP/GBK mojibake on CJK text.
+                let mut utf16_bytes = Vec::with_capacity(2 + text.len() * 2);
+                utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+                for unit in text.encode_utf16() {
+                    utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+                stdin_ok = stdin.write_all(&utf16_bytes).is_ok();
+            } else {
+                stdin_ok = stdin.write_all(text.as_bytes()).is_ok();
+            }
+        }
+        // Reap the child even when the write failed, so a broken pipe never leaves a zombie.
+        let exited_ok = child.wait().is_ok_and(|status| status.success());
+        if stdin_ok && exited_ok {
+            return Ok(CopySink::Native);
+        }
+    }
+    if osc_written {
+        Ok(CopySink::Osc52)
+    } else {
+        Err("no clipboard tool succeeded and OSC 52 could not be written".to_owned())
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64_encode;
+
+    #[test]
+    fn base64_encoding_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"ab"), "YWI=");
+        assert_eq!(base64_encode(b"abc"), "YWJj");
+        assert_eq!(base64_encode(b"abcd"), "YWJjZA==");
+        assert_eq!(base64_encode("你好".as_bytes()), "5L2g5aW9");
+    }
 }

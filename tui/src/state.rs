@@ -1,6 +1,7 @@
 use crate::protocol::WireEvent;
+use ratatui::text::Span;
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -74,6 +75,7 @@ pub struct TimelineChildNode {
     pub target_seq: Option<usize>,
     pub detail: String,
     pub branches: Vec<String>,
+    pub expanded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +93,55 @@ pub struct TimelineEpoch {
     pub ledger_tag: Option<String>,
     pub active: bool,
     pub children: Vec<TimelineChildNode>,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaneRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl PaneRect {
+    pub fn contains(self, col: u16, row: u16) -> bool {
+        col >= self.x
+            && col < self.x.saturating_add(self.width)
+            && row >= self.y
+            && row < self.y.saturating_add(self.height)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitTarget {
+    ThinkingHeader(usize),
+    ToolGroupHeader(usize),
+    ToolItem { entry_idx: usize, tool_idx: usize },
+    TimelineEpoch(usize),
+    TimelineNode(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    /// Coordinates relative to `convo_area` as `(col, row)`.
+    pub anchor: (u16, u16),
+    pub cursor: (u16, u16),
+    pub dragging: bool,
+}
+
+impl TextSelection {
+    pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.cursor.1, self.cursor.0) {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.cursor
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +208,17 @@ pub struct AppState {
     pub pending_rollback: Option<RollbackPreview>,
     pub inspect_cache: BTreeMap<String, Vec<String>>,
     pub step_in_turn: usize,
+    pub convo_area: PaneRect,
+    pub sidebar_pane_area: PaneRect,
+    pub sidebar_area: PaneRect,
+    pub convo_hits: Vec<Option<HitTarget>>,
+    pub convo_visible_lines: Vec<String>,
+    pub sidebar_hits: Vec<Option<HitTarget>>,
+    pub timeline_scroll_from_bottom: u16,
+    pub timeline_max_scroll: u16,
+    pub timeline_follow_selection: bool,
+    pub selection: Option<TextSelection>,
+    pub copy_toast: Option<(String, Instant)>,
     run_counter: usize,
     stream_samples: VecDeque<(Instant, f64)>,
 }
@@ -180,6 +242,7 @@ impl AppState {
                 ledger_tag: None,
                 active: true,
                 children: Vec::new(),
+                collapsed: false,
             }],
             activity: ActivityMode::Idle,
             focus: FocusPane::Input,
@@ -196,6 +259,17 @@ impl AppState {
             pending_rollback: None,
             inspect_cache: BTreeMap::new(),
             step_in_turn: 0,
+            convo_area: PaneRect::default(),
+            sidebar_pane_area: PaneRect::default(),
+            sidebar_area: PaneRect::default(),
+            convo_hits: Vec::new(),
+            convo_visible_lines: Vec::new(),
+            sidebar_hits: Vec::new(),
+            timeline_scroll_from_bottom: 0,
+            timeline_max_scroll: 0,
+            timeline_follow_selection: false,
+            selection: None,
+            copy_toast: None,
             run_counter: 0,
             stream_samples: VecDeque::new(),
         }
@@ -252,6 +326,11 @@ impl AppState {
         }
         if self.activity == ActivityMode::Streaming {
             self.refresh_live_tok_rate();
+        }
+        if let Some((_, since)) = &self.copy_toast {
+            if since.elapsed() >= Duration::from_secs(3) {
+                self.copy_toast = None;
+            }
         }
     }
 
@@ -318,6 +397,13 @@ impl AppState {
         }
     }
 
+    pub fn toggle_tool_group_at(&mut self, entry_idx: usize) {
+        if let Some(ConversationEntry::ToolGroup { expanded, .. }) = self.entries.get_mut(entry_idx)
+        {
+            *expanded = !*expanded;
+        }
+    }
+
     pub fn toggle_latest_thinking(&mut self) {
         if let Some(ConversationEntry::Thinking { collapsed, .. }) = self
             .entries
@@ -326,6 +412,152 @@ impl AppState {
             .find(|e| matches!(e, ConversationEntry::Thinking { .. }))
         {
             *collapsed = !*collapsed;
+        }
+    }
+
+    pub fn toggle_thinking_at(&mut self, entry_idx: usize) {
+        if let Some(ConversationEntry::Thinking { collapsed, .. }) = self.entries.get_mut(entry_idx)
+        {
+            *collapsed = !*collapsed;
+        }
+    }
+
+    /// Selects and toggles detail expansion on a specific tool inside a specific tool group,
+    /// returning `Some(result_ref)` if an on-demand `inspect` request should be sent.
+    pub fn toggle_tool_detail_at(&mut self, entry_idx: usize, tool_idx: usize) -> Option<String> {
+        let ConversationEntry::ToolGroup {
+            tools,
+            expanded,
+            selected_tool,
+        } = self.entries.get_mut(entry_idx)?
+        else {
+            return None;
+        };
+        *expanded = true;
+        if tool_idx >= tools.len() {
+            return None;
+        }
+        *selected_tool = tool_idx;
+        let tool = tools.get_mut(tool_idx)?;
+        tool.expanded = !tool.expanded;
+        if tool.expanded && tool.detail_lines.is_none() {
+            if let Some(reference) = &tool.result_ref {
+                if let Some(cached) = self.inspect_cache.get(reference) {
+                    tool.detail_lines = Some(cached.clone());
+                    return None;
+                }
+                return Some(reference.clone());
+            }
+        }
+        None
+    }
+
+    pub fn toggle_epoch_collapsed(&mut self, epoch_idx: usize) {
+        if let Some(ep) = self.epochs.get_mut(epoch_idx) {
+            ep.collapsed = !ep.collapsed;
+        }
+    }
+
+    pub fn click_timeline_node(&mut self, flat_idx: usize) {
+        let count = self.flat_timeline_nodes().len();
+        if flat_idx >= count {
+            return;
+        }
+        let already_selected =
+            self.focus == FocusPane::Timeline && self.selected_timeline_idx == flat_idx;
+        self.focus = FocusPane::Timeline;
+        self.pending_rollback = None;
+        self.selected_timeline_idx = flat_idx;
+        let mut cursor = 0usize;
+        for ep in &mut self.epochs {
+            for node in &mut ep.children {
+                if cursor == flat_idx {
+                    node.expanded = if already_selected { !node.expanded } else { true };
+                    return;
+                }
+                cursor += 1;
+            }
+        }
+    }
+
+    pub fn toggle_selected_timeline_node_expanded(&mut self) {
+        let count = self.flat_timeline_nodes().len();
+        if count == 0 {
+            return;
+        }
+        let target = self.selected_timeline_idx.min(count - 1);
+        let mut cursor = 0usize;
+        for ep in &mut self.epochs {
+            for node in &mut ep.children {
+                if cursor == target {
+                    node.expanded = !node.expanded;
+                    return;
+                }
+                cursor += 1;
+            }
+        }
+    }
+
+    pub fn latest_assistant_text(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(|e| match e {
+            ConversationEntry::Assistant { text, .. } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    pub fn set_copy_toast(&mut self, msg: String) {
+        self.copy_toast = Some((msg, Instant::now()));
+    }
+
+    pub fn active_copy_toast(&self) -> Option<&str> {
+        self.copy_toast
+            .as_ref()
+            .filter(|(_, since)| since.elapsed() < Duration::from_secs(3))
+            .map(|(msg, _)| msg.as_str())
+    }
+
+    /// Extracts plain text covered by the active conversation selection using display columns.
+    pub fn extract_selection_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        if sel.is_empty() || self.convo_visible_lines.is_empty() {
+            return None;
+        }
+        let ((c0, r0), (c1, r1)) = sel.normalized();
+        let last_row = self.convo_visible_lines.len().saturating_sub(1);
+        let start_row = (r0 as usize).min(last_row);
+        let mut end_row = (r1 as usize).min(last_row);
+        // Columns are exclusive; a release below the last rendered row covers that row whole,
+        // instead of cutting it at a column that belongs to some other row.
+        let end_col = if (r1 as usize) > last_row {
+            usize::MAX
+        } else {
+            c1 as usize
+        };
+        // Releasing at column 0 of the next row selects up to the end of the previous one;
+        // dropping that empty trailing slice keeps a stray newline out of the copied text.
+        let mut end_row_is_full = false;
+        if end_col == 0 && r1 > r0 && end_row > start_row {
+            end_row -= 1;
+            end_row_is_full = true;
+        }
+        let mut out_lines = Vec::with_capacity(end_row - start_row + 1);
+        for row in start_row..=end_row {
+            let line = &self.convo_visible_lines[row];
+            let col_start = if row == start_row { c0 as usize } else { 0 };
+            let col_end = if row == end_row && !end_row_is_full {
+                end_col
+            } else {
+                usize::MAX
+            };
+            out_lines.push(slice_by_display_cols(line, col_start, col_end));
+        }
+        let joined = out_lines.join("\n");
+        if joined.trim().is_empty() {
+            None
+        } else {
+            Some(joined)
         }
     }
 
@@ -400,6 +632,7 @@ impl AppState {
 
     pub fn move_timeline_selection(&mut self, delta: isize) {
         self.pending_rollback = None;
+        self.timeline_follow_selection = true;
         let count = self.flat_timeline_nodes().len();
         if count == 0 {
             self.selected_timeline_idx = 0;
@@ -407,6 +640,13 @@ impl AppState {
         }
         let cur = self.selected_timeline_idx.min(count - 1) as isize;
         self.selected_timeline_idx = (cur + delta).clamp(0, count as isize - 1) as usize;
+    }
+
+    pub fn scroll_timeline(&mut self, delta_up: isize) {
+        self.timeline_follow_selection = false;
+        let cur = self.timeline_scroll_from_bottom.min(self.timeline_max_scroll) as isize;
+        let next = (cur + delta_up).clamp(0, self.timeline_max_scroll as isize) as u16;
+        self.timeline_scroll_from_bottom = next;
     }
 
     pub fn apply_wire(&mut self, event: WireEvent) {
@@ -540,6 +780,7 @@ impl AppState {
                         target_seq: None,
                         detail: format!("Run #{run_num} (id {run}) start checkpoint (#{checkpoint_seq})"),
                         branches: Vec::new(),
+                        expanded: false,
                     });
                 }
                 self.select_latest_timeline_if_unfocused();
@@ -632,6 +873,7 @@ impl AppState {
                         ledger_tag: ledger_tag.clone(),
                         active: true,
                         children: Vec::new(),
+                        collapsed: false,
                     });
                 } else if let Some(ep) = self.epochs.iter_mut().find(|e| e.epoch == epoch) {
                     ep.active = true;
@@ -690,6 +932,7 @@ impl AppState {
                         target_seq: None,
                         detail,
                         branches: Vec::new(),
+                        expanded: false,
                     });
                 }
                 self.select_latest_timeline_if_unfocused();
@@ -786,6 +1029,7 @@ impl AppState {
                                         target_seq: target,
                                         detail: format!("Restored workspace to #{}.", target.unwrap_or(0)),
                                         branches: Vec::new(),
+                                        expanded: false,
                                     });
                                 }
                                 self.select_latest_timeline_if_unfocused();
@@ -891,6 +1135,7 @@ impl AppState {
                         target_seq: ch["target_seq"].as_u64().map(|n| n as usize),
                         detail: ch["detail"].as_str().unwrap_or("").to_owned(),
                         branches: Vec::new(),
+                        expanded: false,
                     });
                 }
             }
@@ -902,6 +1147,7 @@ impl AppState {
                 ledger_tag,
                 active,
                 children,
+                collapsed: false,
             });
         }
         if !hydrated.iter().any(|e| e.active) {
@@ -951,6 +1197,7 @@ impl AppState {
                     target_seq: None,
                     detail: format!("Modified {target} (#{seq_tag}, {duration_ms}ms)"),
                     branches: Vec::new(),
+                    expanded: false,
                 });
             }
             "exec" if checkpoint_seq.is_some() => {
@@ -965,6 +1212,7 @@ impl AppState {
                             "exec `{target}` [changed files] ({duration_ms}ms, #{seq_tag})"
                         ),
                         branches: Vec::new(),
+                        expanded: false,
                     });
                 } else if raw_status == "ok" {
                     let base = format!("› {short_cmd}");
@@ -1003,6 +1251,7 @@ impl AppState {
                             target_seq: None,
                             detail: format!("exec `{target}` ok ({duration_ms}ms, #{seq_tag})"),
                             branches: Vec::new(),
+                            expanded: false,
                         });
                     }
                 } else {
@@ -1013,6 +1262,7 @@ impl AppState {
                         target_seq: None,
                         detail: format!("exec `{target}` failed ({duration_ms}ms, #{seq_tag})"),
                         branches: Vec::new(),
+                        expanded: false,
                     });
                 }
             }
@@ -1032,6 +1282,7 @@ impl AppState {
                         if passed { "PASS" } else { "FAIL" }
                     ),
                     branches: Vec::new(),
+                    expanded: false,
                 });
             }
             "rollback" if raw_status == "ok" => {
@@ -1042,6 +1293,7 @@ impl AppState {
                     target_seq: None,
                     detail: format!("workspace rollback ({duration_ms}ms, #{seq_tag})"),
                     branches: Vec::new(),
+                    expanded: false,
                 });
             }
             _ => {}
@@ -1139,6 +1391,28 @@ fn estimate_tokens(delta: &str) -> f64 {
         }
     }
     est.max(0.25)
+}
+
+pub fn slice_by_display_cols(text: &str, col_start: usize, col_end: usize) -> String {
+    if col_start >= col_end {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buf);
+        let w = Span::raw(&*encoded).width().max(1);
+        let ch_end = col + w;
+        if ch_end > col_start && col < col_end {
+            out.push(ch);
+        }
+        col = ch_end;
+        if col >= col_end {
+            break;
+        }
+    }
+    out
 }
 
 fn compact_path_label(path: &str) -> String {

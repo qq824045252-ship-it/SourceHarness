@@ -1,6 +1,6 @@
 use crate::state::{
     format_compact_tokens, summarize_tool_group, ActivityMode, AppState, ConversationEntry,
-    FocusPane, TimelineNodeKind,
+    FocusPane, HitTarget, PaneRect, TextSelection, TimelineNodeKind,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -22,9 +22,25 @@ const CYAN: Color = Color::Rgb(103, 232, 249);
 const SKY: Color = Color::Rgb(125, 211, 252);
 const AMBER: Color = Color::Rgb(252, 211, 77);
 const ROSE: Color = Color::Rgb(251, 113, 133);
+const BG_SELECT: Color = Color::Rgb(45, 86, 148);
+const FG_SELECT: Color = Color::Rgb(255, 255, 255);
 
-pub fn draw(frame: &mut Frame, state: &AppState) {
+fn to_pane_rect(r: Rect) -> PaneRect {
+    PaneRect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    }
+}
+
+pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
+    state.sidebar_pane_area = PaneRect::default();
+    state.sidebar_area = PaneRect::default();
+    state.sidebar_hits.clear();
+    state.timeline_max_scroll = 0;
+
     let input_rows = state.input.lines().count().clamp(1, 3) as u16;
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -92,34 +108,40 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(bar, area);
 }
 
-fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(3), Constraint::Length(1)])
         .split(area);
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut tagged: Vec<(Line<'static>, Option<HitTarget>)> = Vec::new();
     if state.entries.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![
-            Span::styled("  SourceHarness ", Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)),
-            Span::styled("stdio session ready. Type a prompt below to begin.", Style::default().fg(FG_DIM)),
-        ]));
+        tagged.push((Line::raw(""), None));
+        tagged.push((
+            Line::from(vec![
+                Span::styled("  SourceHarness ", Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)),
+                Span::styled("session ready. Type a prompt below to begin.", Style::default().fg(FG_DIM)),
+            ]),
+            None,
+        ));
     }
 
-    for entry in &state.entries {
+    for (entry_idx, entry) in state.entries.iter().enumerate() {
         match entry {
             ConversationEntry::User { text } => {
-                lines.push(Line::raw(""));
+                tagged.push((Line::raw(""), None));
                 for (i, part) in text.lines().enumerate() {
                     let prefix = if i == 0 { " › " } else { "   " };
-                    lines.push(Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)),
-                        Span::styled(
-                            part.to_owned(),
-                            Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
+                    tagged.push((
+                        Line::from(vec![
+                            Span::styled(prefix, Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)),
+                            Span::styled(
+                                part.to_owned(),
+                                Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
+                            ),
+                        ]),
+                        None,
+                    ));
                 }
             }
             ConversationEntry::Thinking {
@@ -128,23 +150,27 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
                 streaming,
                 collapsed,
             } => {
-                lines.push(Line::raw(""));
+                tagged.push((Line::raw(""), None));
                 let arrow = if *collapsed { "▸" } else { "▾" };
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
-                    Span::styled("Thinking ", Style::default().fg(FG_MUTED)),
-                    Span::styled(format!("{duration_sec:.1}s"), Style::default().fg(FG_FAINT)),
-                ]));
+                tagged.push((
+                    Line::from(vec![
+                        Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
+                        Span::styled("Thinking ", Style::default().fg(FG_MUTED)),
+                        Span::styled(format!("{duration_sec:.1}s"), Style::default().fg(FG_FAINT)),
+                    ]),
+                    Some(HitTarget::ThinkingHeader(entry_idx)),
+                ));
                 if !collapsed {
+                    let line_count = text.lines().count().max(1);
                     for (idx, part) in text.lines().enumerate() {
                         let mut spans = vec![Span::styled(
                             format!("   {part}"),
                             Style::default().fg(FG_MUTED),
                         )];
-                        if *streaming && idx + 1 == text.lines().count().max(1) {
+                        if *streaming && idx + 1 == line_count {
                             spans.push(Span::styled("▌", Style::default().fg(AMBER)));
                         }
-                        lines.push(Line::from(spans));
+                        tagged.push((Line::from(spans), None));
                     }
                 }
             }
@@ -157,7 +183,7 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
                 if tools.is_empty() {
                     continue;
                 }
-                lines.push(Line::raw(""));
+                tagged.push((Line::raw(""), None));
                 let (breakdown, total_ms, has_fail, all_pass) = summarize_tool_group(tools);
                 let arrow = if *expanded { "▾" } else { "▸" };
                 let count_label = if tools.len() == 1 {
@@ -172,14 +198,17 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
                 } else {
                     FG_DIM
                 };
-                let hint = if *expanded { "Tab collapse" } else { "Tab expand" };
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
-                    Span::styled(count_label, Style::default().fg(FG_PRIMARY)),
-                    Span::styled(" · ", Style::default().fg(FG_FAINT)),
-                    Span::styled(breakdown, Style::default().fg(summary_color)),
-                    Span::styled(format!("   {hint}  {total_ms}ms"), Style::default().fg(FG_DIM)),
-                ]));
+                let hint = if *expanded { "click/Tab collapse" } else { "click/Tab expand" };
+                tagged.push((
+                    Line::from(vec![
+                        Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
+                        Span::styled(count_label, Style::default().fg(FG_PRIMARY)),
+                        Span::styled(" · ", Style::default().fg(FG_FAINT)),
+                        Span::styled(breakdown, Style::default().fg(summary_color)),
+                        Span::styled(format!("   {hint}  {total_ms}ms"), Style::default().fg(FG_DIM)),
+                    ]),
+                    Some(HitTarget::ToolGroupHeader(entry_idx)),
+                ));
 
                 if *expanded {
                     for (idx, t) in tools.iter().enumerate() {
@@ -219,9 +248,13 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
                             Span::styled(format!("{}ms", t.duration_ms), Style::default().fg(FG_DIM).bg(row_bg)),
                         ];
                         if is_sel && t.result_ref.is_some() {
-                            spans.push(Span::styled(" [Ctrl+O inspect]", Style::default().fg(FG_FAINT).bg(row_bg)));
+                            spans.push(Span::styled(" [click/Ctrl+O]", Style::default().fg(FG_FAINT).bg(row_bg)));
                         }
-                        lines.push(Line::from(spans));
+                        let item_hit = Some(HitTarget::ToolItem {
+                            entry_idx,
+                            tool_idx: idx,
+                        });
+                        tagged.push((Line::from(spans), item_hit));
 
                         if t.expanded {
                             if let Some(details) = &t.detail_lines {
@@ -233,65 +266,107 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
                                     } else {
                                         FG_MUTED
                                     };
-                                    lines.push(Line::from(vec![
-                                        Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
-                                        Span::styled(dl.clone(), Style::default().fg(dl_color)),
-                                    ]));
+                                    tagged.push((
+                                        Line::from(vec![
+                                            Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
+                                            Span::styled(dl.clone(), Style::default().fg(dl_color)),
+                                        ]),
+                                        None,
+                                    ));
                                 }
+                            } else if t.result_ref.is_some() {
+                                tagged.push((
+                                    Line::from(vec![
+                                        Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
+                                        Span::styled("Loading inspect preview...", Style::default().fg(FG_DIM)),
+                                    ]),
+                                    None,
+                                ));
                             } else {
-                                lines.push(Line::from(vec![
-                                    Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
-                                    Span::styled("Loading inspect preview...", Style::default().fg(FG_DIM)),
-                                ]));
+                                tagged.push((
+                                    Line::from(vec![
+                                        Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
+                                        Span::styled(
+                                            format!("{} {} ({})", t.tool, t.target, t.summary),
+                                            Style::default().fg(FG_DIM),
+                                        ),
+                                    ]),
+                                    None,
+                                ));
                             }
                         }
                     }
                 }
             }
             ConversationEntry::Assistant { text, streaming } => {
-                lines.push(Line::raw(""));
-                let md_lines = render_markdown_lines(text, *streaming);
-                lines.extend(md_lines);
+                tagged.push((Line::raw(""), None));
+                for line in render_markdown_lines(text, *streaming) {
+                    tagged.push((line, None));
+                }
             }
             ConversationEntry::Steer { text } => {
-                lines.push(Line::from(vec![
-                    Span::styled(" ↳ steer: ", Style::default().fg(AMBER)),
-                    Span::styled(text.clone(), Style::default().fg(AMBER)),
-                ]));
+                tagged.push((
+                    Line::from(vec![
+                        Span::styled(" ↳ steer: ", Style::default().fg(AMBER)),
+                        Span::styled(text.clone(), Style::default().fg(AMBER)),
+                    ]),
+                    None,
+                ));
             }
             ConversationEntry::System { text } => {
-                lines.push(Line::from(Span::styled(
-                    format!(" {text}"),
-                    Style::default().fg(FG_MUTED),
-                )));
+                tagged.push((
+                    Line::from(Span::styled(
+                        format!(" {text}"),
+                        Style::default().fg(FG_MUTED),
+                    )),
+                    None,
+                ));
             }
         }
     }
 
     let visible_height = chunks[0].height as usize;
-    let visual_lines = wrap_lines_exact(lines, chunks[0].width.saturating_sub(1).max(1));
-    let total_lines = visual_lines.len();
+    let visual_tagged = wrap_tagged_lines_exact(tagged, chunks[0].width.saturating_sub(1).max(1));
+    let total_lines = visual_tagged.len();
     let max_scroll = total_lines.saturating_sub(visible_height);
     let offset_from_bottom = (state.scroll_from_bottom as usize).min(max_scroll);
     let start = max_scroll.saturating_sub(offset_from_bottom);
     let end = (start + visible_height).min(total_lines);
-    let page = visual_lines[start..end].to_vec();
+
+    state.convo_area = to_pane_rect(chunks[0]);
+    state.convo_hits.clear();
+    state.convo_visible_lines.clear();
+    let mut page: Vec<Line<'static>> = Vec::with_capacity(end - start);
+    for (line, hit) in &visual_tagged[start..end] {
+        state.convo_hits.push(*hit);
+        state.convo_visible_lines.push(line_plain_text(line));
+        page.push(line.clone());
+    }
+    if let Some(sel) = state.selection {
+        if !sel.is_empty() {
+            apply_selection_highlight(&mut page, sel);
+        }
+    }
 
     let convo = Paragraph::new(page).style(Style::default().bg(BG_MAIN).fg(FG_PRIMARY));
     frame.render_widget(convo, chunks[0]);
 
     // Mutually-exclusive inline activity line
-    let left_act = match state.activity {
-        ActivityMode::Thinking => Span::styled(
-            format!(" {} Thinking... {:.1}s", state.spinner(), state.elapsed_sec()),
-            Style::default().fg(AMBER),
-        ),
-        ActivityMode::Streaming => Span::styled(
-            " ▸ Streaming conclusion",
-            Style::default().fg(EMERALD),
-        ),
-        ActivityMode::Idle => Span::styled(" Ready for next prompt", Style::default().fg(FG_FAINT)),
-        ActivityMode::Exited => Span::styled(" Session exited", Style::default().fg(FG_DIM)),
+    let left_act = if let Some(toast) = state.active_copy_toast() {
+        Span::styled(format!(" {toast}"), Style::default().fg(EMERALD))
+    } else {
+        match state.activity {
+            ActivityMode::Thinking => Span::styled(
+                format!(" {} Thinking... {:.1}s", state.spinner(), state.elapsed_sec()),
+                Style::default().fg(AMBER),
+            ),
+            ActivityMode::Streaming => Span::styled(
+                " ▸ Streaming conclusion",
+                Style::default().fg(EMERALD),
+            ),
+            ActivityMode::Idle => Span::styled(" Ready for next prompt", Style::default().fg(FG_FAINT)),
+            ActivityMode::Exited => Span::styled(" Session exited", Style::default().fg(FG_DIM)),
+        }
     };
     let ttft_text = match state.metrics.ttft_sec {
         Some(s) => format!("TTFT {s:.1}s "),
@@ -308,7 +383,8 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(act_line, chunks[1]);
 }
 
-fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    state.sidebar_pane_area = to_pane_rect(area);
     let focused = state.focus == FocusPane::Timeline;
     let border_color = if focused { CYAN } else { BORDER_SUBTLE };
     let block = Block::default()
@@ -329,8 +405,9 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         .split(inner);
 
     // Sidebar header
-    let m = &state.metrics;
-    let ledger_str = m.active_ledger.as_deref().unwrap_or("—");
+    let turn_num = state.metrics.turn;
+    let rot_gc_pct = state.metrics.rot_gc_pct;
+    let ledger_str = state.metrics.active_ledger.as_deref().unwrap_or("—");
     let hdr_lines = vec![
         Line::from(vec![
             Span::styled(" Timeline", Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)),
@@ -341,7 +418,13 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         ]),
         Line::from(vec![
             Span::styled(
-                format!(" E{} · T{}/{} · {}S ", m.epoch, m.turn, m.max_turns, m.total_steps),
+                format!(
+                    " E{} · T{}/{} · {}S ",
+                    state.metrics.epoch,
+                    state.metrics.turn,
+                    state.metrics.max_turns,
+                    state.metrics.total_steps
+                ),
                 Style::default().fg(FG_PRIMARY),
             ),
             Span::styled(ledger_str, Style::default().fg(AMBER)),
@@ -358,10 +441,10 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
 
     // Epoch tree (wrapped + viewport-scrolled to follow bottom or focused selection)
     let tree_w = parts[1].width.max(1);
-    let mut visual_tree: Vec<Line<'static>> = Vec::new();
+    let mut visual_tree: Vec<(Line<'static>, Option<HitTarget>)> = Vec::new();
     let mut selected_visual_row: Option<usize> = None;
     let mut flat_idx = 0usize;
-    for ep in &state.epochs {
+    for (ep_idx, ep) in state.epochs.iter().enumerate() {
         let icon_color = if ep.active {
             EMERALD
         } else if ep.icon == "✂" {
@@ -369,8 +452,10 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         } else {
             FG_DIM
         };
+        let fold_glyph = if ep.collapsed { "▸" } else { "▾" };
         let mut ep_spans = vec![
-            Span::styled(format!(" {} ", ep.icon), Style::default().fg(icon_color)),
+            Span::styled(format!(" {fold_glyph}"), Style::default().fg(FG_DIM)),
+            Span::styled(format!("{} ", ep.icon), Style::default().fg(icon_color)),
             Span::styled(
                 format!("E{} ", ep.epoch),
                 Style::default()
@@ -379,15 +464,30 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             ),
             Span::styled(format!("{}T·{}S ", ep.turns, ep.steps), Style::default().fg(FG_DIM)),
         ];
-        if ep.active {
+        if ep.collapsed && !ep.children.is_empty() {
+            ep_spans.push(Span::styled(
+                format!("({})", ep.children.len()),
+                Style::default().fg(FG_FAINT),
+            ));
+        } else if ep.active {
             ep_spans.push(Span::styled("active", Style::default().fg(EMERALD)));
         } else if let Some(tag) = &ep.ledger_tag {
             ep_spans.push(Span::styled(tag.clone(), Style::default().fg(AMBER)));
         }
-        visual_tree.extend(wrap_lines_exact(vec![Line::from(ep_spans)], tree_w));
+        visual_tree.extend(wrap_tagged_lines_exact(
+            vec![(Line::from(ep_spans), Some(HitTarget::TimelineEpoch(ep_idx)))],
+            tree_w,
+        ));
+
+        if ep.collapsed {
+            flat_idx += ep.children.len();
+            visual_tree.push((Line::raw(""), None));
+            continue;
+        }
 
         for node in &ep.children {
-            let is_sel = focused && flat_idx == state.selected_timeline_idx;
+            let node_flat_idx = flat_idx;
+            let is_sel = focused && node_flat_idx == state.selected_timeline_idx;
             if is_sel {
                 selected_visual_row = Some(visual_tree.len());
             }
@@ -407,20 +507,53 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                 (_, _, Some(s)) => format!(" #{s}"),
                 _ => String::new(),
             };
-            visual_tree.extend(wrap_lines_exact(
-                vec![Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
-                    Span::styled(node.label.clone(), Style::default().fg(tone).bg(row_bg)),
-                    Span::styled(anchor, Style::default().fg(FG_FAINT).bg(row_bg)),
-                ])],
+            let node_hit = Some(HitTarget::TimelineNode(node_flat_idx));
+            let expand_mark = if node.expanded { "▾ " } else { "" };
+            visual_tree.extend(wrap_tagged_lines_exact(
+                vec![(
+                    Line::from(vec![
+                        Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                        Span::styled(expand_mark, Style::default().fg(FG_DIM).bg(row_bg)),
+                        Span::styled(node.label.clone(), Style::default().fg(tone).bg(row_bg)),
+                        Span::styled(anchor, Style::default().fg(FG_FAINT).bg(row_bg)),
+                    ]),
+                    node_hit,
+                )],
                 tree_w,
             ));
+            if node.expanded {
+                visual_tree.extend(wrap_tagged_lines_exact(
+                    vec![(
+                        Line::from(vec![
+                            Span::styled("  │   ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                            Span::styled(node.detail.clone(), Style::default().fg(FG_MUTED).bg(row_bg)),
+                        ]),
+                        node_hit,
+                    )],
+                    tree_w,
+                ));
+                if node.target_seq.or(node.seq).is_some() {
+                    visual_tree.extend(wrap_tagged_lines_exact(
+                        vec![(
+                            Line::from(vec![
+                                Span::styled("  │   ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                                Span::styled("[r] rollback  [b] branch", Style::default().fg(AMBER).bg(row_bg)),
+                            ]),
+                            node_hit,
+                        )],
+                        tree_w,
+                    ));
+                }
+            }
             for bname in &node.branches {
-                visual_tree.extend(wrap_lines_exact(
-                    vec![Line::from(vec![
-                        Span::styled("  │   ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
-                        Span::styled(format!("⎇ {bname}"), Style::default().fg(CYAN).bg(row_bg)),
-                    ])],
+                visual_tree.extend(wrap_tagged_lines_exact(
+                    vec![(
+                        Line::from(vec![
+                            Span::styled("  │   ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                            Span::styled(format!("⎇ {bname}"), Style::default().fg(CYAN).bg(row_bg)),
+                        ]),
+                        node_hit,
+                    )],
                     tree_w,
                 ));
             }
@@ -431,36 +564,53 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                 ActivityMode::Thinking => Line::from(vec![
                     Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
                     Span::styled(
-                        format!("{} T{} thinking {:.1}s", state.spinner(), m.turn, state.elapsed_sec()),
+                        format!("{} T{} thinking {:.1}s", state.spinner(), turn_num, state.elapsed_sec()),
                         Style::default().fg(AMBER),
                     ),
                 ]),
                 ActivityMode::Streaming => Line::from(vec![
                     Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
-                    Span::styled(format!("▸ T{} streaming live", m.turn), Style::default().fg(EMERALD)),
+                    Span::styled(format!("▸ T{} streaming live", turn_num), Style::default().fg(EMERALD)),
                 ]),
                 ActivityMode::Idle | ActivityMode::Exited => Line::from(vec![
                     Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
-                    Span::styled(format!("· T{} ready", m.turn), Style::default().fg(FG_FAINT)),
+                    Span::styled(format!("· T{} ready", turn_num), Style::default().fg(FG_FAINT)),
                 ]),
             };
-            visual_tree.extend(wrap_lines_exact(vec![live_line], tree_w));
+            visual_tree.extend(wrap_tagged_lines_exact(vec![(live_line, None)], tree_w));
         }
-        visual_tree.push(Line::raw(""));
+        visual_tree.push((Line::raw(""), None));
     }
 
     let visible_h = parts[1].height as usize;
     let total_rows = visual_tree.len();
     let max_start = total_rows.saturating_sub(visible_h);
-    let start = if focused {
-        selected_visual_row
-            .map(|row| row.saturating_sub(visible_h / 2).min(max_start))
-            .unwrap_or(max_start)
+    state.timeline_max_scroll = max_start.min(u16::MAX as usize) as u16;
+    let offset_from_bottom = (state.timeline_scroll_from_bottom as usize).min(max_start);
+    let mut start = max_start.saturating_sub(offset_from_bottom);
+    if focused && state.timeline_follow_selection {
+        if let Some(row) = selected_visual_row {
+            if row < start {
+                start = row;
+            } else if visible_h > 0 && row >= start + visible_h {
+                start = (row + 1).saturating_sub(visible_h).min(max_start);
+            }
+            state.timeline_scroll_from_bottom =
+                max_start.saturating_sub(start).min(u16::MAX as usize) as u16;
+        }
+        state.timeline_follow_selection = false;
     } else {
-        max_start
-    };
+        state.timeline_scroll_from_bottom = offset_from_bottom.min(u16::MAX as usize) as u16;
+    }
     let end = (start + visible_h).min(total_rows);
-    let tree_page = visual_tree[start..end].to_vec();
+
+    state.sidebar_area = to_pane_rect(parts[1]);
+    state.sidebar_hits.clear();
+    let mut tree_page: Vec<Line<'static>> = Vec::with_capacity(end - start);
+    for (line, hit) in &visual_tree[start..end] {
+        state.sidebar_hits.push(*hit);
+        tree_page.push(line.clone());
+    }
 
     let tree = Paragraph::new(tree_page).style(Style::default().bg(BG_SIDEBAR));
     frame.render_widget(tree, parts[1]);
@@ -525,7 +675,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         vec![Line::from(vec![
             Span::styled(" L1 Working Set  ", Style::default().fg(FG_DIM)),
-            Span::styled(format!("rot_gc {}%", m.rot_gc_pct), Style::default().fg(FG_FAINT)),
+            Span::styled(format!("rot_gc {}%", rot_gc_pct), Style::default().fg(FG_FAINT)),
         ])]
     };
     let footer = Paragraph::new(footer_lines)
@@ -665,9 +815,9 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     ));
 
     let hints = if state.is_running() {
-        " Enter steer · Tab tools · Ctrl+O inspect · Ctrl+B/T timeline · Ctrl+C detach · :shutdown stop · :restart reload"
+        " Enter steer · Drag/Ctrl+Y copy · Click/Tab tools · Click/Ctrl+T timeline · Ctrl+C detach · :shutdown stop"
     } else {
-        " Enter send · Tab tools · Ctrl+O inspect · Ctrl+B/T timeline · Ctrl+C detach · :shutdown stop · :restart reload"
+        " Enter send · Drag/Ctrl+Y copy · Click/Tab tools · Click/Ctrl+T timeline · Ctrl+C detach · :shutdown stop"
     };
     let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_FAINT)));
 
@@ -779,6 +929,72 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
         }
     }
     spans
+}
+
+fn line_plain_text(line: &Line<'_>) -> String {
+    let mut out = String::new();
+    for span in &line.spans {
+        out.push_str(span.content.as_ref());
+    }
+    out
+}
+
+fn apply_selection_highlight(page: &mut [Line<'static>], sel: TextSelection) {
+    if page.is_empty() {
+        return;
+    }
+    let ((c0, r0), (c1, r1)) = sel.normalized();
+    let last_row = page.len().saturating_sub(1);
+    let start_row = (r0 as usize).min(last_row);
+    let end_row = (r1 as usize).min(last_row);
+    let sel_style = Style::default().bg(BG_SELECT).fg(FG_SELECT);
+
+    for (row_idx, line) in page.iter_mut().enumerate().take(end_row + 1).skip(start_row) {
+        let col_start = if row_idx == start_row { c0 as usize } else { 0 };
+        let col_end = if row_idx == end_row { c1 as usize } else { usize::MAX };
+        if col_start >= col_end {
+            continue;
+        }
+        let mut new_spans: Vec<Span<'static>> = Vec::new();
+        let mut col = 0usize;
+        for span in std::mem::take(&mut line.spans) {
+            let base_style = span.style;
+            let mut buf_str = String::new();
+            let mut buf_selected = false;
+            for ch in span.content.chars() {
+                let mut enc = [0u8; 4];
+                let s = ch.encode_utf8(&mut enc);
+                let w = Span::raw(&*s).width().max(1);
+                let ch_end = col + w;
+                let is_sel = ch_end > col_start && col < col_end;
+                if !buf_str.is_empty() && is_sel != buf_selected {
+                    let st = if buf_selected { sel_style } else { base_style };
+                    new_spans.push(Span::styled(std::mem::take(&mut buf_str), st));
+                }
+                buf_selected = is_sel;
+                buf_str.push(ch);
+                col = ch_end;
+            }
+            if !buf_str.is_empty() {
+                let st = if buf_selected { sel_style } else { base_style };
+                new_spans.push(Span::styled(buf_str, st));
+            }
+        }
+        line.spans = new_spans;
+    }
+}
+
+fn wrap_tagged_lines_exact(
+    lines: Vec<(Line<'static>, Option<HitTarget>)>,
+    width: u16,
+) -> Vec<(Line<'static>, Option<HitTarget>)> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (line, hit) in lines {
+        for wrapped in wrap_lines_exact(vec![line], width) {
+            out.push((wrapped, hit));
+        }
+    }
+    out
 }
 
 fn wrap_lines_exact(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
@@ -899,7 +1115,7 @@ mod tests {
         state
     }
 
-    fn render_at(width: u16, height: u16, state: &AppState) -> String {
+    fn render_at(width: u16, height: u16, state: &mut AppState) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, state)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -917,7 +1133,7 @@ mod tests {
     #[test]
     fn draws_all_panes_at_common_and_tiny_sizes() {
         let mut state = sample_state();
-        let wide = render_at(120, 36, &state);
+        let wide = render_at(120, 36, &mut state);
         assert!(wide.contains("SourceHarness"));
         assert!(wide.contains("Timeline"));
         assert!(wide.contains("Prompt"));
@@ -925,15 +1141,15 @@ mod tests {
 
         // Sidebar open but too narrow: conversation must reclaim the full width.
         state.sidebar_open = true;
-        let narrow = render_at(60, 20, &state);
+        let narrow = render_at(60, 20, &mut state);
         assert!(narrow.contains("SourceHarness"));
-        let tiny = render_at(40, 12, &state);
+        let tiny = render_at(40, 12, &mut state);
         assert!(!tiny.trim().is_empty());
 
         // Focused timeline pane with an expanded tool detail.
         state.focus = FocusPane::Timeline;
         let _ = state.toggle_selected_tool_detail();
-        let focused = render_at(100, 30, &state);
+        let focused = render_at(100, 30, &mut state);
         assert!(focused.contains("Timeline"));
     }
 
@@ -973,11 +1189,11 @@ mod tests {
         }
 
         state.scroll_from_bottom = 0;
-        let tail = render_at(60, 20, &state);
+        let tail = render_at(60, 20, &mut state);
         assert!(tail.contains("L39"), "tail of the log must stay visible");
 
         state.scroll_from_bottom = u16::MAX;
-        let head = render_at(60, 20, &state);
+        let head = render_at(60, 20, &mut state);
         assert!(head.contains("L00"), "scrolling up must reach the first line");
         assert!(!head.contains("L39"));
     }
@@ -1001,13 +1217,103 @@ mod tests {
                 duration_ms: 4,
             });
         }
-        let rendered = render_at(110, 22, &state);
+        let rendered = render_at(110, 22, &mut state);
         assert!(rendered.contains("file_30.rs"), "latest timeline node must stay visible");
+
+        // Scrolling timeline up must reach earlier nodes independently of selection/focus.
+        state.scroll_timeline(100);
+        let top_view = render_at(110, 22, &mut state);
+        assert!(top_view.contains("E0"), "scrolling timeline up must reach the top epoch");
+        assert!(!top_view.contains("file_30.rs"));
+
+        // Scrolling back down must immediately return toward the latest nodes.
+        state.scroll_timeline(-100);
+        let bottom_view = render_at(110, 22, &mut state);
+        assert!(bottom_view.contains("file_30.rs"));
+    }
+
+    #[test]
+    fn mouse_hit_maps_cover_tool_groups_timeline_nodes_and_selection_copy() {
+        let mut state = sample_state();
+        let _ = render_at(120, 36, &mut state);
+
+        // Conversation hit map must expose the ToolGroup header and allow expanding it.
+        let tg_hit = state
+            .convo_hits
+            .iter()
+            .flatten()
+            .copied()
+            .find(|h| matches!(h, HitTarget::ToolGroupHeader(_)));
+        let Some(HitTarget::ToolGroupHeader(entry_idx)) = tg_hit else {
+            panic!("expected ToolGroupHeader in convo_hits");
+        };
+        state.toggle_tool_group_at(entry_idx);
+        let _ = render_at(120, 36, &mut state);
+        let tool_hit = state
+            .convo_hits
+            .iter()
+            .flatten()
+            .copied()
+            .find(|h| matches!(h, HitTarget::ToolItem { .. }));
+        assert!(tool_hit.is_some(), "expanded tool group must expose ToolItem hit targets");
+
+        // Timeline hit map must expose Epoch and Node targets and expand node details on click.
+        let node_hit = state
+            .sidebar_hits
+            .iter()
+            .flatten()
+            .copied()
+            .find(|h| matches!(h, HitTarget::TimelineNode(_)));
+        let Some(HitTarget::TimelineNode(flat_idx)) = node_hit else {
+            panic!("expected TimelineNode in sidebar_hits");
+        };
+        state.click_timeline_node(flat_idx);
+        let expanded_view = render_at(120, 36, &mut state);
+        assert!(expanded_view.contains("[r] rollback"), "clicked timeline node must expand inline");
+
+        // Selection over a rendered conversation line must extract exact text.
+        let answer_row = state
+            .convo_visible_lines
+            .iter()
+            .position(|l| l.contains("Answer with"))
+            .expect("answer row visible") as u16;
+        state.selection = Some(TextSelection {
+            anchor: (1, answer_row),
+            cursor: (12, answer_row),
+            dragging: false,
+        });
+        let copied = state.extract_selection_text().expect("selection text");
+        assert_eq!(copied, "Answer with");
     }
 
     #[test]
     fn cjk_cursor_uses_display_width() {
         assert_eq!(Span::raw("没看懂啊为什么").width(), 14);
         assert_eq!(Span::raw(" Prompt ▸ ").width(), 10);
+    }
+
+    #[test]
+    fn selection_ending_at_the_next_rows_start_drops_the_empty_tail() {
+        let mut state = sample_state();
+        state.convo_visible_lines = vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()];
+
+        // Released at column 0 of the row after the selection: no trailing newline.
+        state.selection = Some(TextSelection {
+            anchor: (2, 0),
+            cursor: (0, 2),
+            dragging: false,
+        });
+        assert_eq!(state.extract_selection_text().as_deref(), Some("pha\nbeta"));
+
+        // Released below the last rendered row: that row stays whole instead of ending early.
+        state.selection = Some(TextSelection {
+            anchor: (1, 0),
+            cursor: (9, 3),
+            dragging: false,
+        });
+        assert_eq!(
+            state.extract_selection_text().as_deref(),
+            Some("lpha\nbeta\ngamma")
+        );
     }
 }
