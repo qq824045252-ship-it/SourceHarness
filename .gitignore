@@ -10,3 +10,4 @@ tmp-*/
 /dist
 reports/*/ws/
 reports/*/logs/
+reports/*/checkers/
