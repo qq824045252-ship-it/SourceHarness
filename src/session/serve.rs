@@ -55,6 +55,7 @@ enum ServeCommand {
         no_restore: bool,
     },
     Inspect { result_ref: String },
+    Cancel,
     Status,
     Detach,
     Shutdown,
@@ -313,6 +314,7 @@ pub fn serve_stdio(
 
     let (sender, input) = mpsc::channel();
     let inbox = session.input_inbox();
+    let cancel = session.cancel_handle();
     let inspect_root = root.to_path_buf();
     let inspect_name = name.to_owned();
     let reader_sink = sink.clone();
@@ -341,8 +343,13 @@ pub fn serve_stdio(
             };
             let signal = match cmd {
                 ServeCommand::Quit | ServeCommand::Shutdown | ServeCommand::Detach => {
+                    cancel.store(true, Ordering::Relaxed);
                     let _ = sender.send(Ok(LoopSignal::Exit));
                     break;
+                }
+                ServeCommand::Cancel => {
+                    cancel.store(true, Ordering::Relaxed);
+                    continue;
                 }
                 ServeCommand::Auth { .. } | ServeCommand::Status => continue,
                 ServeCommand::Inspect { result_ref } => {
@@ -416,12 +423,14 @@ pub fn serve_daemon(
     idle_timeout_secs: u64,
 ) -> Result<(), String> {
     let busy = Arc::new(AtomicBool::new(false));
-    serve_daemon_embedded(root, name, commands, cfg, idle_timeout_secs, busy, None)
+    let cancel = Arc::new(AtomicBool::new(false));
+    serve_daemon_embedded(root, name, commands, cfg, idle_timeout_secs, busy, cancel, None)
 }
 
 /// Embedded TCP host used by `source_harness-tray`: shares `busy` for lock-free
 /// tray status display and invokes `on_shutdown` immediately when a client asks
 /// to shut down, so exit is never blocked behind an in-flight model turn.
+#[allow(clippy::too_many_arguments)]
 pub fn serve_daemon_embedded(
     root: &Path,
     name: &str,
@@ -429,6 +438,7 @@ pub fn serve_daemon_embedded(
     cfg: &GatewayConfig,
     idle_timeout_secs: u64,
     busy: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     on_shutdown: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), String> {
     if let Some(existing) = read_server_record(root) {
@@ -442,6 +452,7 @@ pub fn serve_daemon_embedded(
     }
 
     let mut session = Session::open(root, name, Options { commands })?;
+    session.set_cancel_handle(cancel.clone());
     let client = ResponsesClient::new(cfg.clone());
     let hub = Arc::new(Mutex::new(EventHub::new()));
     let sink = EventSink::writer(HubWriter::new(hub.clone()));
@@ -486,6 +497,7 @@ pub fn serve_daemon_embedded(
     let accept_name = name.to_owned();
     let accept_sink = sink.clone();
     let accept_busy = busy.clone();
+    let accept_cancel = cancel.clone();
     let accept_record = record.clone();
     let accept_shutdown = on_shutdown.clone();
 
@@ -499,11 +511,12 @@ pub fn serve_daemon_embedded(
             let name_c = accept_name.clone();
             let sink_c = accept_sink.clone();
             let busy_c = accept_busy.clone();
+            let cancel_c = accept_cancel.clone();
             let rec_c = accept_record.clone();
             let shutdown_c = accept_shutdown.clone();
             thread::spawn(move || {
                 handle_tcp_client(
-                    stream, hub_c, tx_c, inbox_c, root_c, name_c, sink_c, busy_c, rec_c, shutdown_c,
+                    stream, hub_c, tx_c, inbox_c, root_c, name_c, sink_c, busy_c, cancel_c, rec_c, shutdown_c,
                 );
             });
         }
@@ -534,6 +547,7 @@ fn handle_tcp_client(
     name: String,
     sink: EventSink,
     busy: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     record: ServerRecord,
     on_shutdown: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
@@ -609,7 +623,12 @@ fn handle_tcp_client(
         let signal = match cmd {
             ServeCommand::Auth { .. } => continue,
             ServeCommand::Detach | ServeCommand::Quit => break,
+            ServeCommand::Cancel => {
+                cancel.store(true, Ordering::Relaxed);
+                continue;
+            }
             ServeCommand::Shutdown => {
+                cancel.store(true, Ordering::Relaxed);
                 let _ = writeln!(direct_reply, r#"{{"status":"stopping"}}"#);
                 let _ = direct_reply.flush();
                 remove_server_record_if_pid(&root, record.pid);
@@ -1175,6 +1194,8 @@ mod tests {
         assert!(matches!(sd, ServeCommand::Shutdown));
         let st: ServeCommand = serde_json::from_str(r#"{"cmd":"status"}"#).unwrap();
         assert!(matches!(st, ServeCommand::Status));
+        let cn: ServeCommand = serde_json::from_str(r#"{"cmd":"cancel"}"#).unwrap();
+        assert!(matches!(cn, ServeCommand::Cancel));
     }
 
     #[test]

@@ -351,6 +351,17 @@ fn handle_key(
 
     // Input pane keys
     match key.code {
+        KeyCode::Esc => {
+            if state.is_running() {
+                if let Err(err) = backend.send_cancel() {
+                    state.push_system(format!("✗ cancel failed: {err}"));
+                } else {
+                    state.push_system("⏹ Cancelling current run...".to_owned());
+                }
+            } else {
+                state.selection = None;
+            }
+        }
         KeyCode::Up if alt => state.cycle_selected_tool(-1),
         KeyCode::Down if alt => state.cycle_selected_tool(1),
         KeyCode::Enter if shift || alt => state.insert_char('\n'),
@@ -363,6 +374,14 @@ fn handle_key(
             if trimmed == ":resume" {
                 let _ = backend.send_resume();
                 state.push_system("Resuming session...".to_owned());
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":stop" || trimmed == ":cancel" {
+                if let Err(err) = backend.send_cancel() {
+                    state.push_system(format!("✗ cancel failed: {err}"));
+                } else {
+                    state.push_system("⏹ Cancelling current run...".to_owned());
+                }
                 return KeyOutcome::Continue;
             }
             if trimmed == ":handoff" {
@@ -386,10 +405,21 @@ fn handle_key(
             if trimmed == ":restart" {
                 return KeyOutcome::Restart;
             }
-            if state.is_running() {
+            if state.is_running()
+                || matches!(state.last_run_outcome, Some(state::RunOutcome::Paused { .. }))
+            {
+                let resuming_pause = !state.is_running();
                 state.push_steer(trimmed.to_owned());
+                if resuming_pause {
+                    state.last_run_outcome = None;
+                    state.activity = ActivityMode::Thinking;
+                    state.phase_started = Some(std::time::Instant::now());
+                }
                 if let Err(err) = backend.send_steer(trimmed) {
                     state.push_system(format!("✗ steer failed: {err}"));
+                    if resuming_pause {
+                        state.activity = ActivityMode::Idle;
+                    }
                 }
             } else {
                 state.push_user_prompt(trimmed.to_owned());

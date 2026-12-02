@@ -151,6 +151,7 @@ struct HostContext {
     session: String,
     tui_args: Vec<String>,
     busy: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     tui_child: Mutex<Option<Child>>,
 }
 
@@ -261,6 +262,7 @@ fn main() {
     };
 
     let busy = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
 
     #[cfg(windows)]
     {
@@ -269,6 +271,7 @@ fn main() {
             session: opts.session.clone(),
             tui_args: opts.forwarded_tui_args.clone(),
             busy: busy.clone(),
+            cancel: cancel.clone(),
             tui_child: Mutex::new(None),
         });
         let _ = HOST_CTX.set(ctx.clone());
@@ -285,6 +288,7 @@ fn main() {
             &opts.cfg,
             0,
             busy,
+            cancel,
             None,
         ) {
             eprintln!("Error: {err}");
@@ -369,6 +373,10 @@ fn run_windows_tray(
     unsafe fn exit_host(hwnd: HWND, code: i32) -> ! {
         remove_tray_icon(hwnd);
         if let Some(ctx) = HOST_CTX.get() {
+            ctx.cancel.store(true, Ordering::Relaxed);
+            if ctx.busy.load(Ordering::Relaxed) {
+                thread::sleep(std::time::Duration::from_millis(80));
+            }
             session::remove_server_record(&ctx.root);
             ctx.kill_tui();
         }
@@ -546,6 +554,7 @@ fn run_windows_tray(
                 &cfg,
                 0,
                 host_ctx.busy.clone(),
+                host_ctx.cancel.clone(),
                 Some(on_shutdown),
             );
             // The host loop only returns when it could not serve (a duplicate workspace

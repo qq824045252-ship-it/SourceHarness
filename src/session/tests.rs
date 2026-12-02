@@ -179,14 +179,14 @@ fn exec_supports_stdin_without_workspace_pollution() {
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
     let cmd = if cfg!(windows) { "findstr \".*\"" } else { "cat" };
-    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "stdin": "alpha\nbeta\n"}), &mut crate::transport::NoopRunObserver).unwrap();
+    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "stdin": "alpha\nbeta\n"}), &mut crate::transport::NoopRunObserver, None).unwrap();
     assert_eq!(res["status"], "ok", "{res}");
     assert!(res["preview"].as_str().unwrap().contains("alpha"), "{res}");
     assert!(res["preview"].as_str().unwrap().contains("beta"), "{res}");
     assert_eq!(res["before_workspace_revision"], res["workspace_revision"]);
 
     let too_big = "x".repeat(super::exec::MAX_STDIN_BYTES + 1);
-    let rej = super::exec::run(&ctx, &mut journal, 1, "1.2.1", &json!({"command": cmd, "stdin": too_big}), &mut crate::transport::NoopRunObserver).unwrap();
+    let rej = super::exec::run(&ctx, &mut journal, 1, "1.2.1", &json!({"command": cmd, "stdin": too_big}), &mut crate::transport::NoopRunObserver, None).unwrap();
     assert_eq!(rej["code"], "INVALID_ARGUMENT", "{rej}");
 }
 
@@ -197,7 +197,7 @@ fn exec_timeout_kills_descendant_process_tree() {
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
     let cmd = if cfg!(windows) { "cmd /c ping -n 20 127.0.0.1 > nul" } else { "sh -c 'sleep 20'" };
     let started = std::time::Instant::now();
-    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "timeout_seconds": 1}), &mut crate::transport::NoopRunObserver).unwrap();
+    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "timeout_seconds": 1}), &mut crate::transport::NoopRunObserver, None).unwrap();
     assert_eq!(res["code"], "EXEC_TIMEOUT", "{res}");
     assert_eq!(res["timed_out"], true, "{res}");
     assert!(started.elapsed().as_secs_f32() < 5.0, "elapsed={:?}", started.elapsed());
@@ -592,4 +592,31 @@ fn beta() {}
     let plain = compact::read(&ctx, &mut journal, 1, &json!({"path": "sample.rs", "pattern": "gamma"})).unwrap();
     let plain_content = plain["content"].as_str().unwrap();
     assert!(!plain_content.contains("pass regex=true"), "{plain_content}");
+}
+
+#[test]
+fn exec_cancel_flag_aborts_and_records_cancelled_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/cancel")).unwrap();
+    let cmd = if cfg!(windows) { "ping -n 20 127.0.0.1 > nul" } else { "sleep 20" };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trigger = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        trigger.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let res = super::exec::run(
+        &ctx,
+        &mut journal,
+        1,
+        "1.1.1",
+        &json!({"command": cmd, "timeout_seconds": 10}),
+        &mut crate::transport::NoopRunObserver,
+        Some(cancel.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(res["status"], "error", "{res}");
+    assert_eq!(res["code"], "EXEC_CANCELLED", "{res}");
+    assert_eq!(res["timed_out"], false, "{res}");
 }

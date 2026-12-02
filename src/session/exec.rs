@@ -7,6 +7,7 @@ use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub(super) const MAX_COMMAND_BYTES: usize = 32768;
@@ -23,7 +24,7 @@ struct Args {
     stdin: Option<String>,
 }
 
-pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value, observer: &mut dyn RunObserver) -> Reply {
+pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value, observer: &mut dyn RunObserver, cancel: Option<&AtomicBool>) -> Reply {
     let args: Args = match parse(args) { Ok(args) => args, Err(error) => return Ok(error) };
     let timeout = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
@@ -84,7 +85,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         stdin: args.stdin.as_deref().map(str::as_bytes),
         stream_limit: STREAM_LIMIT,
         env_overrides: &[],
-        cancel: None,
+        cancel,
         on_progress: Some(&mut report_progress),
     })?;
     if let Some(error) = outcome.launch_error {

@@ -38,6 +38,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -48,6 +50,7 @@ pub struct Session {
     journal: Journal,
     inbox: InputInbox,
     options: Options,
+    cancel: Arc<AtomicBool>,
     _workspace_lock: File,
 }
 
@@ -140,7 +143,7 @@ impl Session {
             .open(ctx.root().join(".sourceharness/workspace.lock")).map_err(|e| e.to_string())?;
         lock.try_lock().map_err(|e| format!("Workspace already has an open SourceHarness session: {e}"))?;
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
-        let mut session = Self { ctx, journal, inbox, options, _workspace_lock: lock };
+        let mut session = Self { ctx, journal, inbox, options, cancel: Arc::new(AtomicBool::new(false)), _workspace_lock: lock };
         tools::resume_changesets(&session.ctx, &mut session.journal)?;
         let cp = session.checkpoint()?;
         if cp.run > 0 && cp.final_text.is_none() { session.inbox.lock()?.active_run = Some(cp.run); }
@@ -166,6 +169,10 @@ impl Session {
     }
 
     pub fn input_inbox(&self) -> InputInbox { self.inbox.clone() }
+
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> { self.cancel.clone() }
+
+    pub fn set_cancel_handle(&mut self, cancel: Arc<AtomicBool>) { self.cancel = cancel; }
 
     pub fn next_inbox_prompt(&self) -> Result<Option<usize>, String> {
         let cp = self.checkpoint()?;
@@ -197,6 +204,7 @@ impl Session {
         &mut self, client: &ResponsesClient, start: Start<'_>, observer: &mut dyn RunObserver,
         poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
     ) -> Result<String, String> {
+        self.cancel.store(false, Ordering::Relaxed);
         let definitions = compact::definitions(!self.options.commands.0.is_empty());
         let mut profile = json!({
             "model": client.config().model, "effort": client.config().reasoning_effort,
@@ -266,7 +274,8 @@ impl Session {
             let mut new_pause = None;
             while !cp.pending.is_empty() {
                 self.collect_steering(&mut cp, poll_steering)?;
-                let guarded = cp.guard_pause.is_some() || new_pause.is_some();
+                let cancelled = self.cancel.load(Ordering::Relaxed);
+                let guarded = cp.guard_pause.is_some() || new_pause.is_some() || cancelled;
                 if cp.queued_steering.is_empty() && !guarded {
                     let batch_len = self.parallel_prefix_len(&cp.pending);
                     if batch_len >= 2 {
@@ -289,6 +298,11 @@ impl Session {
             if let Some((mut metrics, start)) = turn.take() {
                 metrics.latency_ms = start.elapsed().as_millis();
                 observer.on_turn_complete(&metrics);
+            }
+            if self.cancel.swap(false, Ordering::Relaxed) {
+                self.journal.append(run, "paused", json!({"reason":"USER_CANCELLED","round":cp.round}))?;
+                observer.on_paused("USER_CANCELLED", cp.round);
+                return Err("Run cancelled by user. Use :resume or send a new prompt to continue.".to_owned());
             }
             self.collect_steering(&mut cp, poll_steering)?;
             if let Some(details) = new_pause.filter(|_| cp.queued_steering.is_empty()) {
@@ -670,7 +684,7 @@ impl Session {
         let result = match (call.name.as_str(), args.as_ref()) {
             (_, Err(err)) => json!({"status":"error","code":"INVALID_ARGUMENT","reason":err.to_string()}),
             ("read", Ok(args)) => compact::read(&self.ctx, &mut self.journal, run, args)?,
-            ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer)?,
+            ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()))?,
             ("rollback", Ok(args)) => rollback::run(&self.ctx, &mut self.journal, run, &call.operation, args)?,
             ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
             ("validate", Ok(args)) => compact::validate(&self.ctx, &mut self.journal, run, &call.operation, &self.options.commands, args)?,

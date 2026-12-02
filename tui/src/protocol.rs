@@ -412,6 +412,10 @@ impl BackendClient {
         self.send(json!({"cmd": "resume"}))
     }
 
+    pub fn send_cancel(&mut self) -> Result<(), String> {
+        self.send(json!({"cmd": "cancel"}))
+    }
+
     pub fn send_handoff(&mut self, note: Option<&str>) -> Result<(), String> {
         self.send(json!({"cmd": "handoff", "note": note}))
     }
