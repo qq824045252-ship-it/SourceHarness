@@ -10,7 +10,7 @@ use std::fmt::Write;
 pub(super) const INSTRUCTIONS: &str = "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. For exec, prefer argv=[\"program\", ...] for single commands (e.g. python, pytest, npm, cargo) to avoid shell quoting issues, or use command for POSIX chains/pipes; pass stdin (e.g. argv=[\"python\", \"-\"], stdin=\"...\") instead of creating temporary helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.";
 const MAX_READ_PATHS: usize = 8;
 
-pub(super) fn definitions() -> Vec<Value> {
+pub(super) fn definitions(has_checks: bool) -> Vec<Value> {
     let text = json!({"type":"string"});
     let line = json!({"type":"integer","minimum":1});
     let byte = json!({"type":"integer","minimum":0});
@@ -32,11 +32,16 @@ pub(super) fn definitions() -> Vec<Value> {
                     "content":text},"required":["path"]}}}), &[]),
         definition("write", "Create a new workspace UTF-8 file or replace a file completely. Prefer edit for targeted updates to existing files.",
             json!({"path":text,"content":text}), &["path","content"]),
-        definition("validate", "Run a configured external check against the current workspace snapshot (only when checks are configured). Omit check when only one is configured.",
-            json!({"check":text}), &[]),
         definition("rollback", "Undo edits and exec changes recorded in this session, including earlier runs, back to the latest passing validate or run start (or optional to_event). Optional paths restricts rollback to specific files; dry_run=true previews diffs without modifying files.",
             json!({"paths":{"type":"array","items":text,"minItems":1},"to_event":line,"dry_run":{"type":"boolean"}}), &[]),
     ];
+    if has_checks {
+        definitions.insert(
+            4,
+            definition("validate", "Run a configured external check against the current workspace snapshot. Omit check when only one is configured.",
+                json!({"check":text}), &[]),
+        );
+    }
     for tool in &mut definitions {
         tool["parameters"]["additionalProperties"] = json!(true);
     }

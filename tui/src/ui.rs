@@ -411,10 +411,21 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
         Span::styled(format!(" {toast}"), Style::default().fg(EMERALD))
     } else {
         match state.activity {
-            ActivityMode::Thinking => Span::styled(
-                format!(" {} Thinking... {:.1}s", state.spinner(), state.elapsed_sec()),
-                Style::default().fg(AMBER),
-            ),
+            ActivityMode::Thinking => {
+                if let Some(progress) = &state.running_tool_progress {
+                    let max_chars = (chunks[1].width as usize).saturating_sub(14).max(16);
+                    let clipped = clip_chars(progress, max_chars);
+                    Span::styled(
+                        format!(" {} {}", state.spinner(), clipped),
+                        Style::default().fg(SKY),
+                    )
+                } else {
+                    Span::styled(
+                        format!(" {} Thinking... {:.1}s", state.spinner(), state.elapsed_sec()),
+                        Style::default().fg(AMBER),
+                    )
+                }
+            }
             ActivityMode::Streaming => Span::styled(
                 " ▸ Streaming conclusion",
                 Style::default().fg(EMERALD),
@@ -450,6 +461,16 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     ]))
     .style(Style::default().bg(BG_MAIN));
     frame.render_widget(act_line, chunks[1]);
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
 }
 
 fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -630,13 +651,25 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState) {
 
         if ep.active {
             let live_line = match state.activity {
-                ActivityMode::Thinking => Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
-                    Span::styled(
-                        format!("{} T{} thinking {:.1}s", state.spinner(), turn_num, state.elapsed_sec()),
-                        Style::default().fg(AMBER),
-                    ),
-                ]),
+                ActivityMode::Thinking => {
+                    if let Some(progress) = &state.running_tool_progress {
+                        Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
+                            Span::styled(
+                                format!("{} {}", state.spinner(), progress),
+                                Style::default().fg(SKY),
+                            ),
+                        ])
+                    } else {
+                        Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
+                            Span::styled(
+                                format!("{} T{} thinking {:.1}s", state.spinner(), turn_num, state.elapsed_sec()),
+                                Style::default().fg(AMBER),
+                            ),
+                        ])
+                    }
+                }
                 ActivityMode::Streaming => Line::from(vec![
                     Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
                     Span::styled(format!("▸ T{} streaming live", turn_num), Style::default().fg(EMERALD)),

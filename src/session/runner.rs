@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) const SCRUB_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
@@ -25,6 +26,10 @@ pub(super) enum Launch<'a> {
     Direct { program: &'a Path, args: &'a [String] },
 }
 
+pub(super) type ProgressCallback<'a> = &'a mut dyn FnMut(u128, &str);
+
+pub(super) const PROGRESS_INTERVAL: Duration = Duration::from_millis(1500);
+
 pub(super) struct RunSpec<'a> {
     pub launch: Launch<'a>,
     pub cwd: &'a Path,
@@ -33,11 +38,14 @@ pub(super) struct RunSpec<'a> {
     pub stdin: Option<&'a [u8]>,
     pub stream_limit: u64,
     pub env_overrides: &'a [(String, String)],
+    pub cancel: Option<&'a AtomicBool>,
+    pub on_progress: Option<ProgressCallback<'a>>,
 }
 
 pub(super) struct RunOutcome {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub launch_error: Option<String>,
     pub stdout: Vec<u8>,
     pub stdout_clipped: bool,
@@ -47,14 +55,123 @@ pub(super) struct RunOutcome {
     pub backend: &'static str,
 }
 
-pub(super) fn run(spec: &RunSpec<'_>) -> Result<RunOutcome, String> {
+pub(super) enum WaitOutcome {
+    Finished(Option<i32>),
+    TimedOut,
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wait_with_progress(
+    guard: &mut ChildGuard,
+    started: Instant,
+    deadline: Instant,
+    poll_interval: Duration,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut Option<ProgressCallback<'_>>,
+    last_progress: &mut Instant,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    last_lens: &mut (u64, u64),
+) -> Result<WaitOutcome, String> {
+    loop {
+        match guard.try_wait() {
+            Ok(Some(code)) => return Ok(WaitOutcome::Finished(code)),
+            Ok(None) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Ok(WaitOutcome::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(WaitOutcome::TimedOut);
+                }
+                if on_progress.is_some() && last_progress.elapsed() >= PROGRESS_INTERVAL {
+                    *last_progress = Instant::now();
+                    let preview = read_latest_line(stdout_path, stderr_path, last_lens);
+                    if let Some(cb) = on_progress.as_deref_mut() {
+                        cb(started.elapsed().as_millis(), &preview);
+                    }
+                }
+                std::thread::sleep(poll_interval);
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+fn read_latest_line(stdout_path: &Path, stderr_path: &Path, last_lens: &mut (u64, u64)) -> String {
+    let out_len = std::fs::metadata(stdout_path).map(|m| m.len()).unwrap_or(0);
+    let err_len = std::fs::metadata(stderr_path).map(|m| m.len()).unwrap_or(0);
+    let (primary, secondary) = if err_len > last_lens.1 {
+        (stderr_path, stdout_path)
+    } else if out_len > last_lens.0 {
+        (stdout_path, stderr_path)
+    } else if err_len > 0 {
+        (stderr_path, stdout_path)
+    } else {
+        (stdout_path, stderr_path)
+    };
+    *last_lens = (out_len, err_len);
+    let first = read_tail_line(primary);
+    if !first.is_empty() {
+        first
+    } else {
+        read_tail_line(secondary)
+    }
+}
+
+fn read_tail_line(path: &Path) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return String::new();
+    }
+    let start = len.saturating_sub(4096);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.take(4096).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    for raw in text.split(['\n', '\r']).rev() {
+        let cleaned = strip_ansi_csi(raw);
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            return crate::budget::truncate_utf8_bytes(trimmed, 160).0.to_owned();
+        }
+    }
+    String::new()
+}
+
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub(super) fn run(spec: &mut RunSpec<'_>) -> Result<RunOutcome, String> {
     #[cfg(windows)]
     let git_bash = matches!(spec.launch, Launch::Shell(_)).then(find_git_bash).flatten();
     #[cfg(windows)]
     let mut force_cmd_fallback = false;
     #[cfg(windows)]
     if let Launch::Shell(command) = spec.launch {
-        match super::mini_shell::try_run(spec, command, git_bash.is_some())? {
+        match super::mini_shell::try_run(spec, command)? {
             super::mini_shell::ExecAttempt::Ran(outcome) => return Ok(outcome),
             super::mini_shell::ExecAttempt::Fallback(super::mini_shell::Fallback::Cmd) => {
                 force_cmd_fallback = true;
@@ -64,8 +181,8 @@ pub(super) fn run(spec: &RunSpec<'_>) -> Result<RunOutcome, String> {
     }
 
     let started = Instant::now();
-    let mut stdout_file = tempfile::tempfile().map_err(|e| e.to_string())?;
-    let mut stderr_file = tempfile::tempfile().map_err(|e| e.to_string())?;
+    let mut stdout_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let mut stderr_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
 
     let stdin_cfg = match spec.stdin {
         Some(input) => {
@@ -100,8 +217,8 @@ pub(super) fn run(spec: &RunSpec<'_>) -> Result<RunOutcome, String> {
     };
     cmd.current_dir(spec.cwd)
         .stdin(stdin_cfg)
-        .stdout(stdout_file.try_clone().map_err(|e| e.to_string())?)
-        .stderr(stderr_file.try_clone().map_err(|e| e.to_string())?);
+        .stdout(stdout_tmp.as_file().try_clone().map_err(|e| e.to_string())?)
+        .stderr(stderr_tmp.as_file().try_clone().map_err(|e| e.to_string())?);
     for key in SCRUB_ENV_KEYS {
         cmd.env_remove(key);
     }
@@ -112,30 +229,41 @@ pub(super) fn run(spec: &RunSpec<'_>) -> Result<RunOutcome, String> {
         cmd.env(key, value);
     }
 
-    let (exit_code, timed_out, launch_error) = match ChildGuard::spawn(cmd) {
+    let (exit_code, timed_out, cancelled, launch_error) = match ChildGuard::spawn(cmd) {
         Ok(mut guard) => {
             let deadline = Instant::now() + spec.timeout;
-            let outcome = loop {
-                match guard.try_wait() {
-                    Ok(Some(code)) => break (code, false, None),
-                    Ok(None) if Instant::now() < deadline => std::thread::sleep(spec.poll_interval),
-                    Ok(None) => break (None, true, None),
-                    Err(err) => return Err(err.to_string()),
-                }
+            let mut last_progress = started;
+            let mut last_lens = (0u64, 0u64);
+            let outcome = match wait_with_progress(
+                &mut guard,
+                started,
+                deadline,
+                spec.poll_interval,
+                spec.cancel,
+                &mut spec.on_progress,
+                &mut last_progress,
+                stdout_tmp.path(),
+                stderr_tmp.path(),
+                &mut last_lens,
+            )? {
+                WaitOutcome::Finished(code) => (code, false, false, None),
+                WaitOutcome::TimedOut => (None, true, false, None),
+                WaitOutcome::Cancelled => (None, false, true, None),
             };
             // Kill and reap the whole tree before reading the streams, so no
             // surviving grandchild can write into them while we copy.
             drop(guard);
             outcome
         }
-        Err(err) => (None, false, Some(err.to_string())),
+        Err(err) => (None, false, false, Some(err.to_string())),
     };
 
-    let (stdout, stdout_clipped) = read_stream(&mut stdout_file, spec.stream_limit).map_err(|e| e.to_string())?;
-    let (stderr, stderr_clipped) = read_stream(&mut stderr_file, spec.stream_limit).map_err(|e| e.to_string())?;
+    let (stdout, stdout_clipped) = read_stream(stdout_tmp.as_file_mut(), spec.stream_limit).map_err(|e| e.to_string())?;
+    let (stderr, stderr_clipped) = read_stream(stderr_tmp.as_file_mut(), spec.stream_limit).map_err(|e| e.to_string())?;
     Ok(RunOutcome {
         exit_code,
         timed_out,
+        cancelled,
         launch_error,
         stdout,
         stdout_clipped,
@@ -457,7 +585,7 @@ mod tests {
         } else {
             "sleep 30 > held.txt & echo pid=$!; echo done"
         };
-        let out = run(&RunSpec {
+        let out = run(&mut RunSpec {
             launch: Launch::Shell(command),
             cwd: dir.path(),
             timeout: Duration::from_secs(10),
@@ -465,6 +593,8 @@ mod tests {
             stdin: None,
             stream_limit: 64 * 1024,
             env_overrides: &[],
+            cancel: None,
+            on_progress: None,
         })
         .unwrap();
         assert_eq!(out.launch_error, None);
@@ -505,7 +635,7 @@ mod tests {
         } else {
             "echo before_hang; sleep 30"
         };
-        let out = run(&RunSpec {
+        let out = run(&mut RunSpec {
             launch: Launch::Shell(command),
             cwd: dir.path(),
             timeout: Duration::from_millis(600),
@@ -513,6 +643,8 @@ mod tests {
             stdin: None,
             stream_limit: 64 * 1024,
             env_overrides: &[],
+            cancel: None,
+            on_progress: None,
         })
         .unwrap();
         assert!(out.timed_out);
@@ -530,7 +662,7 @@ mod tests {
         };
         std::env::set_var("OPENAI_API_KEY", "secret");
         let overrides = vec![("SH_TEST_VAR".to_owned(), "ok".to_owned())];
-        let out = run(&RunSpec {
+        let out = run(&mut RunSpec {
             launch: Launch::Shell(command),
             cwd: dir.path(),
             timeout: Duration::from_secs(10),
@@ -538,6 +670,8 @@ mod tests {
             stdin: None,
             stream_limit: 64 * 1024,
             env_overrides: &overrides,
+            cancel: None,
+            on_progress: None,
         })
         .unwrap();
         std::env::remove_var("OPENAI_API_KEY");
@@ -558,7 +692,7 @@ mod tests {
         } else {
             "printf '%s\\n' \"hello world\" | grep \"hello\""
         };
-        let out = run(&RunSpec {
+        let out = run(&mut RunSpec {
             launch: Launch::Shell(command),
             cwd: dir.path(),
             timeout: Duration::from_secs(10),
@@ -566,9 +700,49 @@ mod tests {
             stdin: None,
             stream_limit: 64 * 1024,
             env_overrides: &[],
+            cancel: None,
+            on_progress: None,
         })
         .unwrap();
         assert_eq!(out.exit_code, Some(0));
         assert!(String::from_utf8_lossy(&out.stdout).contains("hello world"));
+    }
+
+    #[test]
+    fn cancel_flag_terminates_running_command_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 > nul"
+        } else {
+            "sleep 30"
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let out = run(&mut RunSpec {
+            launch: Launch::Shell(command),
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+            cancel: Some(&cancel),
+            on_progress: None,
+        })
+        .unwrap();
+        assert!(out.cancelled);
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, None);
+    }
+
+    #[test]
+    fn tail_line_strips_ansi_and_picks_latest_non_empty() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, "first line\n\x1b[32m   Compiling\x1b[0m foo v0.1.0\r\n\n").unwrap();
+        assert_eq!(read_tail_line(tmp.path()), "Compiling foo v0.1.0");
     }
 }

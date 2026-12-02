@@ -586,7 +586,7 @@ impl Session {
         // whole conversation can be read from the prompt cache. `tool_choice: none` is deliberately
         // absent: this gateway strips the tools array when it is set, which defeats the cache and
         // costs more than the prompt's "do not call tools" instruction saves.
-        let definitions = super::compact::definitions();
+        let definitions = super::compact::definitions(!self.options.commands.0.is_empty());
         let body = client.request_body(&input, Some(super::compact::INSTRUCTIONS), &definitions);
         match client.send_turn(&body, &mut NoopRunObserver) {
             Ok(response) => {

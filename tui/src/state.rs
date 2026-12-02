@@ -255,6 +255,7 @@ pub struct AppState {
     pub phase_started: Option<Instant>,
     pub turn_started: Option<Instant>,
     pub running_tool_label: String,
+    pub running_tool_progress: Option<String>,
     pub scroll_from_bottom: u16,
     pub input: String,
     pub cursor_byte: usize,
@@ -309,6 +310,7 @@ impl AppState {
             phase_started: None,
             turn_started: None,
             running_tool_label: String::new(),
+            running_tool_progress: None,
             scroll_from_bottom: 0,
             input: String::new(),
             cursor_byte: 0,
@@ -752,6 +754,7 @@ impl AppState {
                 self.metrics.tok_calibrated = false;
                 self.step_in_turn = 0;
                 self.stream_samples.clear();
+                self.running_tool_progress = None;
                 self.activity = ActivityMode::Thinking;
                 self.phase_started = Some(Instant::now());
                 self.turn_started = Some(Instant::now());
@@ -799,6 +802,7 @@ impl AppState {
                         self.metrics.ttft_sec = Some(started.elapsed().as_secs_f64());
                     }
                 }
+                self.running_tool_progress = None;
                 self.activity = ActivityMode::Streaming;
                 let est = estimate_tokens(&delta);
                 self.stream_samples.push_back((Instant::now(), est));
@@ -851,6 +855,33 @@ impl AppState {
                 }
                 self.select_latest_timeline_if_unfocused();
             }
+            WireEvent::ToolProgress {
+                name,
+                target,
+                elapsed_ms,
+                preview,
+            } => {
+                let secs = elapsed_ms / 1000;
+                let elapsed = if secs >= 60 {
+                    format!("{}m{:02}s", secs / 60, secs % 60)
+                } else {
+                    format!("{secs}s")
+                };
+                let short_target: String = target.chars().take(42).collect();
+                let mut label = if short_target.is_empty() {
+                    format!("{name} · {elapsed}")
+                } else {
+                    format!("{name} {short_target} · {elapsed}")
+                };
+                let trimmed = preview.trim();
+                if !trimmed.is_empty() {
+                    let short_preview: String = trimmed.chars().take(72).collect();
+                    label.push_str(" · ");
+                    label.push_str(&short_preview);
+                }
+                self.running_tool_progress = Some(label);
+                self.activity = ActivityMode::Thinking;
+            }
             WireEvent::ToolCall {
                 turn,
                 event_seq,
@@ -900,6 +931,7 @@ impl AppState {
                         });
                     }
                 }
+                self.running_tool_progress = None;
                 self.running_tool_label = format!("[{turn_step}] {name} {target}");
                 self.activity = ActivityMode::Thinking;
                 self.phase_started = Some(Instant::now());
@@ -977,6 +1009,7 @@ impl AppState {
             }
             WireEvent::Paused { reason, round } => {
                 self.finish_streaming_entries();
+                self.running_tool_progress = None;
                 self.activity = ActivityMode::Idle;
                 self.last_run_outcome = Some(RunOutcome::Paused { round });
                 self.push_system(format!("⏸ Paused at turn {round}: {reason}"));
@@ -1010,6 +1043,7 @@ impl AppState {
                 wall_ms,
             } => {
                 self.finish_streaming_entries();
+                self.running_tool_progress = None;
                 self.activity = ActivityMode::Idle;
                 self.phase_started = None;
                 if status == "ok" {

@@ -561,7 +561,17 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
         _ => return Ok(rejected("INVALID_ARGUMENT", "Supply either path or result_ref with pattern.")),
     };
     let mut header = if hits.is_empty() {
-        format!("No matches for {pat:?}.\n")
+        let looks_like_regex = re.is_none()
+            && (pat.contains('|')
+                || pat.contains(".*")
+                || pat.contains(".+")
+                || pat.starts_with('^')
+                || pat.ends_with('$'));
+        if looks_like_regex {
+            format!("No literal matches for {pat:?} (pass regex=true for regex matching).\n")
+        } else {
+            format!("No matches for {pat:?}.\n")
+        }
     } else if total > hits.len() {
         let cap_note = if per_file_capped { format!(", up to {MAX_HITS_PER_FILE_IN_DIR}/file") } else { String::new() };
         format!("{total} matches across {} file(s) (showing {}{cap_note}):\n", file_counts.len(), hits.len())

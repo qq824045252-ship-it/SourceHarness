@@ -201,7 +201,7 @@ pub(super) struct ExecutedValidation {
 
 pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool, Option<i32>, bool, String), String> {
     let env = env_pairs(&config.env);
-    let outcome = super::runner::run(&super::runner::RunSpec {
+    let outcome = super::runner::run(&mut super::runner::RunSpec {
         launch: super::runner::Launch::Direct { program: &config.program, args: &config.args },
         cwd: dir,
         timeout: Duration::from_secs(config.timeout_seconds.unwrap_or(120)),
@@ -209,6 +209,8 @@ pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool,
         stdin: None,
         stream_limit: 64 * 1024,
         env_overrides: &env,
+        cancel: None,
+        on_progress: None,
     })?;
     let mut text = output::merge_clean_streams(&outcome.stdout, &outcome.stderr, false);
     if let Some(error) = outcome.launch_error {
@@ -386,7 +388,7 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
         let _ = fs::remove_dir_all(&path);
     }
     let env = env_pairs(&prep.config.env);
-    let outcome = super::runner::run(&super::runner::RunSpec {
+    let outcome = super::runner::run(&mut super::runner::RunSpec {
         launch: super::runner::Launch::Direct { program: &prep.config.program, args: &prep.config.args },
         cwd: &prep.snapshot,
         timeout: Duration::from_secs(prep.config.timeout_seconds.unwrap_or(120)),
@@ -394,6 +396,8 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
         stdin: None,
         stream_limit: 8 * 1024 * 1024,
         env_overrides: &env,
+        cancel: None,
+        on_progress: None,
     })?;
     let input_revisions_after = prep.config.input_revisions();
     let mut artifact_files = BTreeMap::new();

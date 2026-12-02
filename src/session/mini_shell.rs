@@ -9,20 +9,25 @@
 //! - `<`, `>`, `>>`, `2>`, `2>>`, `2>&1` redirections (`/dev/null` and `nul`)
 //! - builtins: `cd`, `export`, `unset`, `pwd`, `echo`, `true`, `false`
 //!
+//! Also handles `~` home expansion, zero-dependency path globs (`*`, `?`, `**`),
+//! and MSYS `/<drive>/...` path normalization on Windows while keeping `$PWD`
+//! synchronized to native OS paths.
+//!
 //! Commands outside this subset return a typed [`Fallback`] so `runner::run`
 //! routes Windows `cmd` constructs (`%VAR%`, `start`, `dir`, ...) to `cmd.exe`
-//! and complex POSIX constructs (`for`/`if`, `$(...)`, `<<`, globs, streaming
-//! pipes when Git Bash is installed) to Git Bash.
+//! and complex POSIX constructs (`for`/`if`, `$(...)`, `<<`, subshells, `&`)
+//! to Git Bash.
 
 use super::runner::{
-    read_stream, resolve_program_in_env, ChildGuard, RunOutcome, RunSpec, NON_INTERACTIVE_ENV,
-    SCRUB_ENV_KEYS,
+    read_stream, resolve_program_in_env, wait_with_progress, ChildGuard, ProgressCallback,
+    RunOutcome, RunSpec, WaitOutcome, NON_INTERACTIVE_ENV, SCRUB_ENV_KEYS,
 };
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,9 +58,27 @@ struct Word {
 impl Word {
     fn expand(&self, env: &BTreeMap<String, String>) -> String {
         let mut out = String::new();
-        for seg in &self.segments {
+        for (idx, seg) in self.segments.iter().enumerate() {
             match seg {
-                Segment::Lit(s) => out.push_str(s),
+                Segment::Lit(s) => {
+                    if idx == 0
+                        && !self.was_quoted
+                        && (s == "~" || s.starts_with("~/") || s.starts_with("~\\"))
+                    {
+                        if let Some(home) =
+                            lookup_env(env, "HOME").or_else(|| lookup_env(env, "USERPROFILE"))
+                        {
+                            if s == "~" {
+                                out.push_str(home);
+                            } else {
+                                out.push_str(home.trim_end_matches(['/', '\\']));
+                                out.push_str(&s[1..]);
+                            }
+                            continue;
+                        }
+                    }
+                    out.push_str(s);
+                }
                 Segment::Var(name) => {
                     if let Some(val) = lookup_env(env, name) {
                         out.push_str(val);
@@ -64,6 +87,14 @@ impl Word {
             }
         }
         out
+    }
+
+    fn has_unquoted_glob(&self) -> bool {
+        !self.was_quoted
+            && self
+                .segments
+                .iter()
+                .any(|s| matches!(s, Segment::Lit(l) if l.contains('*') || l.contains('?')))
     }
 
     fn as_plain_literal(&self) -> Option<&str> {
@@ -442,7 +473,7 @@ fn parse_var(chars: &[char], idx: usize) -> Result<Option<(String, usize)>, Fall
     Ok(None)
 }
 
-fn parse_script(input: &str, prefer_streaming_pipe: bool) -> Result<Script, Fallback> {
+fn parse_script(input: &str) -> Result<Script, Fallback> {
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
         return Err(Fallback::Posix);
@@ -479,7 +510,7 @@ fn parse_script(input: &str, prefer_streaming_pipe: bool) -> Result<Script, Fall
                 idx += 1;
             }
             Token::Pipe => {
-                if prefer_streaming_pipe || cmd.argv.is_empty() {
+                if cmd.argv.is_empty() {
                     return Err(Fallback::Posix);
                 }
                 pipeline.push(cmd);
@@ -529,22 +560,6 @@ fn parse_script(input: &str, prefer_streaming_pipe: bool) -> Result<Script, Fall
                         }
                     }
                 }
-                if !word.was_quoted
-                    && matches!(
-                        word.segments.first(),
-                        Some(Segment::Lit(l)) if l == "~" || l.starts_with("~/") || l.starts_with("~\\")
-                    )
-                {
-                    return Err(Fallback::Posix);
-                }
-                if !word.was_quoted
-                    && word
-                        .segments
-                        .iter()
-                        .any(|s| matches!(s, Segment::Lit(l) if l.contains('*') || l.contains('?')))
-                {
-                    return Err(Fallback::Posix);
-                }
                 cmd.argv.push(word.clone());
                 idx += 1;
             }
@@ -588,14 +603,238 @@ fn is_null_device(path: &str) -> bool {
     path == "/dev/null" || path.eq_ignore_ascii_case("nul")
 }
 
+const MAX_GLOB_MATCHES: usize = 2048;
+
+fn normalize_msys_drive_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && (bytes.len() == 2 || bytes[2] == b'/')
+    {
+        let drive = (bytes[1] as char).to_ascii_uppercase();
+        let rest = if bytes.len() > 3 { &path[3..] } else { "" };
+        let rest_win = rest.replace('/', "\\");
+        return Some(format!("{drive}:\\{rest_win}"));
+    }
+    None
+}
+
+fn normalize_path_str(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        normalize_msys_drive_path(path).unwrap_or_else(|| path.to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if rest.as_bytes().get(1) == Some(&b':') {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = if cfg!(windows) {
+        pattern.to_lowercase().chars().collect()
+    } else {
+        pattern.chars().collect()
+    };
+    let txt: Vec<char> = if cfg!(windows) {
+        text.to_lowercase().chars().collect()
+    } else {
+        text.chars().collect()
+    };
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut match_t = 0usize;
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star_p = Some(p);
+            match_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            match_t += 1;
+            t = match_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+fn join_display(prefix: &str, seg: &str) -> String {
+    if prefix.is_empty() {
+        seg.to_owned()
+    } else if prefix.ends_with('/') || prefix.ends_with('\\') {
+        format!("{prefix}{seg}")
+    } else {
+        format!("{prefix}/{seg}")
+    }
+}
+
+fn collect_recursive_dirs(
+    dir: &Path,
+    disp: &str,
+    out: &mut Vec<(PathBuf, String)>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    out.push((dir.to_path_buf(), disp.to_owned()));
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            let p = e.path();
+            p.is_dir().then_some((name, p))
+        })
+        .collect();
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in subdirs {
+        if out.len() >= limit {
+            break;
+        }
+        let next_disp = join_display(disp, &name);
+        collect_recursive_dirs(&path, &next_disp, out, limit);
+    }
+}
+
+fn expand_glob(cwd: &Path, pattern: &str) -> Vec<String> {
+    let norm = normalize_path_str(pattern);
+    let bytes = norm.as_bytes();
+    let (base_dir, display_prefix, segments): (PathBuf, String, Vec<&str>) =
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = &norm[..2];
+            let rest = norm[2..].trim_start_matches(['/', '\\']);
+            (
+                PathBuf::from(format!("{drive}\\")),
+                format!("{drive}/"),
+                rest.split(['/', '\\']).filter(|s| !s.is_empty()).collect(),
+            )
+        } else if let Some(rest) = norm.strip_prefix('/') {
+            (
+                PathBuf::from("/"),
+                "/".to_owned(),
+                rest.split('/').filter(|s| !s.is_empty()).collect(),
+            )
+        } else {
+            (
+                cwd.to_path_buf(),
+                String::new(),
+                norm.split(['/', '\\']).filter(|s| !s.is_empty()).collect(),
+            )
+        };
+
+    if segments.is_empty() {
+        return vec![pattern.to_owned()];
+    }
+
+    let mut candidates = vec![(base_dir, display_prefix)];
+    for seg in segments {
+        let mut next = Vec::new();
+        if seg == "**" {
+            for (dir, disp) in &candidates {
+                collect_recursive_dirs(dir, disp, &mut next, MAX_GLOB_MATCHES);
+                if next.len() >= MAX_GLOB_MATCHES {
+                    break;
+                }
+            }
+        } else if seg.contains('*') || seg.contains('?') {
+            let match_hidden = seg.starts_with('.');
+            for (dir, disp) in &candidates {
+                let Ok(rd) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                let mut matched: Vec<(String, PathBuf)> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_str()?.to_owned();
+                        if !match_hidden && name.starts_with('.') {
+                            return None;
+                        }
+                        glob_match(seg, &name).then(|| (name, e.path()))
+                    })
+                    .collect();
+                matched.sort_by(|a, b| a.0.cmp(&b.0));
+                for (name, path) in matched {
+                    if next.len() >= MAX_GLOB_MATCHES {
+                        break;
+                    }
+                    next.push((path, join_display(disp, &name)));
+                }
+            }
+        } else {
+            for (dir, disp) in &candidates {
+                let p = dir.join(seg);
+                if seg == "." || seg == ".." || p.exists() {
+                    next.push((p, join_display(disp, seg)));
+                }
+            }
+        }
+        if next.is_empty() {
+            return vec![pattern.to_owned()];
+        }
+        candidates = next;
+    }
+
+    let mut results: Vec<String> = candidates.into_iter().map(|(_, disp)| disp).collect();
+    results.sort();
+    results.dedup();
+    if results.is_empty() {
+        vec![pattern.to_owned()]
+    } else {
+        results
+    }
+}
+
+fn expand_argv(words: &[Word], cwd: &Path, env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    for w in words {
+        let expanded = w.expand(env);
+        if w.has_unquoted_glob() {
+            out.extend(expand_glob(cwd, &expanded));
+        } else {
+            out.push(expanded);
+        }
+    }
+    out
+}
+
 fn open_redir_file(cwd: &Path, path: &str, read: bool, append: bool) -> io::Result<Option<File>> {
     if is_null_device(path) {
         return Ok(None);
     }
-    let full = if Path::new(path).is_absolute() {
-        PathBuf::from(path)
+    let norm = normalize_path_str(path);
+    let full = if Path::new(&norm).is_absolute() {
+        PathBuf::from(&norm)
     } else {
-        cwd.join(path)
+        cwd.join(&norm)
     };
     let file = if read {
         File::open(full)?
@@ -629,23 +868,26 @@ fn build_base_env(overrides: &[(String, String)]) -> BTreeMap<String, String> {
 }
 
 pub(super) fn try_run(
-    spec: &RunSpec<'_>,
+    spec: &mut RunSpec<'_>,
     command: &str,
-    prefer_streaming_pipe: bool,
 ) -> Result<ExecAttempt, String> {
-    let script = match parse_script(command, prefer_streaming_pipe) {
+    let script = match parse_script(command) {
         Ok(script) => script,
         Err(fallback) => return Ok(ExecAttempt::Fallback(fallback)),
     };
 
     let started = Instant::now();
     let deadline = started + spec.timeout;
-    let mut stdout_file = tempfile::tempfile().map_err(|e| e.to_string())?;
-    let mut stderr_file = tempfile::tempfile().map_err(|e| e.to_string())?;
-    let mut cwd = spec.cwd.to_path_buf();
+    let mut last_progress = started;
+    let mut last_lens = (0u64, 0u64);
+    let mut stdout_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let mut stderr_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let mut cwd = strip_verbatim_prefix(spec.cwd.to_path_buf());
     let mut env = build_base_env(spec.env_overrides);
+    set_env(&mut env, "PWD".to_owned(), cwd.display().to_string());
     let mut last_exit: Option<i32> = Some(0);
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut launch_error: Option<String> = None;
     let mut stdin_remaining = spec.stdin;
 
@@ -655,6 +897,11 @@ pub(super) fn try_run(
             Cond::And if !prev_ok => continue,
             Cond::Or if prev_ok => continue,
             _ => {}
+        }
+        if spec.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            cancelled = true;
+            last_exit = None;
+            break;
         }
         if Instant::now() >= deadline {
             timed_out = true;
@@ -672,33 +919,47 @@ pub(super) fn try_run(
                 last_exit = Some(0);
                 continue;
             }
-            let argv: Vec<String> = cmd.argv.iter().map(|w| w.expand(&env)).collect();
+            let argv = expand_argv(&cmd.argv, &cwd, &env);
             if let Some(code) = try_builtin(
                 &argv,
                 &cmd.redirs,
                 &mut cwd,
                 &mut env,
-                &mut stdout_file,
-                &mut stderr_file,
+                stdout_tmp.as_file_mut(),
+                stderr_tmp.as_file_mut(),
             )? {
                 last_exit = Some(code);
                 continue;
             }
         }
 
+        let stdout_path = stdout_tmp.path().to_path_buf();
+        let stderr_path = stderr_tmp.path().to_path_buf();
         match run_pipeline(
             &pipeline,
             &cwd,
             &env,
             stage_stdin,
-            &mut stdout_file,
-            &mut stderr_file,
+            stdout_tmp.as_file_mut(),
+            stderr_tmp.as_file_mut(),
+            &stdout_path,
+            &stderr_path,
+            started,
             deadline,
             spec.poll_interval,
+            spec.cancel,
+            &mut spec.on_progress,
+            &mut last_progress,
+            &mut last_lens,
         )? {
             PipeOutcome::Finished(code) => last_exit = code,
             PipeOutcome::TimedOut => {
                 timed_out = true;
+                last_exit = None;
+                break;
+            }
+            PipeOutcome::Cancelled => {
+                cancelled = true;
                 last_exit = None;
                 break;
             }
@@ -711,12 +972,13 @@ pub(super) fn try_run(
     }
 
     let (stdout, stdout_clipped) =
-        read_stream(&mut stdout_file, spec.stream_limit).map_err(|e| e.to_string())?;
+        read_stream(stdout_tmp.as_file_mut(), spec.stream_limit).map_err(|e| e.to_string())?;
     let (stderr, stderr_clipped) =
-        read_stream(&mut stderr_file, spec.stream_limit).map_err(|e| e.to_string())?;
+        read_stream(stderr_tmp.as_file_mut(), spec.stream_limit).map_err(|e| e.to_string())?;
     Ok(ExecAttempt::Ran(RunOutcome {
         exit_code: last_exit,
         timed_out,
+        cancelled,
         launch_error,
         stdout,
         stdout_clipped,
@@ -741,14 +1003,16 @@ fn try_builtin(
         "false" => Ok(Some(1)),
         "cd" => {
             let target = argv.get(1).map_or(".", String::as_str);
-            let next = if Path::new(target).is_absolute() {
-                PathBuf::from(target)
+            let norm = normalize_path_str(target);
+            let next = if Path::new(&norm).is_absolute() {
+                PathBuf::from(&norm)
             } else {
-                cwd.join(target)
+                cwd.join(&norm)
             };
-            match next.canonicalize() {
+            match next.canonicalize().map(strip_verbatim_prefix) {
                 Ok(dir) if dir.is_dir() => {
                     *cwd = dir;
+                    set_env(env, "PWD".to_owned(), cwd.display().to_string());
                     Ok(Some(0))
                 }
                 Ok(_) => {
@@ -833,6 +1097,7 @@ fn write_builtin_output(
 enum PipeOutcome {
     Finished(Option<i32>),
     TimedOut,
+    Cancelled,
     LaunchError(String),
 }
 
@@ -844,8 +1109,15 @@ fn run_pipeline(
     initial_stdin: Option<&[u8]>,
     stdout_file: &mut File,
     stderr_file: &mut File,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    started: Instant,
     deadline: Instant,
     poll_interval: std::time::Duration,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut Option<ProgressCallback<'_>>,
+    last_progress: &mut Instant,
+    last_lens: &mut (u64, u64),
 ) -> Result<PipeOutcome, String> {
     let mut pipe_in: Option<File> = match initial_stdin {
         Some(bytes) => {
@@ -865,7 +1137,7 @@ fn run_pipeline(
             let expanded = v.expand(&stage_env);
             set_env(&mut stage_env, k.clone(), expanded);
         }
-        let argv: Vec<String> = stage.argv.iter().map(|w| w.expand(&stage_env)).collect();
+        let argv = expand_argv(&stage.argv, cwd, &stage_env);
         if argv.is_empty() {
             continue;
         }
@@ -898,8 +1170,9 @@ fn run_pipeline(
             }
         }
 
+        let prog_str = normalize_path_str(&argv[0]);
         let program = resolve_program_in_env(
-            &argv[0],
+            &prog_str,
             cwd,
             lookup_env(&stage_env, "PATH"),
             lookup_env(&stage_env, "PATHEXT"),
@@ -956,13 +1229,21 @@ fn run_pipeline(
 
         match ChildGuard::spawn(cmd) {
             Ok(mut guard) => {
-                let outcome = loop {
-                    match guard.try_wait() {
-                        Ok(Some(code)) => break PipeOutcome::Finished(code),
-                        Ok(None) if Instant::now() < deadline => std::thread::sleep(poll_interval),
-                        Ok(None) => break PipeOutcome::TimedOut,
-                        Err(err) => return Err(err.to_string()),
-                    }
+                let outcome = match wait_with_progress(
+                    &mut guard,
+                    started,
+                    deadline,
+                    poll_interval,
+                    cancel,
+                    on_progress,
+                    last_progress,
+                    stdout_path,
+                    stderr_path,
+                    last_lens,
+                )? {
+                    WaitOutcome::Finished(code) => PipeOutcome::Finished(code),
+                    WaitOutcome::TimedOut => PipeOutcome::TimedOut,
+                    WaitOutcome::Cancelled => PipeOutcome::Cancelled,
                 };
                 drop(guard);
                 match outcome {
@@ -989,22 +1270,25 @@ mod tests {
 
     #[test]
     fn routes_posix_vs_cmd_fallbacks_cleanly() {
-        assert!(parse_script("FOO=1 python -c 'print(\"hi\")' && echo ok", false).is_ok());
-        assert!(parse_script("cd sub && npm run build 2>&1", false).is_ok());
+        assert!(parse_script("FOO=1 python -c 'print(\"hi\")' && echo ok").is_ok());
+        assert!(parse_script("cd sub && npm run build 2>&1").is_ok());
+        assert!(parse_script("echo hi | cat").is_ok());
+        assert!(parse_script("PATH=~/.cargo/bin:$PATH cargo check 2>&1 | tail -n 20").is_ok());
+        assert!(parse_script("ls src/*.rs").is_ok());
         assert_eq!(
-            parse_script("start /B ping -n 5 127.0.0.1 & echo done", true).unwrap_err(),
+            parse_script("start /B ping -n 5 127.0.0.1 & echo done").unwrap_err(),
             Fallback::Cmd
         );
         assert_eq!(
-            parse_script("echo %CI%", true).unwrap_err(),
+            parse_script("echo %CI%").unwrap_err(),
             Fallback::Cmd
         );
         assert_eq!(
-            parse_script("for f in a b; do echo $f; done", true).unwrap_err(),
+            parse_script("for f in a b; do echo $f; done").unwrap_err(),
             Fallback::Posix
         );
         assert_eq!(
-            parse_script("echo hi | cat", true).unwrap_err(),
+            parse_script("echo $(pwd)").unwrap_err(),
             Fallback::Posix
         );
     }
@@ -1014,7 +1298,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         let ExecAttempt::Ran(out) = try_run(
-            &RunSpec {
+            &mut RunSpec {
                 launch: super::super::runner::Launch::Shell(""),
                 cwd: dir.path(),
                 timeout: Duration::from_secs(5),
@@ -1022,9 +1306,10 @@ mod tests {
                 stdin: None,
                 stream_limit: 64 * 1024,
                 env_overrides: &[],
+                cancel: None,
+                on_progress: None,
             },
             "export GREET='hello world' && cd sub && echo \"$GREET\" > out.txt && echo done",
-            false,
         )
         .unwrap() else {
             panic!("should execute inside mini_shell");
@@ -1042,7 +1327,7 @@ mod tests {
     fn respects_and_or_short_circuit_semantics() {
         let dir = tempfile::tempdir().unwrap();
         let ExecAttempt::Ran(out) = try_run(
-            &RunSpec {
+            &mut RunSpec {
                 launch: super::super::runner::Launch::Shell(""),
                 cwd: dir.path(),
                 timeout: Duration::from_secs(5),
@@ -1050,14 +1335,59 @@ mod tests {
                 stdin: None,
                 stream_limit: 64 * 1024,
                 env_overrides: &[],
+                cancel: None,
+                on_progress: None,
             },
             "false && echo skipped || echo recovered",
-            false,
         )
         .unwrap() else {
             panic!("should execute inside mini_shell");
         };
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "recovered\n");
+    }
+
+    #[test]
+    fn expands_tilde_globs_and_keeps_pwd_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/.hidden.rs"), "").unwrap();
+
+        let home_override = vec![("HOME".to_owned(), "/fake/home".to_owned())];
+        let ExecAttempt::Ran(out) = try_run(
+            &mut RunSpec {
+                launch: super::super::runner::Launch::Shell(""),
+                cwd: dir.path(),
+                timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(10),
+                stdin: None,
+                stream_limit: 64 * 1024,
+                env_overrides: &home_override,
+                cancel: None,
+                on_progress: None,
+            },
+            "echo ~/.cargo/bin && echo '~' && echo src/*.rs && echo src/*.missing && cd src && echo $PWD",
+        )
+        .unwrap() else {
+            panic!("should execute inside mini_shell");
+        };
+        assert_eq!(out.exit_code, Some(0));
+        let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(lines[0], "/fake/home/.cargo/bin");
+        assert_eq!(lines[1], "~");
+        assert_eq!(lines[2], "src/a.rs src/b.rs");
+        assert_eq!(lines[3], "src/*.missing");
+        assert!(lines[4].ends_with("src"), "PWD should track cd: {}", lines[4]);
+    }
+
+    #[test]
+    fn normalizes_msys_drive_paths() {
+        assert_eq!(normalize_msys_drive_path("/c/Users/dev/repo").as_deref(), Some("C:\\Users\\dev\\repo"));
+        assert_eq!(normalize_msys_drive_path("/d/").as_deref(), Some("D:\\"));
+        assert_eq!(normalize_msys_drive_path("/c").as_deref(), Some("C:\\"));
+        assert_eq!(normalize_msys_drive_path("/usr/bin/env"), None);
+        assert_eq!(normalize_msys_drive_path("relative/path"), None);
     }
 }

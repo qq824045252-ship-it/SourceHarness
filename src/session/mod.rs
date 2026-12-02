@@ -197,7 +197,7 @@ impl Session {
         &mut self, client: &ResponsesClient, start: Start<'_>, observer: &mut dyn RunObserver,
         poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
     ) -> Result<String, String> {
-        let definitions = compact::definitions();
+        let definitions = compact::definitions(!self.options.commands.0.is_empty());
         let mut profile = json!({
             "model": client.config().model, "effort": client.config().reasoning_effort,
             "gateway": client.config().base_url,
@@ -670,7 +670,7 @@ impl Session {
         let result = match (call.name.as_str(), args.as_ref()) {
             (_, Err(err)) => json!({"status":"error","code":"INVALID_ARGUMENT","reason":err.to_string()}),
             ("read", Ok(args)) => compact::read(&self.ctx, &mut self.journal, run, args)?,
-            ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args)?,
+            ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer)?,
             ("rollback", Ok(args)) => rollback::run(&self.ctx, &mut self.journal, run, &call.operation, args)?,
             ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
             ("validate", Ok(args)) => compact::validate(&self.ctx, &mut self.journal, run, &call.operation, &self.options.commands, args)?,

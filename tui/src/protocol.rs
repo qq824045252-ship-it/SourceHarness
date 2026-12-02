@@ -51,6 +51,12 @@ pub enum WireEvent {
     TimelineSnapshot {
         epochs: Value,
     },
+    ToolProgress {
+        name: String,
+        target: String,
+        elapsed_ms: u64,
+        preview: String,
+    },
     ToolCall {
         turn: usize,
         event_seq: usize,
@@ -139,6 +145,12 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
         }),
         "timeline_snapshot" => Some(WireEvent::TimelineSnapshot {
             epochs: val["epochs"].clone(),
+        }),
+        "tool_progress" => Some(WireEvent::ToolProgress {
+            name: val["name"].as_str().unwrap_or("exec").to_owned(),
+            target: val["target"].as_str().unwrap_or("").to_owned(),
+            elapsed_ms: val["elapsed_ms"].as_u64().unwrap_or(0),
+            preview: val["preview"].as_str().unwrap_or("").to_owned(),
         }),
         "tool_call" => Some(WireEvent::ToolCall {
             turn: val["turn"].as_u64().unwrap_or(0) as usize,

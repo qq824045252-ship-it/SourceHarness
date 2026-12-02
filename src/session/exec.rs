@@ -2,6 +2,7 @@ use super::journal::Journal;
 use super::output;
 use super::tools::{changed_paths, parse, rejected, Reply};
 use super::validation::save_workspace;
+use crate::transport::RunObserver;
 use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,7 +23,7 @@ struct Args {
     stdin: Option<String>,
 }
 
-pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value) -> Reply {
+pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value, observer: &mut dyn RunObserver) -> Reply {
     let args: Args = match parse(args) { Ok(args) => args, Err(error) => return Ok(error) };
     let timeout = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
@@ -67,7 +68,15 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         if let Some(argv) = &args.argv { intent["argv"] = json!(argv); }
         journal.append(run, "exec_intent", intent)?;
     }
-    let outcome = super::runner::run(&super::runner::RunSpec {
+    let target_label = match (&args.command, &args.argv) {
+        (Some(cmd), _) => cmd.lines().find(|l| !l.trim().is_empty()).unwrap_or(cmd).trim().to_owned(),
+        (_, Some(argv)) => argv.join(" "),
+        _ => String::new(),
+    };
+    let mut report_progress = |elapsed_ms: u128, preview: &str| {
+        observer.on_tool_progress("exec", &target_label, elapsed_ms, preview);
+    };
+    let outcome = super::runner::run(&mut super::runner::RunSpec {
         launch: launch_mode,
         cwd: ctx.root(),
         timeout: Duration::from_secs(timeout),
@@ -75,6 +84,8 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         stdin: args.stdin.as_deref().map(str::as_bytes),
         stream_limit: STREAM_LIMIT,
         env_overrides: &[],
+        cancel: None,
+        on_progress: Some(&mut report_progress),
     })?;
     if let Some(error) = outcome.launch_error {
         return Ok(rejected("EXEC_UNAVAILABLE", &format!("Command launch failed: {error}")));
@@ -102,7 +113,13 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         "delivery": if folded { "folded" } else { "inline" },
     });
     if code != Some(0) {
-        let (err_code, reason) = if timed_out { ("EXEC_TIMEOUT", "Command timed out.") } else { ("EXEC_FAILED", "Command failed.") };
+        let (err_code, reason) = if outcome.cancelled {
+            ("EXEC_CANCELLED", "Command cancelled.")
+        } else if timed_out {
+            ("EXEC_TIMEOUT", "Command timed out.")
+        } else {
+            ("EXEC_FAILED", "Command failed.")
+        };
         receipt["code"] = json!(err_code);
         receipt["reason"] = json!(reason);
     }

@@ -188,7 +188,7 @@ impl EventHub {
             self.session_ready = Some(line.clone());
         } else if line.contains(r#""event":"timeline_snapshot""#) {
             self.timeline_snapshot = Some(line.clone());
-        } else {
+        } else if !line.contains(r#""event":"tool_progress""#) {
             // Coalesce adjacent streaming deltas of the same turn into one history
             // slot instead of dropping them. A whole streamed turn then costs a
             // single replay slot, so it neither evicts structured timeline events

@@ -121,6 +121,7 @@ pub trait RunObserver {
     fn on_text_delta(&mut self, _delta: &str) {}
     fn on_reasoning_delta(&mut self, _delta: &str) {}
     fn on_model_response_usage(&mut self, _usage: Option<&UsageMetrics>) {}
+    fn on_tool_progress(&mut self, _name: &str, _target: &str, _elapsed_ms: u128, _preview: &str) {}
     fn on_tool_call(&mut self, _trace: &ToolCallTrace) {}
     fn on_handoff(&mut self, _event: &HandoffEvent) {}
     fn on_turn_complete(&mut self, _metrics: &TurnMetrics) {}

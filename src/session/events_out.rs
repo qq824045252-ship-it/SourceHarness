@@ -210,6 +210,21 @@ impl RunObserver for JsonlObserver {
         }
     }
 
+    fn on_tool_progress(&mut self, name: &str, target: &str, elapsed_ms: u128, preview: &str) {
+        let (target_preview, _) = truncate_utf8_bytes(target, 120);
+        let (line_preview, _) = truncate_utf8_bytes(preview, 160);
+        self.emit_event(
+            "tool_progress",
+            json!({
+                "turn": self.current_turn,
+                "name": name,
+                "target": target_preview,
+                "elapsed_ms": elapsed_ms,
+                "preview": line_preview,
+            }),
+        );
+    }
+
     fn on_tool_call(&mut self, trace: &ToolCallTrace) {
         let (args_preview, _) = truncate_utf8_bytes(&trace.arguments, 240);
         self.emit_event(

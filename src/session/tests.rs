@@ -179,14 +179,14 @@ fn exec_supports_stdin_without_workspace_pollution() {
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
     let cmd = if cfg!(windows) { "findstr \".*\"" } else { "cat" };
-    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "stdin": "alpha\nbeta\n"})).unwrap();
+    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "stdin": "alpha\nbeta\n"}), &mut crate::transport::NoopRunObserver).unwrap();
     assert_eq!(res["status"], "ok", "{res}");
     assert!(res["preview"].as_str().unwrap().contains("alpha"), "{res}");
     assert!(res["preview"].as_str().unwrap().contains("beta"), "{res}");
     assert_eq!(res["before_workspace_revision"], res["workspace_revision"]);
 
     let too_big = "x".repeat(super::exec::MAX_STDIN_BYTES + 1);
-    let rej = super::exec::run(&ctx, &mut journal, 1, "1.2.1", &json!({"command": cmd, "stdin": too_big})).unwrap();
+    let rej = super::exec::run(&ctx, &mut journal, 1, "1.2.1", &json!({"command": cmd, "stdin": too_big}), &mut crate::transport::NoopRunObserver).unwrap();
     assert_eq!(rej["code"], "INVALID_ARGUMENT", "{rej}");
 }
 
@@ -197,7 +197,7 @@ fn exec_timeout_kills_descendant_process_tree() {
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
     let cmd = if cfg!(windows) { "cmd /c ping -n 20 127.0.0.1 > nul" } else { "sh -c 'sleep 20'" };
     let started = std::time::Instant::now();
-    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "timeout_seconds": 1})).unwrap();
+    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "timeout_seconds": 1}), &mut crate::transport::NoopRunObserver).unwrap();
     assert_eq!(res["code"], "EXEC_TIMEOUT", "{res}");
     assert_eq!(res["timed_out"], true, "{res}");
     assert!(started.elapsed().as_secs_f32() < 5.0, "elapsed={:?}", started.elapsed());
@@ -561,4 +561,35 @@ fn search_truncates_long_lines_and_reports_per_file_distribution_without_starvat
     assert!(content.contains("Files: a_noisy.txt (35), z_target.txt (1)"), "{content}");
     assert!(content.contains("z_target.txt:1\tneedle_important_hit"), "{content}");
     assert!(content.contains("..."), "expected long hit line truncation: {content}");
+}
+
+#[test]
+fn definitions_omit_validate_when_no_checks_are_configured() {
+    let without = compact::definitions(false);
+    let names_without: Vec<&str> = without.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names_without.contains(&"validate"), "{names_without:?}");
+    assert!(names_without.contains(&"exec"));
+    assert!(names_without.contains(&"read"));
+
+    let with = compact::definitions(true);
+    let names_with: Vec<&str> = with.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names_with.contains(&"validate"), "{names_with:?}");
+}
+
+#[test]
+fn read_search_hints_regex_when_literal_pattern_looks_like_regex() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("sample.rs"), "fn alpha() {}
+fn beta() {}
+").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/re")).unwrap();
+
+    let res = compact::read(&ctx, &mut journal, 1, &json!({"path": "sample.rs", "pattern": "alpha|beta"})).unwrap();
+    let content = res["content"].as_str().unwrap();
+    assert!(content.contains("pass regex=true"), "{content}");
+
+    let plain = compact::read(&ctx, &mut journal, 1, &json!({"path": "sample.rs", "pattern": "gamma"})).unwrap();
+    let plain_content = plain["content"].as_str().unwrap();
+    assert!(!plain_content.contains("pass regex=true"), "{plain_content}");
 }
