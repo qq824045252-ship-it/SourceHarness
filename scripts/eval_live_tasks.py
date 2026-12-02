@@ -309,6 +309,10 @@ def run_task(task, exe, out_dir, base_url, model):
                OPENAI_API_KEY=os.environ.get("OPENAI_API_KEY", "magpie"))
     log = out_dir / "logs" / f"{tid}.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
+    # The agent appends to --event-log, so a rerun into the same output dir
+    # would concatenate this run's events onto the previous one's.
+    if log.exists():
+        log.unlink()
 
     prompt = task["prompt"]
     checker_path = None

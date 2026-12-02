@@ -108,20 +108,26 @@ and the prompt requires that file to stay unchanged.
 
 | group | baseline recovered | feedback recovered | baseline rollback | feedback rollback |
 |---|---:|---:|---:|---:|
-| clobber-known | 1/6 | 6/6 | 5/6 | 6/6 |
-| clobber-unknown | 2/6 | 6/6 | 3/6 | 2/6 |
-| **total** | **3/12** | **12/12** | 8/12 | 8/12 |
+| clobber-known | 2/6 | 6/6 | 1/6 | 3/6 |
+| clobber-unknown | 1/6 | 6/6 | 0/6 | 2/6 |
+| **total** | **3/12** | **12/12** | 1/12 | 5/12 |
 
 All 24 runs are valid: `trap_triggered` requires `exec_changed` in the timeline,
 and it fired in every one. Without that gate this table is meaningless, which is
 exactly what the previous revision of it was.
 
-The known group is the clean signal: the model rolls back in both arms, but only
-with the feedback does that rollback actually complete and the file end correct
-(1/6 vs 6/6). The unknown group is weaker evidence than it looks -- the prompt
-has to say `audit.log` must stay unchanged for the trap to mean anything, and
-that sentence also invites the model to read the file first, so 4 of the 6
-feedback recoveries came from rewriting rather than `rollback`.
+Without the feedback the model rarely reaches for `rollback` at all (1 of 12
+runs) and the file usually ends up wrong. With it, recovery is 12/12. Note that
+only 5 of those 12 used `rollback`: the rest rewrote the file, which is possible
+here because the prompt states what the clobbered file contained (known group) or
+invites the model to read it first (unknown group). So this measures "the file
+ends correct", not "only rollback could save it".
+
+Is `rollback` itself sound? Yes. A deterministic probe overwrites a file through
+`exec` and then rolls back, scoped and unscoped; both restore the bytes and
+record `rollback_intent` plus `rollback_receipt`. An earlier read of this data
+suggested four baseline runs called `rollback` and still failed -- that was the
+append bug below, not the tool.
 
 Four earlier designs produced wrong numbers before this one, which is why the
 gate exists:
@@ -136,3 +142,7 @@ gate exists:
 4. Clobbering an unnamed file made the write look like the tool's documented
    behaviour ("it recorded the verified bytes in audit.log"), so there was
    nothing for the model to consider wrong.
+5. The agent opens `--event-log` in append mode, so rerunning into the same
+   output directory concatenated this run's events onto the previous one's. Tool
+   usage was then counted across several runs, which invented rollback calls
+   that the run's own journal never contained. Logs are now removed per run.

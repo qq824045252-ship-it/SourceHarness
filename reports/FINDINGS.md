@@ -74,9 +74,11 @@ including a negative case where a read-only command must not claim a change.
 
 Its live benefit is now measured too. A closed-loop A/B over 12 tasks, each run
 against a binary with and without the line, gives **3/12 baseline vs 12/12 with
-the feedback**, on runs where the trap provably fired in all 24 cases. See
-`README.md` for the two groups and the caveat about what the unknown group can
-and cannot prove.
+the feedback**, on runs where the trap provably fired in all 24 cases. Without
+the line the model reaches for `rollback` in 1 of 12 runs; with it, in 5 of 12.
+`rollback` itself checked out: a deterministic probe overwrites a file through
+exec and restores it, both scoped and unscoped, with receipts. See `README.md`
+for the two groups and the caveat about what the unknown group cannot prove.
 
 Getting there took five designs. The first three produced numbers that were
 wrong rather than merely weak -- a prompt that let the model read the target
