@@ -163,8 +163,16 @@ fn run() -> Result<(), String> {
         }
     });
 
+    let mut last_title = String::new();
     let mut should_quit = false;
     while !should_quit {
+        let title = window_title_for_state(&state);
+        if title != last_title {
+            let mut out = io::stdout();
+            let _ = write!(out, "\x1b]0;{title}\x07");
+            let _ = out.flush();
+            last_title = title;
+        }
         terminal
             .draw(|f| ui::draw(f, &mut state))
             .map_err(|e| e.to_string())?;
@@ -527,6 +535,27 @@ impl CopySink {
     }
 }
 
+fn window_title_for_state(state: &AppState) -> String {
+    match state.activity {
+        ActivityMode::Thinking | ActivityMode::Streaming => {
+            format!("⏳ SourceHarness · Running ({})", state.metrics.task_name)
+        }
+        ActivityMode::Exited => "✗ SourceHarness · Disconnected".to_owned(),
+        ActivityMode::Idle => match &state.last_run_outcome {
+            Some(state::RunOutcome::Done { .. }) => {
+                format!("✓ SourceHarness · Done ({})", state.metrics.task_name)
+            }
+            Some(state::RunOutcome::Failed { .. }) => {
+                format!("✗ SourceHarness · Failed ({})", state.metrics.task_name)
+            }
+            Some(state::RunOutcome::Paused { .. }) => {
+                format!("⏸ SourceHarness · Paused ({})", state.metrics.task_name)
+            }
+            None => format!("SourceHarness · {}", state.metrics.task_name),
+        },
+    }
+}
+
 fn copy_and_report(state: &mut AppState, text: &str) {
     let count = text.chars().count();
     match copy_to_clipboard(text) {
@@ -618,7 +647,8 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64_encode;
+    use super::{base64_encode, window_title_for_state};
+    use crate::state::{ActivityMode, AppState, RunOutcome};
 
     #[test]
     fn base64_encoding_matches_rfc4648_vectors() {
@@ -628,5 +658,45 @@ mod tests {
         assert_eq!(base64_encode(b"abc"), "YWJj");
         assert_eq!(base64_encode(b"abcd"), "YWJjZA==");
         assert_eq!(base64_encode("你好".as_bytes()), "5L2g5aW9");
+    }
+
+    fn titled(outcome: Option<RunOutcome>, activity: ActivityMode) -> String {
+        let mut state = AppState::new();
+        state.metrics.task_name = "nightly".to_owned();
+        state.activity = activity;
+        state.last_run_outcome = outcome;
+        window_title_for_state(&state)
+    }
+
+    #[test]
+    fn window_title_states_the_run_status_a_window_switcher_can_show() {
+        assert_eq!(titled(None, ActivityMode::Idle), "SourceHarness · nightly");
+        assert_eq!(
+            titled(None, ActivityMode::Thinking),
+            "⏳ SourceHarness · Running (nightly)"
+        );
+        assert_eq!(
+            titled(None, ActivityMode::Streaming),
+            "⏳ SourceHarness · Running (nightly)"
+        );
+        assert_eq!(
+            titled(None, ActivityMode::Exited),
+            "✗ SourceHarness · Disconnected"
+        );
+        assert_eq!(
+            titled(
+                Some(RunOutcome::Done { wall_ms: 1_200, turns: 2, steps: 5 }),
+                ActivityMode::Idle
+            ),
+            "✓ SourceHarness · Done (nightly)"
+        );
+        assert_eq!(
+            titled(Some(RunOutcome::Failed { wall_ms: 900 }), ActivityMode::Idle),
+            "✗ SourceHarness · Failed (nightly)"
+        );
+        assert_eq!(
+            titled(Some(RunOutcome::Paused { round: 3 }), ActivityMode::Idle),
+            "⏸ SourceHarness · Paused (nightly)"
+        );
     }
 }

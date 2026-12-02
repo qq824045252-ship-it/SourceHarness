@@ -1,0 +1,22 @@
+[package]
+name = "source_harness-tray"
+version = "0.1.0"
+edition = "2021"
+description = "System tray resident host for SourceHarness"
+license = "MIT"
+
+[[bin]]
+name = "source_harness-tray"
+path = "src/main.rs"
+
+[dependencies]
+source_harness = { path = ".." }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

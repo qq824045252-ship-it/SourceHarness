@@ -262,9 +262,32 @@ fn try_attach_tcp(record: &ServerRecord, tx: Sender<AppEvent>) -> Result<Backend
     })
 }
 
+fn default_tray_exe(backend_exe: &Path) -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "source_harness-tray.exe"
+    } else {
+        "source_harness-tray"
+    };
+    if let Some(dir) = backend_exe.parent() {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
 impl BackendClient {
     pub fn connect_or_start(
-        exe: &PathBuf,
+        exe: &Path,
         root: &Path,
         extra_args: &[String],
         tx: Sender<AppEvent>,
@@ -274,22 +297,36 @@ impl BackendClient {
                 return Ok(client);
             }
         }
-        let status = Command::new(exe)
-            .arg("serve")
-            .arg("start")
+        let tray_exe = default_tray_exe(exe);
+        let mut child = Command::new(&tray_exe)
             .args(extra_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("Failed to start background daemon `{}`: {e}", exe.display()))?;
-        if !status.status.success() {
-            let err = String::from_utf8_lossy(&status.stderr);
-            return Err(format!("`source_harness serve start` failed: {}", err.trim()));
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "Failed to launch tray host `{}`: {e} (build with `cargo build --workspace`)",
+                    tray_exe.display()
+                )
+            })?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!(
+                    "Tray host `{}` exited during startup ({status}).",
+                    tray_exe.display()
+                ));
+            }
+            if let Some(record) = read_server_record(root) {
+                if let Ok(client) = try_attach_tcp(&record, tx.clone()) {
+                    return Ok(client);
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
         }
-        let record = read_server_record(root)
-            .ok_or_else(|| "Daemon started but `.sourceharness/server.json` was not found.".to_owned())?;
-        try_attach_tcp(&record, tx)
+        Err("Tray host did not become ready within 10s.".to_owned())
     }
 
     pub fn spawn_stdio(exe: &PathBuf, extra_args: &[String], tx: Sender<AppEvent>) -> Result<Self, String> {

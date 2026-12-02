@@ -42,6 +42,21 @@ source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <fil
 - Interactive `chat` accepts `:steer <instruction>` to redirect an active run, `:resume` to resume a paused run, and `:quit`/`:exit` to leave.
 - Pass `--checks <file>` (placed outside the workspace) mapping check names to `{ "program", "args", "description", "artifacts", "inputs", "timeout_seconds" }`.
 
+## System Tray Host & TUI
+
+`source_harness-tray` owns a workspace's loopback session host and puts it behind a tray icon. The detached `serve start` / `serve stop` / `serve restart` loop is gone: `serve` now only offers `status`, `--daemon` and `--stdio`.
+
+```powershell
+source_harness-tray --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--open-tui]
+source_harness-tui  --root <dir> [--session <name>]   # attaches, or launches the tray host when none is running
+source_harness serve status --root <dir>
+```
+
+- Right-click the tray icon for `Open TUI`, `Restart TUI`, the host's `Running`/`Idle` state, and `Quit SourceHarness`. Double-clicking the icon opens the TUI.
+- `Quit` drops the server record and exits immediately, out of the way of an in-flight turn.
+- The tray binary is a `windows`-subsystem process with no console, so a launch that fails (bad `--checks`, a second host on the same workspace) exits non-zero and appends the reason to `<root>/.sourceharness/tray.log`.
+- The TUI mirrors the same state: a badge in the top bar (`RUNNING` / `STREAMING` / `DONE` / `FAILED` / `PAUSED` / `IDLE` / `DISCONNECTED`) and the terminal window title.
+
 ## Verification
 
 ```powershell
@@ -49,6 +64,7 @@ cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 python scripts/eval_compact_adversarial.py --exe <source_harness_exe> --out <dir> --verify
 python scripts/eval_compact_adversarial.py --exe <source_harness_exe> --out <dir> --session-check
+python scripts/verify_tray_host.py --exe <source_harness-tray_exe>
 ```
 
 ## License

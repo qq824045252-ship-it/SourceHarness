@@ -13,6 +13,21 @@ pub enum ActivityMode {
     Exited,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    Done {
+        wall_ms: u64,
+        turns: usize,
+        steps: usize,
+    },
+    Failed {
+        wall_ms: u64,
+    },
+    Paused {
+        round: usize,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
     Input,
@@ -258,6 +273,9 @@ pub struct AppState {
     pub timeline_follow_selection: bool,
     pub selection: Option<TextSelection>,
     pub copy_toast: Option<(String, Instant)>,
+    pub last_run_outcome: Option<RunOutcome>,
+    run_start_turns: usize,
+    run_start_steps: usize,
     run_counter: usize,
     stream_samples: VecDeque<(Instant, f64)>,
 }
@@ -309,6 +327,9 @@ impl AppState {
             timeline_follow_selection: false,
             selection: None,
             copy_toast: None,
+            last_run_outcome: None,
+            run_start_turns: 0,
+            run_start_steps: 0,
             run_counter: 0,
             stream_samples: VecDeque::new(),
         }
@@ -398,6 +419,9 @@ impl AppState {
         self.finish_streaming_entries();
         self.entries.push(ConversationEntry::User { text });
         self.scroll_from_bottom = 0;
+        self.last_run_outcome = None;
+        self.run_start_turns = self.epochs.iter().map(|e| e.turns).sum();
+        self.run_start_steps = self.metrics.total_steps;
         self.activity = ActivityMode::Thinking;
         self.phase_started = Some(Instant::now());
         self.turn_started = Some(Instant::now());
@@ -715,6 +739,9 @@ impl AppState {
                 if context_window > 0 {
                     self.metrics.ctx_window = context_window;
                 }
+                self.last_run_outcome = None;
+                self.run_start_turns = self.epochs.iter().map(|e| e.turns).sum();
+                self.run_start_steps = self.metrics.total_steps;
                 self.activity = ActivityMode::Thinking;
                 self.phase_started = Some(Instant::now());
             }
@@ -951,6 +978,7 @@ impl AppState {
             WireEvent::Paused { reason, round } => {
                 self.finish_streaming_entries();
                 self.activity = ActivityMode::Idle;
+                self.last_run_outcome = Some(RunOutcome::Paused { round });
                 self.push_system(format!("⏸ Paused at turn {round}: {reason}"));
             }
             WireEvent::WorkerMerge {
@@ -984,8 +1012,24 @@ impl AppState {
                 self.finish_streaming_entries();
                 self.activity = ActivityMode::Idle;
                 self.phase_started = None;
-                if status != "ok" {
+                if status == "ok" {
+                    let total_turns: usize = self.epochs.iter().map(|e| e.turns).sum();
+                    let turns = total_turns.saturating_sub(self.run_start_turns).max(1);
+                    let steps = self.metrics.total_steps.saturating_sub(self.run_start_steps);
+                    self.last_run_outcome = Some(RunOutcome::Done {
+                        wall_ms,
+                        turns,
+                        steps,
+                    });
+                    self.push_system(format!(
+                        "✓ Done · {:.1}s · {turns}T · {steps}S",
+                        wall_ms as f64 / 1000.0
+                    ));
+                } else {
                     let msg = reason.unwrap_or_else(|| status.clone());
+                    if !matches!(self.last_run_outcome, Some(RunOutcome::Paused { .. })) {
+                        self.last_run_outcome = Some(RunOutcome::Failed { wall_ms });
+                    }
                     self.push_system(format!("✗ Run ended ({status}, {}ms): {msg}", wall_ms));
                 }
             }

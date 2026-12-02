@@ -83,24 +83,10 @@ fn run_cli() -> Result<(), String> {
                     println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
                     Ok(())
                 }
-                Some("stop") => {
-                    let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-                    let report = session::serve_stop(&root)?;
-                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
-                    Ok(())
-                }
-                Some("start") => {
-                    let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-                    let report = session::serve_start(&root, &args[2..])?;
-                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
-                    Ok(())
-                }
-                Some("restart") => {
-                    let root = PathBuf::from(parse_flag(&args[2..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-                    let report = session::serve_restart(&root, &args[2..])?;
-                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
-                    Ok(())
-                }
+                Some("start" | "stop" | "restart") => Err(
+                    "Detached `serve start/stop/restart` has been replaced by `source_harness-tray` (system tray host). Launch `source_harness-tray` or `source_harness-tui` directly."
+                        .to_owned(),
+                ),
                 _ if args[1..].iter().any(|a| a == "--daemon") => {
                     let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
                     let name = parse_flag(&args[1..], "--session")?.unwrap_or_else(|| "default".to_owned());
@@ -125,7 +111,7 @@ fn run_cli() -> Result<(), String> {
                     let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
                     session::serve_stdio(&root, &name, commands, &cfg)
                 }
-                _ => Err("Use `source_harness serve (start | status | stop | restart | --daemon | --stdio) ...`.".to_owned()),
+                _ => Err("Use `source_harness serve (status | --daemon | --stdio) ...` or launch `source_harness-tray`.".to_owned()),
             }
         }
         "history" => {

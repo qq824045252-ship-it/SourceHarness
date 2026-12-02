@@ -1,6 +1,6 @@
 use crate::state::{
     format_compact_tokens, summarize_tool_group, ActivityMode, AppState, ConversationEntry,
-    FocusPane, HitTarget, PaneRect, TextSelection, TimelineNodeKind,
+    FocusPane, HitTarget, PaneRect, RunOutcome, TextSelection, TimelineNodeKind,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -81,20 +81,72 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(m.task_name.as_str(), Style::default().fg(AMBER)),
     ];
 
+    let (badge_text, badge_style) = match state.activity {
+        ActivityMode::Thinking => (
+            format!(" {} RUNNING {:.1}s ", state.spinner(), state.elapsed_sec()),
+            Style::default()
+                .fg(BG_MAIN)
+                .bg(AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        ActivityMode::Streaming => (
+            " ▸ STREAMING ".to_owned(),
+            Style::default()
+                .fg(BG_MAIN)
+                .bg(CYAN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        ActivityMode::Exited => (
+            " ✗ DISCONNECTED ".to_owned(),
+            Style::default()
+                .fg(FG_SELECT)
+                .bg(ROSE)
+                .add_modifier(Modifier::BOLD),
+        ),
+        ActivityMode::Idle => match &state.last_run_outcome {
+            Some(RunOutcome::Done { wall_ms, .. }) => (
+                format!(" ✓ DONE {:.1}s ", *wall_ms as f64 / 1000.0),
+                Style::default()
+                    .fg(BG_MAIN)
+                    .bg(EMERALD)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Some(RunOutcome::Failed { wall_ms }) => (
+                format!(" ✗ FAILED {:.1}s ", *wall_ms as f64 / 1000.0),
+                Style::default()
+                    .fg(FG_SELECT)
+                    .bg(ROSE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Some(RunOutcome::Paused { .. }) => (
+                " ⏸ PAUSED ".to_owned(),
+                Style::default()
+                    .fg(BG_MAIN)
+                    .bg(AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            None => (
+                " ○ IDLE ".to_owned(),
+                Style::default().fg(FG_DIM).bg(BG_TOP),
+            ),
+        },
+    };
+
     let right_text = if state.sidebar_open {
-        format!("◆ {} ", m.model)
+        format!(" ◆ {} ", m.model)
     } else {
         format!(
-            "◆ {} · E{} · T{}/{} · {}S ",
+            " ◆ {} · E{} · T{}/{} · {}S ",
             m.model, m.epoch, m.turn, m.max_turns, m.total_steps
         )
     };
     let left_len: usize = left_spans.iter().map(Span::width).sum();
-    let right_len = Span::raw(&right_text).width();
+    let right_len = Span::raw(&badge_text).width() + Span::raw(&right_text).width();
     let pad = (area.width as usize).saturating_sub(left_len + right_len);
     if pad > 0 {
         left_spans.push(Span::raw(" ".repeat(pad)));
     }
+    left_spans.push(Span::styled(badge_text, badge_style));
     left_spans.push(Span::styled(right_text, Style::default().fg(CYAN)));
 
     let bar = Paragraph::new(Line::from(left_spans))
@@ -314,13 +366,16 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 ));
             }
             ConversationEntry::System { text } => {
-                tagged.push((
-                    Line::from(Span::styled(
-                        format!(" {text}"),
-                        Style::default().fg(FG_MUTED),
-                    )),
-                    None,
-                ));
+                let style = if text.starts_with("✓ Done") {
+                    Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)
+                } else if text.starts_with('✗') {
+                    Style::default().fg(ROSE)
+                } else if text.starts_with('⏸') {
+                    Style::default().fg(AMBER)
+                } else {
+                    Style::default().fg(FG_MUTED)
+                };
+                tagged.push((Line::from(Span::styled(format!(" {text}"), style)), None));
             }
         }
     }
@@ -364,7 +419,21 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 " ▸ Streaming conclusion",
                 Style::default().fg(EMERALD),
             ),
-            ActivityMode::Idle => Span::styled(" Ready for next prompt", Style::default().fg(FG_FAINT)),
+            ActivityMode::Idle => match &state.last_run_outcome {
+                Some(RunOutcome::Done { wall_ms, turns, steps }) => Span::styled(
+                    format!(" ✓ Finished in {:.1}s ({turns}T · {steps}S) · Ready", *wall_ms as f64 / 1000.0),
+                    Style::default().fg(EMERALD),
+                ),
+                Some(RunOutcome::Failed { .. }) => Span::styled(
+                    " ✗ Last run failed · Ready for next prompt",
+                    Style::default().fg(ROSE),
+                ),
+                Some(RunOutcome::Paused { round, .. }) => Span::styled(
+                    format!(" ⏸ Paused at T{round} · type :resume or prompt"),
+                    Style::default().fg(AMBER),
+                ),
+                None => Span::styled(" ○ Idle · Ready for next prompt", Style::default().fg(FG_FAINT)),
+            },
             ActivityMode::Exited => Span::styled(" Session exited", Style::default().fg(FG_DIM)),
         }
     };
@@ -693,8 +762,20 @@ fn render_input(frame: &mut Frame, area: Rect, state: &AppState) {
     let running = state.is_running();
     let label = if running { " Steer ▸ " } else { " Prompt ▸ " };
     let label_color = if running { AMBER } else { EMERALD };
+    let border_color = if running {
+        AMBER
+    } else {
+        match state.last_run_outcome {
+            Some(RunOutcome::Done { .. }) => EMERALD,
+            Some(RunOutcome::Failed { .. }) => ROSE,
+            Some(RunOutcome::Paused { .. }) => AMBER,
+            None => BORDER_SUBTLE,
+        }
+    };
     let placeholder = if running {
-        "Send mid-run steer without interrupting..."
+        "Running · send mid-run steer without interrupting..."
+    } else if matches!(state.last_run_outcome, Some(RunOutcome::Done { .. })) {
+        "Task finished · enter next prompt..."
     } else {
         "Enter prompt..."
     };
@@ -727,7 +808,7 @@ fn render_input(frame: &mut Frame, area: Rect, state: &AppState) {
         .block(
             Block::default()
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(BORDER_SUBTLE))
+                .border_style(Style::default().fg(border_color))
                 .style(Style::default().bg(BG_TOP)),
         );
     frame.render_widget(input_widget, area);
@@ -1135,6 +1216,7 @@ mod tests {
         let mut state = sample_state();
         let wide = render_at(120, 36, &mut state);
         assert!(wide.contains("SourceHarness"));
+        assert!(wide.contains("DONE"));
         assert!(wide.contains("Timeline"));
         assert!(wide.contains("Prompt"));
         assert!(wide.contains("stub-model"));
@@ -1161,6 +1243,46 @@ mod tests {
         let spans = parse_inline_spans("plain `code` **bold** end");
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("code") && text.contains("bold") && text.contains("end"));
+    }
+
+    fn rendered_with_activity(activity: ActivityMode, outcome: Option<RunOutcome>) -> String {
+        let mut state = sample_state();
+        state.activity = activity;
+        state.last_run_outcome = outcome;
+        render_at(160, 36, &mut state)
+    }
+
+    #[test]
+    fn top_bar_badge_names_the_run_state() {
+        let running = rendered_with_activity(ActivityMode::Thinking, None);
+        assert!(running.contains("RUNNING"), "no RUNNING badge:\n{running}");
+        let streaming = rendered_with_activity(ActivityMode::Streaming, None);
+        assert!(streaming.contains("STREAMING"), "no STREAMING badge:\n{streaming}");
+        let exited = rendered_with_activity(ActivityMode::Exited, None);
+        assert!(exited.contains("DISCONNECTED"), "no DISCONNECTED badge:\n{exited}");
+        let idle = rendered_with_activity(ActivityMode::Idle, None);
+        assert!(idle.contains("IDLE"), "no IDLE badge:\n{idle}");
+
+        let done = rendered_with_activity(
+            ActivityMode::Idle,
+            Some(RunOutcome::Done { wall_ms: 1_200, turns: 2, steps: 5 }),
+        );
+        assert!(done.contains("DONE 1.2s"), "no DONE badge with duration:\n{done}");
+        assert!(
+            done.contains("Finished in 1.2s (2T · 5S)"),
+            "done line should report turns and steps:\n{done}"
+        );
+
+        let failed = rendered_with_activity(ActivityMode::Idle, Some(RunOutcome::Failed { wall_ms: 900 }));
+        assert!(failed.contains("FAILED 0.9s"), "no FAILED badge with duration:\n{failed}");
+        assert!(
+            failed.contains("Last run failed"),
+            "failed line missing:\n{failed}"
+        );
+
+        let paused = rendered_with_activity(ActivityMode::Idle, Some(RunOutcome::Paused { round: 3 }));
+        assert!(paused.contains("PAUSED"), "no PAUSED badge:\n{paused}");
+        assert!(paused.contains("Paused at T3"), "paused line missing round:\n{paused}");
     }
 
     #[test]
