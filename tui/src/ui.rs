@@ -1316,4 +1316,42 @@ mod tests {
             Some("lpha\nbeta\ngamma")
         );
     }
+
+    #[test]
+    fn pointer_rows_translate_into_pane_hit_targets() {
+        use crate::state::PointerPane;
+
+        let mut state = sample_state();
+        let _ = render_at(120, 36, &mut state);
+
+        let sidebar_col = state.sidebar_area.x + 1;
+        for offset in [0usize, 1, 2] {
+            let row = state.sidebar_area.y + offset as u16;
+            assert_eq!(state.pointer_pane(sidebar_col, row), PointerPane::Sidebar);
+            assert_eq!(
+                state.hit_at(sidebar_col, row),
+                state.sidebar_hits.get(offset).copied().flatten()
+            );
+        }
+        assert!(state
+            .sidebar_hits
+            .iter()
+            .flatten()
+            .any(|h| matches!(h, HitTarget::TimelineEpoch(_))));
+
+        let convo_col = state.convo_area.x + 1;
+        let convo_row = state.convo_area.y + 2;
+        assert_eq!(
+            state.pointer_pane(convo_col, convo_row),
+            PointerPane::Conversation
+        );
+        assert_eq!(
+            state.hit_at(convo_col, convo_row),
+            state.convo_hits.get(2).copied().flatten()
+        );
+
+        // Rows past the frame belong to neither pane, so they resolve to no target.
+        assert_eq!(state.pointer_pane(convo_col, 200), PointerPane::Outside);
+        assert_eq!(state.hit_at(convo_col, 200), None);
+    }
 }

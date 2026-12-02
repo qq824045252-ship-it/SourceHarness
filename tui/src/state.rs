@@ -122,6 +122,45 @@ pub enum HitTarget {
     TimelineNode(usize),
 }
 
+/// Which pane owns a pointer position, in screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerPane {
+    Sidebar,
+    Conversation,
+    Outside,
+}
+
+impl AppState {
+    pub fn pointer_pane(&self, col: u16, row: u16) -> PointerPane {
+        if self.sidebar_pane_area.contains(col, row) {
+            PointerPane::Sidebar
+        } else if self.convo_area.contains(col, row) {
+            PointerPane::Conversation
+        } else {
+            PointerPane::Outside
+        }
+    }
+
+    /// The hit target under the pointer, translating screen rows into the pane's own rows.
+    /// Only the pane viewports carry targets, so clicks on the sidebar header or footer fall
+    /// through to pane focus instead of a row.
+    pub fn hit_at(&self, col: u16, row: u16) -> Option<HitTarget> {
+        if self.sidebar_area.contains(col, row) {
+            self.sidebar_hits
+                .get((row - self.sidebar_area.y) as usize)
+                .copied()
+                .flatten()
+        } else if self.convo_area.contains(col, row) {
+            self.convo_hits
+                .get((row - self.convo_area.y) as usize)
+                .copied()
+                .flatten()
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSelection {
     /// Coordinates relative to `convo_area` as `(col, row)`.

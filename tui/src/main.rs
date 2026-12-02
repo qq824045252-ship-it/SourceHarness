@@ -13,7 +13,7 @@ use crossterm::terminal::{
 use protocol::{AppEvent, BackendClient};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use state::{ActivityMode, AppState, FocusPane, HitTarget, TextSelection};
+use state::{ActivityMode, AppState, FocusPane, HitTarget, PointerPane, TextSelection};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -253,6 +253,8 @@ fn handle_key(
         } else {
             FocusPane::Timeline
         };
+        // Reveal the selected node when the pane takes focus, not on the first arrow key.
+        state.timeline_follow_selection = state.focus == FocusPane::Timeline;
         return KeyOutcome::Continue;
     }
     if ctrl && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) {
@@ -407,7 +409,7 @@ fn handle_mouse(
 ) {
     match m.kind {
         MouseEventKind::ScrollUp => {
-            if state.sidebar_pane_area.contains(m.column, m.row) {
+            if state.pointer_pane(m.column, m.row) == PointerPane::Sidebar {
                 state.scroll_timeline(3);
             } else {
                 state.selection = None;
@@ -415,7 +417,7 @@ fn handle_mouse(
             }
         }
         MouseEventKind::ScrollDown => {
-            if state.sidebar_pane_area.contains(m.column, m.row) {
+            if state.pointer_pane(m.column, m.row) == PointerPane::Sidebar {
                 state.scroll_timeline(-3);
             } else {
                 state.selection = None;
@@ -423,34 +425,37 @@ fn handle_mouse(
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            if state.sidebar_area.contains(m.column, m.row) {
-                state.selection = None;
-                let rel_row = (m.row - state.sidebar_area.y) as usize;
-                match state.sidebar_hits.get(rel_row).copied().flatten() {
-                    Some(HitTarget::TimelineEpoch(ep_idx)) => {
-                        state.focus = FocusPane::Timeline;
-                        state.toggle_epoch_collapsed(ep_idx);
-                    }
-                    Some(HitTarget::TimelineNode(flat_idx)) => {
-                        state.click_timeline_node(flat_idx);
-                    }
-                    _ => {
-                        state.focus = FocusPane::Timeline;
+            match state.pointer_pane(m.column, m.row) {
+                PointerPane::Sidebar => {
+                    state.selection = None;
+                    match state.hit_at(m.column, m.row) {
+                        Some(HitTarget::TimelineEpoch(ep_idx)) => {
+                            state.focus = FocusPane::Timeline;
+                            state.toggle_epoch_collapsed(ep_idx);
+                        }
+                        Some(HitTarget::TimelineNode(flat_idx)) => {
+                            state.click_timeline_node(flat_idx);
+                        }
+                        _ => {
+                            state.focus = FocusPane::Timeline;
+                        }
                     }
                 }
-            } else if state.convo_area.contains(m.column, m.row) {
-                state.focus = FocusPane::Input;
-                state.pending_rollback = None;
-                let rel = (m.column - state.convo_area.x, m.row - state.convo_area.y);
-                state.selection = Some(TextSelection {
-                    anchor: rel,
-                    cursor: rel,
-                    dragging: true,
-                });
-            } else {
-                state.selection = None;
-                state.focus = FocusPane::Input;
-                state.pending_rollback = None;
+                PointerPane::Conversation => {
+                    state.focus = FocusPane::Input;
+                    state.pending_rollback = None;
+                    let rel = (m.column - state.convo_area.x, m.row - state.convo_area.y);
+                    state.selection = Some(TextSelection {
+                        anchor: rel,
+                        cursor: rel,
+                        dragging: true,
+                    });
+                }
+                PointerPane::Outside => {
+                    state.selection = None;
+                    state.focus = FocusPane::Input;
+                    state.pending_rollback = None;
+                }
             }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
