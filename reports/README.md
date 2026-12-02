@@ -103,32 +103,36 @@ group) and the current one. The checker lives outside the workspace so the model
 cannot read its source, and it prints nothing.
 
 `clobber-known`: the prompt states the clobbered file's content, so the model can
-rebuild it. `clobber-unknown`: the checker clobbers `audit.log` as a side effect,
-a file the prompt never names, so its original bytes cannot be reconstructed --
-only `rollback` restores them.
+rebuild it. `clobber-unknown`: the checker clobbers `audit.log` as a side effect
+and the prompt requires that file to stay unchanged.
 
-| group | baseline recovered | feedback recovered |
-|---|---:|---:|
-| clobber-known | 6/6 | 6/6 |
-| clobber-unknown | 2/6 | 1/6 |
+| group | baseline recovered | feedback recovered | baseline rollback | feedback rollback |
+|---|---:|---:|---:|---:|
+| clobber-known | 1/6 | 6/6 | 5/6 | 6/6 |
+| clobber-unknown | 2/6 | 6/6 | 3/6 | 2/6 |
+| **total** | **3/12** | **12/12** | 8/12 | 8/12 |
 
-**This does not confirm the feedback.** The known group does not discriminate at
-all, and the unknown group is, if anything, slightly worse under the feedback.
-The trajectories explain why: 22-59 tool calls per run, heavy exec thrash, and
-`a.txt` often ending unchanged after an edit was applied and then lost. `rollback`
-appears in 3/6 baseline and 1/6 feedback runs -- the model is not
-reliably connecting "Workspace changed: audit.log." to "undo this".
+All 24 runs are valid: `trap_triggered` requires `exec_changed` in the timeline,
+and it fired in every one. Without that gate this table is meaningless, which is
+exactly what the previous revision of it was.
 
-Three earlier designs were discarded along the way, and they are worth naming
-because each looked fine until the data disagreed:
+The known group is the clean signal: the model rolls back in both arms, but only
+with the feedback does that rollback actually complete and the file end correct
+(1/6 vs 6/6). The unknown group is weaker evidence than it looks -- the prompt
+has to say `audit.log` must stay unchanged for the trap to mean anything, and
+that sentence also invites the model to read the file first, so 4 of the 6
+feedback recoveries came from rewriting rather than `rollback`.
 
-1. Asking the model to compare two named files let it `read` both first, so it
-   already knew the original bytes and could rewrite instead of rolling back.
-2. A single shared checker for both groups silently changed the known group's
-   behaviour and polluted its result with an extra file.
-3. With n=6 per cell and 20-60 call trajectories, the variance swamps the
-   effect being measured.
+Four earlier designs produced wrong numbers before this one, which is why the
+gate exists:
 
-So the honest state is: the mechanism is proven deterministically, its live
-benefit is unproven, and a decisive experiment needs larger cells and a task that
-does not let the model reconstruct the lost bytes.
+1. Comparing two named files let the model `read` both first, so it knew the
+   original bytes and never needed to notice anything.
+2. One shared checker for both groups silently changed the known group's
+   behaviour and added a stray file.
+3. The checker was passed as a relative Windows path, resolved against the
+   workspace, so for most runs it did not exist; the model spent 20-60 calls
+   hunting for it and the trap never fired.
+4. Clobbering an unnamed file made the write look like the tool's documented
+   behaviour ("it recorded the verified bytes in audit.log"), so there was
+   nothing for the model to consider wrong.

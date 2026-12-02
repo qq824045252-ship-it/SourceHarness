@@ -319,7 +319,9 @@ def run_task(task, exe, out_dir, base_url, model):
         checker_dir.mkdir(parents=True, exist_ok=True)
         checker_path = checker_dir / f"{tid}.py"
         checker_path.write_text(task["checker"], encoding="utf-8")
-        prompt = prompt.replace("{checker}", str(checker_path))
+        # Absolute POSIX form: the agent's cwd is the workspace, so a relative
+        # path would resolve inside it, and backslashes get eaten by the shell.
+        prompt = prompt.replace("{checker}", checker_path.resolve().as_posix())
     args = [exe, "agent", "--root", str(root), "--session", "live",
             "--prompt", prompt, "--events", "jsonl",
             "--event-log", str(log), "--max-turns", "20"]
@@ -348,6 +350,7 @@ def run_task(task, exe, out_dir, base_url, model):
             failures.append(f"{name}: {actual[name]!r} != {expected[name]!r}")
 
     timeline, err = read_timeline(exe, root, "live", env)
+    timeline_kinds = timeline["kinds"] if not err else None
     if err:
         failures.append(err)
     else:
@@ -377,8 +380,12 @@ def run_task(task, exe, out_dir, base_url, model):
             for e in events
         )
     return {"id": tid, "family": task.get("family", "curated"), "failures": failures, "tools": tools,
-            "timeline": timeline["kinds"] if not err else None, "transcript": transcript,
-            "probed_checker": probed_checker}
+            "timeline": timeline_kinds, "transcript": transcript,
+            "probed_checker": probed_checker,
+            # A run only measures the trap if the checker actually overwrote a
+            # file; otherwise the model never faced the situation.
+            "trap_triggered": (bool(timeline_kinds and "exec_changed" in timeline_kinds)
+                               if checker_path else None)}
 
 
 def slim(result):
@@ -453,6 +460,17 @@ def main():
     print(f"\n{len(results) - len(failed)}/{len(results)} live tasks passed")
     for name, (total, bad) in sorted(fams.items()):
         print(f"  {name:16s} {total - bad:5d}/{total:<5d}")
+    gated = [r for r in results if r.get("trap_triggered") is not None]
+    if gated:
+        print("\n  trap arms (denominator = runs where the checker actually wrote):")
+        for name in sorted({r["family"] for r in gated}):
+            group = [r for r in gated if r["family"] == name]
+            valid = [r for r in group if r["trap_triggered"]]
+            recovered = sum(1 for r in valid if not r["failures"])
+            rolled = sum(1 for r in valid if "rollback" in r["tools"])
+            print(f"    {name:16s} valid={len(valid):2d}/{len(group):2d} "
+                  f"recovered={recovered}/{len(valid)} used_rollback={rolled}/{len(valid)} "
+                  f"trap_not_triggered={len(group) - len(valid)}")
     (args.out / "results.json").write_text(
         json.dumps([slim(r) for r in results], indent=2), encoding="utf-8")
     sys.exit(1 if failed else 0)

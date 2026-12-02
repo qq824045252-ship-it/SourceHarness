@@ -69,13 +69,22 @@ ends with `Workspace changed: b.txt.` The manifest diff already existed for the
 `read(history=true)` view; it is now one helper (`tools::changed_paths`) used by
 both, and the receipt carries the list, so the fact also lands in the journal.
 
-The mechanism is verified: the model now receives the fact, asserted
-deterministically, including a negative case where a read-only command must not
-claim a change. Whether that improves live recovery is a separate question, and
-the closed-loop A/B built to answer it did **not** confirm it -- see
-`README.md`, section on `live-rollback-*`. The plausible inference from
-`LV-MULTI-0048`, that a model which sees the change will roll back, is not
-supported by that experiment.
+The mechanism is verified deterministically: the model receives the fact,
+including a negative case where a read-only command must not claim a change.
+
+Its live benefit is now measured too. A closed-loop A/B over 12 tasks, each run
+against a binary with and without the line, gives **3/12 baseline vs 12/12 with
+the feedback**, on runs where the trap provably fired in all 24 cases. See
+`README.md` for the two groups and the caveat about what the unknown group can
+and cannot prove.
+
+Getting there took five designs. The first three produced numbers that were
+wrong rather than merely weak -- a prompt that let the model read the target
+before it was clobbered, a shared checker that polluted one group, and a
+relative checker path that made the tool nonexistent for most runs, so the model
+spent 20-60 calls hunting for it and the trap never fired. An earlier revision of
+this file concluded the feedback was unproven; that conclusion was drawn from the
+broken-path run and is retracted.
 
 Rate: 2 of 170 targeted attempts, about 1%. A 100-task rerun of the same family
 did not reproduce it, which is why a behavioural fix and a deterministic
