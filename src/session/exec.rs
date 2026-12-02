@@ -47,9 +47,14 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
             {
                 return Ok(rejected("INVALID_ARGUMENT", "Supply a non-empty argv array with a valid program and total length up to 32768 bytes."));
             }
+            let program = Path::new(&argv[0]);
+            let family = match super::runner::unwrap_posix_shell_launch(program, &argv[1..]) {
+                Some(script) => output::detect_tool_from_command(script),
+                None => output::detect_tool_from_argv(argv),
+            };
             (
-                super::runner::Launch::Direct { program: Path::new(&argv[0]), args: &argv[1..] },
-                output::detect_tool_from_argv(argv),
+                super::runner::Launch::Direct { program, args: &argv[1..] },
+                family,
             )
         }
         _ => {

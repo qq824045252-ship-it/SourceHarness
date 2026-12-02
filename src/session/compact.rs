@@ -7,18 +7,34 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write;
 
-pub(super) const INSTRUCTIONS: &str = "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. For exec, prefer argv=[\"program\", ...] for single commands (e.g. python, pytest, npm, cargo) to avoid shell quoting issues, or use command for POSIX chains/pipes; pass stdin (e.g. argv=[\"python\", \"-\"], stdin=\"...\") instead of creating temporary helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.";
+macro_rules! instructions_with_host {
+    ($host:literal) => {
+        concat!(
+            "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. For exec, pass command (POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs), or optional argv=[\"program\", ...] for a single non-shell binary when avoiding shell quoting (never wrap bash/sh in argv); pass stdin (e.g. command=\"python -\", stdin=\"...\") instead of creating temporary helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.",
+            $host
+        )
+    };
+}
+
+#[cfg(target_os = "windows")]
+pub(super) const INSTRUCTIONS: &str = instructions_with_host!(
+    " Host OS: Windows (native toolchain; exec command runs a built-in POSIX shell—use native Windows tools and paths rather than WSL or /mnt/c)."
+);
+#[cfg(target_os = "macos")]
+pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: macOS.");
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: Linux.");
 const MAX_READ_PATHS: usize = 8;
 
 pub(super) fn definitions(has_checks: bool) -> Vec<Value> {
     let text = json!({"type":"string"});
     let line = json!({"type":"integer","minimum":1});
     let byte = json!({"type":"integer","minimum":0});
-    let exec_desc = "Run a command in the workspace. Supply either argv=[\"program\", \"arg1\", ...] (preferred for single commands like python/pytest/npm/cargo without shell quoting) or command (POSIX shell string for chains/pipes). Pass optional stdin (e.g. argv=[\"python\", \"-\"], stdin=\"...\") instead of writing temporary helper scripts.";
+    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of writing temporary helper scripts.";
     let mut definitions = vec![
         definition("exec", exec_desc,
-            json!({"argv":{"type":"array","items":text,"minItems":1},
-                "command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
+            json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
+                "argv":{"type":"array","items":text,"minItems":1},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":exec::MAX_TIMEOUT_SECONDS,"default":exec::DEFAULT_TIMEOUT_SECONDS}}), &[]),
         definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\"), search text with pattern (optional regex=true) in a file, directory, or result_ref, batch up to 8 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",

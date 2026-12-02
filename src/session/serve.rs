@@ -116,7 +116,7 @@ fn read_server_record(root: &Path) -> Option<ServerRecord> {
 }
 
 pub fn remove_server_record(root: &Path) {
-    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical = crate::workspace::canonicalize_clean(root).unwrap_or_else(|_| root.to_path_buf());
     remove_server_record_if_pid(&canonical, std::process::id());
 }
 
@@ -1152,7 +1152,7 @@ fn process_is_alive(pid: u32) -> bool {
 }
 
 pub fn serve_status(root: &Path) -> Result<Value, String> {
-    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical = crate::workspace::canonicalize_clean(root).unwrap_or_else(|_| root.to_path_buf());
     let Some(record) = read_server_record(&canonical) else {
         return Ok(json!({"status": "stopped", "root": canonical}));
     };

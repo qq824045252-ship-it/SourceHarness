@@ -27,7 +27,7 @@ impl InputInbox {
     pub(super) fn open(dir: &Path) -> Result<Self, String> {
         let path = dir.join("inbox.jsonl");
         match fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() || fs::canonicalize(&path).map_err(error)? != path => {
+            Ok(meta) if !meta.is_file() || crate::workspace::canonicalize_clean(&path).map_err(error)? != path => {
                 return Err("Session inbox cannot be redirected".to_owned());
             }
             Ok(_) => {}

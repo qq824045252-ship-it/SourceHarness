@@ -19,11 +19,44 @@ pub(super) const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("NO_COLOR", "1"),
     ("PYTHONUTF8", "1"),
     ("PYTHONIOENCODING", "utf-8"),
+    ("MSYS_NO_PATHCONV", "1"),
+    ("MSYS2_ARG_CONV_EXCL", "*"),
 ];
 
+#[derive(Clone, Copy)]
 pub(super) enum Launch<'a> {
     Shell(&'a str),
     Direct { program: &'a Path, args: &'a [String] },
+}
+
+/// Unwraps standard POSIX shell wrappers (`bash`/`sh` with `-c`/`-lc`/`-cl`)
+/// into their inner script so `runner::run` routes every shell invocation
+/// through one dispatch boundary (`mini_shell` -> Git Bash -> `cmd` on Windows,
+/// `/bin/sh` on Unix) instead of letting `Launch::Direct` bypass `mini_shell`
+/// or fall into Windows' WSL2 `System32\bash.exe` shim.
+pub(super) fn unwrap_posix_shell_launch<'a>(program: &Path, args: &'a [String]) -> Option<&'a str> {
+    if args.len() != 2 {
+        return None;
+    }
+    let raw = program.to_str()?;
+    let norm = raw.replace('\\', "/");
+    let is_posix_shell = matches!(
+        norm.to_ascii_lowercase().as_str(),
+        "bash" | "sh" | "bash.exe" | "sh.exe" | "/bin/bash" | "/bin/sh" | "/usr/bin/bash" | "/usr/bin/sh"
+    );
+    if !is_posix_shell {
+        return None;
+    }
+    let flags = args[0].as_bytes();
+    if flags.len() < 2 || flags[0] != b'-' {
+        return None;
+    }
+    let body = &flags[1..];
+    if body.contains(&b'c') && body.iter().all(|b| matches!(b, b'c' | b'l')) {
+        Some(args[1].as_str())
+    } else {
+        None
+    }
 }
 
 pub(super) type ProgressCallback<'a> = &'a mut dyn FnMut(u128, &str);
@@ -165,12 +198,20 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 pub(super) fn run(spec: &mut RunSpec<'_>) -> Result<RunOutcome, String> {
+    let launch = match spec.launch {
+        Launch::Direct { program, args } => match unwrap_posix_shell_launch(program, args) {
+            Some(script) => Launch::Shell(script),
+            None => spec.launch,
+        },
+        other => other,
+    };
+
     #[cfg(windows)]
-    let git_bash = matches!(spec.launch, Launch::Shell(_)).then(find_git_bash).flatten();
+    let git_bash = matches!(launch, Launch::Shell(_)).then(find_git_bash).flatten();
     #[cfg(windows)]
     let mut force_cmd_fallback = false;
     #[cfg(windows)]
-    if let Launch::Shell(command) = spec.launch {
+    if let Launch::Shell(command) = launch {
         match super::mini_shell::try_run(spec, command)? {
             super::mini_shell::ExecAttempt::Ran(outcome) => return Ok(outcome),
             super::mini_shell::ExecAttempt::Fallback(super::mini_shell::Fallback::Cmd) => {
@@ -194,7 +235,7 @@ pub(super) fn run(spec: &mut RunSpec<'_>) -> Result<RunOutcome, String> {
         None => Stdio::null(),
     };
 
-    let (mut cmd, backend) = match spec.launch {
+    let (mut cmd, backend) = match launch {
         Launch::Shell(command) => {
             #[cfg(windows)]
             {
@@ -341,14 +382,57 @@ fn find_git_bash() -> Option<PathBuf> {
         .clone()
 }
 
+#[cfg(windows)]
+fn find_git_usr_bin() -> Option<PathBuf> {
+    let bash = find_git_bash()?;
+    let parent = bash.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
+        if let Some(grand) = parent.parent() {
+            if grand.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("usr")) {
+                return Some(parent.to_path_buf());
+            }
+            let usr_bin = grand.join("usr").join("bin");
+            if usr_bin.is_dir() {
+                return Some(usr_bin);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn is_wsl_bash_shim(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    norm.ends_with(r"\windows\system32\bash.exe")
+        || norm.ends_with(r"\windows\sysnative\bash.exe")
+        || norm.ends_with(r"\microsoft\windowsapps\bash.exe")
+}
+
 fn resolve_direct_program(program: &Path, cwd: &Path) -> PathBuf {
     #[cfg(windows)]
     {
+        if let Some(raw) = program.to_str() {
+            let norm = raw.replace('\\', "/");
+            if matches!(
+                norm.to_ascii_lowercase().as_str(),
+                "/bin/bash" | "/bin/sh" | "/usr/bin/bash" | "/usr/bin/sh"
+            ) {
+                if let Some(bash) = find_git_bash() {
+                    return bash;
+                }
+            }
+        }
         if program.components().count() == 1 && !program.is_absolute() {
             if let Some(name) = program.to_str() {
                 let path_var = std::env::var("PATH").ok();
                 let pathext = std::env::var("PATHEXT").ok();
-                return resolve_program_in_env(name, cwd, path_var.as_deref(), pathext.as_deref());
+                return resolve_program_in_env_with_mode(
+                    name,
+                    cwd,
+                    path_var.as_deref(),
+                    pathext.as_deref(),
+                    false,
+                );
             }
         }
     }
@@ -364,8 +448,28 @@ pub(super) fn resolve_program_in_env(
     path_var: Option<&str>,
     pathext: Option<&str>,
 ) -> PathBuf {
+    resolve_program_in_env_with_mode(prog, cwd, path_var, pathext, true)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn resolve_program_in_env_with_mode(
+    prog: &str,
+    cwd: &Path,
+    path_var: Option<&str>,
+    pathext: Option<&str>,
+    posix_shell_mode: bool,
+) -> PathBuf {
     let p = Path::new(prog);
     if p.components().count() > 1 || p.is_absolute() {
+        #[cfg(windows)]
+        {
+            let norm = prog.replace('\\', "/").to_ascii_lowercase();
+            if matches!(norm.as_str(), "/bin/bash" | "/bin/sh" | "/usr/bin/bash" | "/usr/bin/sh") {
+                if let Some(bash) = find_git_bash() {
+                    return bash;
+                }
+            }
+        }
         return if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -374,6 +478,27 @@ pub(super) fn resolve_program_in_env(
     }
     #[cfg(windows)]
     {
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(prog)
+            .to_ascii_lowercase();
+        let is_posix_shell_name = matches!(stem.as_str(), "bash" | "sh");
+        if is_posix_shell_name {
+            if let Some(bash) = find_git_bash() {
+                return bash;
+            }
+        }
+        // Inside mini_shell (POSIX mode), avoid Windows System32's DOS-syntax
+        // `find.exe` and `sort.exe` when Git's GNU coreutils are available.
+        if posix_shell_mode && matches!(stem.as_str(), "find" | "sort") {
+            if let Some(usr_bin) = find_git_usr_bin() {
+                let cand = usr_bin.join(format!("{stem}.exe"));
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
         let pathext = pathext.unwrap_or(".EXE;.CMD;.BAT;.COM");
         let exts: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
         let has_ext = p.extension().is_some();
@@ -381,12 +506,31 @@ pub(super) fn resolve_program_in_env(
             for dir in std::env::split_paths(path_var) {
                 if has_ext {
                     let cand = dir.join(prog);
-                    if cand.is_file() {
+                    if cand.is_file() && !(is_posix_shell_name && is_wsl_bash_shim(&cand)) {
                         return cand;
                     }
                 } else {
                     for ext in &exts {
                         let cand = dir.join(format!("{prog}{ext}"));
+                        if cand.is_file() && !(is_posix_shell_name && is_wsl_bash_shim(&cand)) {
+                            return cand;
+                        }
+                    }
+                }
+            }
+        }
+        // Lowest-priority fallback for POSIX utilities (ls, grep, tail, sed, ...)
+        // inside mini_shell when Git's usr/bin is not explicitly on Windows PATH.
+        if posix_shell_mode {
+            if let Some(usr_bin) = find_git_usr_bin() {
+                if has_ext {
+                    let cand = usr_bin.join(prog);
+                    if cand.is_file() {
+                        return cand;
+                    }
+                } else {
+                    for ext in &exts {
+                        let cand = usr_bin.join(format!("{prog}{ext}"));
                         if cand.is_file() {
                             return cand;
                         }
@@ -396,7 +540,7 @@ pub(super) fn resolve_program_in_env(
         }
     }
     #[cfg(not(windows))]
-    let _ = (path_var, pathext);
+    let _ = (path_var, pathext, posix_shell_mode);
     PathBuf::from(prog)
 }
 
@@ -744,5 +888,49 @@ mod tests {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         write!(tmp, "first line\n\x1b[32m   Compiling\x1b[0m foo v0.1.0\r\n\n").unwrap();
         assert_eq!(read_tail_line(tmp.path()), "Compiling foo v0.1.0");
+    }
+
+    #[test]
+    fn unwrap_posix_shell_launch_handles_wrappers_and_preserves_strict_flags() {
+        let lc = ["-lc".to_owned(), "echo hi".to_owned()];
+        assert_eq!(unwrap_posix_shell_launch(Path::new("bash"), &lc), Some("echo hi"));
+        assert_eq!(unwrap_posix_shell_launch(Path::new("/bin/bash"), &lc), Some("echo hi"));
+        let c = ["-c".to_owned(), "ls -la".to_owned()];
+        assert_eq!(unwrap_posix_shell_launch(Path::new("sh"), &c), Some("ls -la"));
+        let ec = ["-ec".to_owned(), "false; echo no".to_owned()];
+        assert_eq!(unwrap_posix_shell_launch(Path::new("bash"), &ec), None);
+        let py = ["-c".to_owned(), "print(1)".to_owned()];
+        assert_eq!(unwrap_posix_shell_launch(Path::new("python3"), &py), None);
+        let wsl = ["-e".to_owned(), "uname".to_owned()];
+        assert_eq!(unwrap_posix_shell_launch(Path::new("wsl"), &wsl), None);
+    }
+
+    #[test]
+    fn wsl_bash_shim_detection_catches_system32_and_windowsapps() {
+        assert!(is_wsl_bash_shim(Path::new(r"C:\Windows\System32\bash.exe")));
+        assert!(is_wsl_bash_shim(Path::new(r"C:\Users\dev\AppData\Local\Microsoft\WindowsApps\bash.exe")));
+        assert!(!is_wsl_bash_shim(Path::new(r"C:\Program Files\Git\bin\bash.exe")));
+    }
+
+    #[test]
+    fn direct_bash_lc_routes_through_unified_shell_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = ["-lc".to_owned(), "echo unified_shell_ok".to_owned()];
+        let out = run(&mut RunSpec {
+            launch: Launch::Direct { program: Path::new("bash"), args: &args },
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+            cancel: None,
+            on_progress: None,
+        })
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unified_shell_ok");
+        #[cfg(windows)]
+        assert_eq!(out.backend, "mini_shell");
     }
 }

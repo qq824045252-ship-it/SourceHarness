@@ -96,10 +96,10 @@ pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePa
     }
     let candidate = ctx.root().join(requested);
     let canonical = match fs::symlink_metadata(&candidate) {
-        Ok(_) => candidate.canonicalize(),
+        Ok(_) => crate::workspace::canonicalize_clean(&candidate),
         Err(err) if mode != ResolvePath::Existing && err.kind() == io::ErrorKind::NotFound => {
             let parent = candidate.parent().ok_or_else(|| rejected("INVALID_PATH", "Missing parent"))?;
-            let resolved = if mode == ResolvePath::MissingParents { resolve_missing_parent(parent) } else { parent.canonicalize() };
+            let resolved = if mode == ResolvePath::MissingParents { resolve_missing_parent(parent) } else { crate::workspace::canonicalize_clean(parent) };
             resolved.map(|p| p.join(candidate.file_name().unwrap_or_default()))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -120,7 +120,7 @@ fn resolve_missing_parent(mut parent: &Path) -> io::Result<PathBuf> {
     loop {
         match fs::symlink_metadata(parent) {
             Ok(_) => {
-                let mut dir = parent.canonicalize()?;
+                let mut dir = crate::workspace::canonicalize_clean(parent)?;
                 if !fs::metadata(&dir)?.is_dir() { return Err(io::ErrorKind::NotADirectory.into()); }
                 dir.extend(missing.into_iter().rev());
                 return Ok(dir);
@@ -135,7 +135,7 @@ fn resolve_missing_parent(mut parent: &Path) -> io::Result<PathBuf> {
 }
 
 fn verify_parent(path: &Path) -> Result<(), Value> {
-    let canonical = path.canonicalize().map_err(|e| rejected("PATH_UNAVAILABLE", &e.to_string()))?;
+    let canonical = crate::workspace::canonicalize_clean(path).map_err(|e| rejected("PATH_UNAVAILABLE", &e.to_string()))?;
     if canonical != path { return Err(rejected("PATH_CHANGED", "A parent directory resolved to a different location.")); }
     if !canonical.is_dir() { return Err(rejected("PATH_UNAVAILABLE", "Expected a parent directory.")); }
     Ok(())

@@ -130,12 +130,12 @@ impl Session {
         options.commands.check_exec_boundary(ctx.root())?;
         let dir = session_path(ctx.root(), name)?;
         for path in [ctx.root().join(".sourceharness"), ctx.root().join(".sourceharness/sessions"), dir.clone()] {
-            if let Ok(on_disk) = path.canonicalize() {
+            if let Ok(on_disk) = crate::workspace::canonicalize_clean(&path) {
                 if on_disk != path { return Err("Session storage cannot be redirected".to_owned()); }
             }
         }
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let canonical = dir.canonicalize().map_err(|e| e.to_string())?;
+        let canonical = crate::workspace::canonicalize_clean(&dir).map_err(|e| e.to_string())?;
         if !canonical.starts_with(ctx.root().join(".sourceharness")) {
             return Err("Session storage must stay inside the workspace's .sourceharness directory".to_owned());
         }

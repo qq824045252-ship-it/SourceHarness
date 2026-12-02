@@ -47,8 +47,8 @@ impl Validation {
 
 impl Commands {
     pub fn from_compact_file(path: &Path, workspace: &Path) -> Result<Self, String> {
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
-        let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
+        let path = crate::workspace::canonicalize_clean(path).map_err(|e| e.to_string())?;
+        let workspace = crate::workspace::canonicalize_clean(workspace).map_err(|e| e.to_string())?;
         if path.starts_with(workspace) { return Err("Place the checks file outside the workspace.".to_owned()); }
         Self::from_file(&path)
     }
@@ -76,12 +76,12 @@ impl Commands {
 
     pub(super) fn check_exec_boundary(&self, workspace: &Path) -> Result<(), String> {
         for (check, cmd) in &self.0 {
-            if cmd.program.canonicalize().map_err(|e| e.to_string())?.starts_with(workspace) {
+            if crate::workspace::canonicalize_clean(&cmd.program).map_err(|e| e.to_string())?.starts_with(workspace) {
                 return Err(format!("Validation program for {check} must be outside the workspace."));
             }
             let arg_files = cmd.args.iter().map(Path::new).filter(|p| p.is_absolute() && p.is_file());
             for input in cmd.inputs.iter().map(PathBuf::as_path).chain(arg_files) {
-                if input.canonicalize().map_err(|e| e.to_string())?.starts_with(workspace) {
+                if crate::workspace::canonicalize_clean(input).map_err(|e| e.to_string())?.starts_with(workspace) {
                     return Err(format!("Validation input for {check} must be outside the workspace."));
                 }
             }
@@ -109,7 +109,7 @@ fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, reta
     let mut entries = BTreeMap::new();
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
-        if path.canonicalize().map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
+        if crate::workspace::canonicalize_clean(&path).map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
             return Err("Workspace snapshot path changed or is unavailable".to_owned());
         }
         let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
@@ -237,7 +237,7 @@ fn snapshot_manifest(ctx: &WorkspaceContext, journal: &Journal) -> Result<BTreeM
     let mut entries = BTreeMap::new();
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
-        if path.canonicalize().map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
+        if crate::workspace::canonicalize_clean(&path).map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
             return Err("Workspace snapshot path changed or is unavailable".to_owned());
         }
         let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
@@ -402,7 +402,7 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
     let input_revisions_after = prep.config.input_revisions();
     let mut artifact_files = BTreeMap::new();
     for rel in &prep.config.artifacts {
-        if let Ok(path) = prep.snapshot.join(rel).canonicalize() {
+        if let Ok(path) = crate::workspace::canonicalize_clean(&prep.snapshot.join(rel)) {
             if path.starts_with(&prep.snapshot) && path.is_file() {
                 artifact_files.insert(rel.clone(), fs::read(path).map_err(|e| e.to_string())?);
             }

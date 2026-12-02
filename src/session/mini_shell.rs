@@ -631,20 +631,6 @@ fn normalize_path_str(path: &str) -> String {
     }
 }
 
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(s) = path.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                if rest.as_bytes().get(1) == Some(&b':') {
-                    return PathBuf::from(rest);
-                }
-            }
-        }
-    }
-    path
-}
-
 fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = if cfg!(windows) {
         pattern.to_lowercase().chars().collect()
@@ -882,7 +868,7 @@ pub(super) fn try_run(
     let mut last_lens = (0u64, 0u64);
     let mut stdout_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let mut stderr_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    let mut cwd = strip_verbatim_prefix(spec.cwd.to_path_buf());
+    let mut cwd = crate::workspace::strip_verbatim_prefix(spec.cwd.to_path_buf());
     let mut env = build_base_env(spec.env_overrides);
     set_env(&mut env, "PWD".to_owned(), cwd.display().to_string());
     let mut last_exit: Option<i32> = Some(0);
@@ -1009,7 +995,7 @@ fn try_builtin(
             } else {
                 cwd.join(&norm)
             };
-            match next.canonicalize().map(strip_verbatim_prefix) {
+            match crate::workspace::canonicalize_clean(&next) {
                 Ok(dir) if dir.is_dir() => {
                     *cwd = dir;
                     set_env(env, "PWD".to_owned(), cwd.display().to_string());

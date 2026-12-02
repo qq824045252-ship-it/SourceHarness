@@ -166,7 +166,7 @@ pub fn spawn_worker(main_root: &Path, worker_name: &str, worker_dir: &Path) -> R
     };
 
     fs::create_dir_all(worker_dir).map_err(|e| e.to_string())?;
-    let worker_canonical = worker_dir.canonicalize().map_err(|e| e.to_string())?;
+    let worker_canonical = crate::workspace::canonicalize_clean(worker_dir).map_err(|e| e.to_string())?;
     materialize_manifest(&worker_canonical, &base_manifest, &main_blobs, None)?;
 
     let worker_blobs = worker_canonical.join(".sourceharness/blobs");
