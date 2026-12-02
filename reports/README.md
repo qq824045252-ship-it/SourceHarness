@@ -94,3 +94,41 @@ bypass rather than assume it. Only what was deployed differs:
 
 All three runs passed 40/40; only the route changed. The description sentence is
 the entire cause, and the exec feedback does not affect tool choice.
+
+## `live-rollback-baseline/` and `live-rollback-feedback/`
+
+A closed-loop A/B for the exec feedback: 12 tasks, each run against both a
+baseline binary (feedback line removed, verified by 0/3 on the `tool_feedback`
+group) and the current one. The checker lives outside the workspace so the model
+cannot read its source, and it prints nothing.
+
+`clobber-known`: the prompt states the clobbered file's content, so the model can
+rebuild it. `clobber-unknown`: the checker clobbers `audit.log` as a side effect,
+a file the prompt never names, so its original bytes cannot be reconstructed --
+only `rollback` restores them.
+
+| group | baseline recovered | feedback recovered |
+|---|---:|---:|
+| clobber-known | 6/6 | 6/6 |
+| clobber-unknown | 2/6 | 1/6 |
+
+**This does not confirm the feedback.** The known group does not discriminate at
+all, and the unknown group is, if anything, slightly worse under the feedback.
+The trajectories explain why: 22-59 tool calls per run, heavy exec thrash, and
+`a.txt` often ending unchanged after an edit was applied and then lost. `rollback`
+appears in 3/6 baseline and 1/6 feedback runs -- the model is not
+reliably connecting "Workspace changed: audit.log." to "undo this".
+
+Three earlier designs were discarded along the way, and they are worth naming
+because each looked fine until the data disagreed:
+
+1. Asking the model to compare two named files let it `read` both first, so it
+   already knew the original bytes and could rewrite instead of rolling back.
+2. A single shared checker for both groups silently changed the known group's
+   behaviour and polluted its result with an extra file.
+3. With n=6 per cell and 20-60 call trajectories, the variance swamps the
+   effect being measured.
+
+So the honest state is: the mechanism is proven deterministically, its live
+benefit is unproven, and a decisive experiment needs larger cells and a task that
+does not let the model reconstruct the lost bytes.

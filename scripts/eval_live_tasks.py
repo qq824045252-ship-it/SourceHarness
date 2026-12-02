@@ -309,8 +309,19 @@ def run_task(task, exe, out_dir, base_url, model):
                OPENAI_API_KEY=os.environ.get("OPENAI_API_KEY", "magpie"))
     log = out_dir / "logs" / f"{tid}.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
+
+    prompt = task["prompt"]
+    checker_path = None
+    if task.get("checker"):
+        # Outside the workspace on purpose: the model cannot read it, so it
+        # behaves like the opaque binary that caused the original overwrite.
+        checker_dir = out_dir / "checkers"
+        checker_dir.mkdir(parents=True, exist_ok=True)
+        checker_path = checker_dir / f"{tid}.py"
+        checker_path.write_text(task["checker"], encoding="utf-8")
+        prompt = prompt.replace("{checker}", str(checker_path))
     args = [exe, "agent", "--root", str(root), "--session", "live",
-            "--prompt", task["prompt"], "--events", "jsonl",
+            "--prompt", prompt, "--events", "jsonl",
             "--event-log", str(log), "--max-turns", "20"]
     if task.get("checks"):
         checks_file = out_dir / "logs" / f"{tid}.checks.json"
@@ -354,8 +365,20 @@ def run_task(task, exe, out_dir, base_url, model):
 
     events = read_events(log)
     tools = [e.get("name") for e in events if e.get("event") == "tool_call"]
+    # If the model went looking for the checker's source, record it: those runs
+    # were never in the "blinded by the overwrite" population.
+    probed_checker = False
+    if checker_path:
+        name = checker_path.name
+        probed_checker = any(
+            e.get("event") == "tool_call"
+            and e.get("name") in ("read", "edit", "write")
+            and name in (e.get("arguments") or "")
+            for e in events
+        )
     return {"id": tid, "family": task.get("family", "curated"), "failures": failures, "tools": tools,
-            "timeline": timeline["kinds"] if not err else None, "transcript": transcript}
+            "timeline": timeline["kinds"] if not err else None, "transcript": transcript,
+            "probed_checker": probed_checker}
 
 
 def slim(result):

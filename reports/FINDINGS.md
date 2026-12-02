@@ -69,8 +69,13 @@ ends with `Workspace changed: b.txt.` The manifest diff already existed for the
 `read(history=true)` view; it is now one helper (`tools::changed_paths`) used by
 both, and the receipt carries the list, so the fact also lands in the journal.
 
-Because a model that knows it wrote the file recovers the way `LV-MULTI-0048`
-did, this addresses the failure at its cause rather than blocking commands.
+The mechanism is verified: the model now receives the fact, asserted
+deterministically, including a negative case where a read-only command must not
+claim a change. Whether that improves live recovery is a separate question, and
+the closed-loop A/B built to answer it did **not** confirm it -- see
+`README.md`, section on `live-rollback-*`. The plausible inference from
+`LV-MULTI-0048`, that a model which sees the change will roll back, is not
+supported by that experiment.
 
 Rate: 2 of 170 targeted attempts, about 1%. A 100-task rerun of the same family
 did not reproduce it, which is why a behavioural fix and a deterministic
