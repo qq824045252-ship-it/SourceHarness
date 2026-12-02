@@ -148,6 +148,10 @@ def run_task(task, exe, out_dir, verify_timeline):
 
     log = out_dir / "logs" / f"{tid}.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
+    # The agent appends to --event-log, so reusing an output directory would
+    # concatenate this run's events onto the previous one's.
+    if log.exists():
+        log.unlink()
     args = [exe, "agent", "--root", str(root), "--session", "s",
             "--prompt", "Execute the requested tool call exactly as specified.",
             "--events", "jsonl", "--event-log", str(log),
