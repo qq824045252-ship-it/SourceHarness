@@ -1,11 +1,15 @@
 mod protocol;
 mod state;
 mod ui;
+#[cfg(any(windows, test))]
+mod vt_input;
 
+#[cfg(not(windows))]
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event,
 };
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -13,6 +17,8 @@ use crossterm::terminal::{
 use protocol::{AppEvent, BackendClient};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use source_harness::session::Commands;
+use source_harness::transport::GatewayConfig;
 use state::{ActivityMode, AppState, FocusPane, HitTarget, PointerPane, TextSelection};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -29,84 +35,126 @@ fn main() {
 }
 
 struct CliOpts {
-    exe: PathBuf,
     root: PathBuf,
-    stdio_mode: bool,
-    forwarded: Vec<String>,
+    session: String,
+    checks: Option<PathBuf>,
+    cfg: GatewayConfig,
 }
 
 fn parse_cli() -> Result<CliOpts, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "Usage:\n  source_harness-tui [--exe <path-to-source_harness>] [--stdio] [--root <dir>] [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>] [--idle-timeout <s>]"
+            "Usage:\n  source_harness-tui [--root <dir>] [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]"
         );
         std::process::exit(0);
     }
-    let mut exe_override: Option<PathBuf> = None;
     let mut root = PathBuf::from(".");
-    let mut stdio_mode = false;
-    let mut forwarded = Vec::new();
+    let mut session = "default".to_owned();
+    let mut checks: Option<PathBuf> = None;
+    let mut cfg = GatewayConfig::from_env();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--exe" {
-            let val = args.get(i + 1).ok_or("Missing value for --exe")?;
-            exe_override = Some(PathBuf::from(val));
-            i += 2;
-        } else if args[i] == "--stdio" {
-            stdio_mode = true;
-            i += 1;
-        } else if args[i] == "--root" {
-            let val = args.get(i + 1).ok_or("Missing value for --root")?;
-            root = PathBuf::from(val);
-            forwarded.push(args[i].clone());
-            forwarded.push(val.clone());
-            i += 2;
-        } else {
-            forwarded.push(args[i].clone());
-            i += 1;
-        }
-    }
-    let exe = exe_override.unwrap_or_else(default_backend_exe);
-    Ok(CliOpts {
-        exe,
-        root,
-        stdio_mode,
-        forwarded,
-    })
-}
-
-fn default_backend_exe() -> PathBuf {
-    let bin_name = if cfg!(windows) {
-        "source_harness.exe"
-    } else {
-        "source_harness"
-    };
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return sibling;
+        match args[i].as_str() {
+            "--root" => {
+                let val = args.get(i + 1).ok_or("Missing value for --root")?;
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--session" => {
+                let val = args.get(i + 1).ok_or("Missing value for --session")?;
+                session = val.clone();
+                i += 2;
+            }
+            "--checks" => {
+                let val = args.get(i + 1).ok_or("Missing value for --checks")?;
+                checks = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--model" => {
+                let val = args.get(i + 1).ok_or("Missing value for --model")?;
+                cfg.model = val.clone();
+                i += 2;
+            }
+            "--effort" => {
+                let val = args.get(i + 1).ok_or("Missing value for --effort")?;
+                cfg.reasoning_effort = Some(val.clone());
+                i += 2;
+            }
+            "--max-turns" => {
+                let val = args.get(i + 1).ok_or("Missing value for --max-turns")?;
+                let parsed: usize = val.parse().map_err(|_| format!("Invalid --max-turns `{val}`"))?;
+                if parsed == 0 {
+                    return Err("--max-turns must be >= 1".to_owned());
+                }
+                cfg.max_turns = parsed;
+                i += 2;
+            }
+            "--context-window" => {
+                let val = args.get(i + 1).ok_or("Missing value for --context-window")?;
+                let parsed: usize = val.parse().map_err(|_| format!("Invalid --context-window `{val}`"))?;
+                if parsed == 0 {
+                    return Err("--context-window must be >= 1".to_owned());
+                }
+                cfg.context_window = parsed;
+                i += 2;
+            }
+            "--max-handoffs" => {
+                let val = args.get(i + 1).ok_or("Missing value for --max-handoffs")?;
+                let parsed: usize = val.parse().map_err(|_| format!("Invalid --max-handoffs `{val}`"))?;
+                if parsed == 0 {
+                    return Err("--max-handoffs must be >= 1".to_owned());
+                }
+                cfg.max_handoffs_per_run = parsed;
+                i += 2;
+            }
+            "--rot-gc-pct" => {
+                let val = args.get(i + 1).ok_or("Missing value for --rot-gc-pct")?;
+                let parsed: usize = val.parse().map_err(|_| format!("Invalid --rot-gc-pct `{val}`"))?;
+                if parsed > 100 {
+                    return Err("--rot-gc-pct must be 0..=100".to_owned());
+                }
+                cfg.rot_gc_pct = parsed;
+                i += 2;
+            }
+            _ => {
+                i += 1;
             }
         }
     }
-    PathBuf::from(bin_name)
+    Ok(CliOpts {
+        root,
+        session,
+        checks,
+        cfg,
+    })
 }
 
 fn restore_terminal() {
+    #[cfg(windows)]
+    vt_input::restore_windows_vt_input();
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+    #[cfg(windows)]
+    {
+        let _ = write!(stdout, "\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?2004l");
+        let _ = stdout.flush();
+        let _ = execute!(stdout, LeaveAlternateScreen);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture, DisableBracketedPaste);
+    }
 }
 
 fn run() -> Result<(), String> {
     let opts = parse_cli()?;
-    let (tx, rx) = mpsc::channel::<AppEvent>();
-    let mut backend = if opts.stdio_mode {
-        BackendClient::spawn_stdio(&opts.exe, &opts.forwarded, tx.clone())?
-    } else {
-        BackendClient::connect_or_start(&opts.exe, &opts.root, &opts.forwarded, tx.clone())?
+    let commands = match &opts.checks {
+        Some(path) => Commands::from_compact_file(path, &opts.root)?,
+        None => Commands::default(),
     };
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    let mut backend = BackendClient::start(opts.root, opts.session, commands, opts.cfg, tx.clone())?;
 
     // Install panic hook so terminal raw mode is always restored on crash.
     let prev_hook = std::panic::take_hook();
@@ -117,7 +165,17 @@ fn run() -> Result<(), String> {
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
+        write!(stdout, "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+        vt_input::enable_windows_vt_input()?;
+    }
+    #[cfg(not(windows))]
+    {
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste).map_err(|e| e.to_string())?;
+    }
     let backend_term = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend_term).map_err(|e| e.to_string())?;
 
@@ -126,40 +184,65 @@ fn run() -> Result<(), String> {
         state.on_resize(cols);
     }
 
-    // Input reader thread
-    let tx_input = tx.clone();
-    thread::spawn(move || loop {
-        match event::poll(Duration::from_millis(50)) {
-            Ok(true) => match event::read() {
-                Ok(Event::Key(k)) => {
-                    if tx_input.send(AppEvent::Key(k)).is_err() {
-                        break;
-                    }
-                }
-                Ok(Event::Mouse(m)) => {
-                    if tx_input.send(AppEvent::Mouse(m)).is_err() {
-                        break;
-                    }
-                }
-                Ok(Event::Resize(w, _h)) => {
-                    if tx_input.send(AppEvent::Resize(w)).is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            },
-            Ok(false) => {}
-            Err(_) => break,
-        }
-    });
+    // Input reader thread: Windows uses protocol-level VT input (`ENABLE_VIRTUAL_TERMINAL_INPUT`)
+    // for deterministic `ESC[200~...ESC[201~` bracketed paste; Unix uses crossterm natively.
+    #[cfg(windows)]
+    vt_input::spawn_windows_vt_reader(tx.clone());
 
-    // 100ms tick thread for Thinking timer & streaming tok/s refresh
+    #[cfg(not(windows))]
+    {
+        let tx_input = tx.clone();
+        thread::spawn(move || loop {
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => match event::read() {
+                    Ok(Event::Key(k)) => {
+                        if tx_input.send(AppEvent::Key(k)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Event::Paste(text)) => {
+                        if tx_input.send(AppEvent::Paste(text)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Event::Mouse(m)) => {
+                        if tx_input.send(AppEvent::Mouse(m)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Event::Resize(w, _h)) => {
+                        if tx_input.send(AppEvent::Resize(w)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        });
+    }
+
+    // 100ms tick thread for Thinking timer, streaming tok/s refresh, and Windows VT resize polling
     let tx_tick = tx.clone();
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(100));
-        if tx_tick.send(AppEvent::Tick).is_err() {
-            break;
+    thread::spawn(move || {
+        #[cfg(windows)]
+        let mut last_cols = crossterm::terminal::size().map(|(c, _)| c).unwrap_or(0);
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            #[cfg(windows)]
+            if let Ok((cols, _)) = crossterm::terminal::size() {
+                if cols != last_cols {
+                    last_cols = cols;
+                    if tx_tick.send(AppEvent::Resize(cols)).is_err() {
+                        break;
+                    }
+                }
+            }
+            if tx_tick.send(AppEvent::Tick).is_err() {
+                break;
+            }
         }
     });
 
@@ -186,6 +269,10 @@ fn run() -> Result<(), String> {
                 state.activity = ActivityMode::Exited;
                 state.push_system("Backend process exited. Press Ctrl+C to close.".to_owned());
             }
+            AppEvent::Paste(text) => {
+                state.focus = FocusPane::Input;
+                state.insert_str(&text);
+            }
             AppEvent::Mouse(m) => handle_mouse(&mut state, &mut backend, m),
             AppEvent::Key(key) => {
                 if key.kind != KeyEventKind::Press {
@@ -193,36 +280,13 @@ fn run() -> Result<(), String> {
                 }
                 match handle_key(&mut state, &mut backend, key) {
                     KeyOutcome::Continue => {}
-                    KeyOutcome::Detach => should_quit = true,
-                    KeyOutcome::Shutdown => {
-                        backend.send_shutdown();
-                        should_quit = true;
-                    }
-                    KeyOutcome::Restart => {
-                        backend.send_shutdown();
-                        thread::sleep(Duration::from_millis(150));
-                        let reconnect = if opts.stdio_mode {
-                            BackendClient::spawn_stdio(&opts.exe, &opts.forwarded, tx.clone())
-                        } else {
-                            BackendClient::connect_or_start(&opts.exe, &opts.root, &opts.forwarded, tx.clone())
-                        };
-                        match reconnect {
-                            Ok(new_backend) => {
-                                backend = new_backend;
-                                state.activity = ActivityMode::Idle;
-                                state.push_system("↻ Backend restarted and re-attached.".to_owned());
-                            }
-                            Err(err) => {
-                                state.push_system(format!("✗ restart failed: {err}"));
-                            }
-                        }
-                    }
+                    KeyOutcome::Quit => should_quit = true,
                 }
             }
         }
     }
 
-    backend.send_detach();
+    backend.shutdown();
     drop(terminal);
     restore_terminal();
     Ok(())
@@ -230,9 +294,7 @@ fn run() -> Result<(), String> {
 
 enum KeyOutcome {
     Continue,
-    Detach,
-    Shutdown,
-    Restart,
+    Quit,
 }
 
 fn handle_key(
@@ -245,7 +307,7 @@ fn handle_key(
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-        return KeyOutcome::Detach;
+        return KeyOutcome::Quit;
     }
     if ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
         state.toggle_sidebar();
@@ -364,6 +426,8 @@ fn handle_key(
         }
         KeyCode::Up if alt => state.cycle_selected_tool(-1),
         KeyCode::Down if alt => state.cycle_selected_tool(1),
+        KeyCode::Up => state.scroll_input(-1),
+        KeyCode::Down => state.scroll_input(1),
         KeyCode::Enter if shift || alt => state.insert_char('\n'),
         KeyCode::Enter => {
             let text = state.take_input();
@@ -396,14 +460,8 @@ fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":detach" || trimmed == ":quit" || trimmed == ":exit" {
-                return KeyOutcome::Detach;
-            }
-            if trimmed == ":shutdown" {
-                return KeyOutcome::Shutdown;
-            }
-            if trimmed == ":restart" {
-                return KeyOutcome::Restart;
+            if trimmed == ":quit" || trimmed == ":exit" {
+                return KeyOutcome::Quit;
             }
             if state.is_running()
                 || matches!(state.last_run_outcome, Some(state::RunOutcome::Paused { .. }))
@@ -429,11 +487,15 @@ fn handle_key(
                 }
             }
         }
+        KeyCode::Char('a' | 'A') if ctrl => state.select_all_input(),
+        KeyCode::Char('u' | 'U') if ctrl => state.clear_input(),
+        KeyCode::Char('w' | 'W') if ctrl => state.delete_prev_word(),
         KeyCode::Backspace => state.backspace(),
-        KeyCode::Left => state.move_cursor_left(),
-        KeyCode::Right => state.move_cursor_right(),
-        KeyCode::Home => state.cursor_byte = 0,
-        KeyCode::End => state.cursor_byte = state.input.len(),
+        KeyCode::Delete => state.delete_forward(),
+        KeyCode::Left => state.move_cursor_left(shift),
+        KeyCode::Right => state.move_cursor_right(shift),
+        KeyCode::Home => state.move_cursor_home(shift),
+        KeyCode::End => state.move_cursor_end(shift),
         KeyCode::Char(c) if !ctrl => state.insert_char(c),
         _ => {}
     }
@@ -446,22 +508,22 @@ fn handle_mouse(
     m: crossterm::event::MouseEvent,
 ) {
     match m.kind {
-        MouseEventKind::ScrollUp => {
-            if state.pointer_pane(m.column, m.row) == PointerPane::Sidebar {
-                state.scroll_timeline(3);
-            } else {
+        MouseEventKind::ScrollUp => match state.pointer_pane(m.column, m.row) {
+            PointerPane::Sidebar => state.scroll_timeline(3),
+            PointerPane::Input => state.scroll_input(-2),
+            _ => {
                 state.selection = None;
                 state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
             }
-        }
-        MouseEventKind::ScrollDown => {
-            if state.pointer_pane(m.column, m.row) == PointerPane::Sidebar {
-                state.scroll_timeline(-3);
-            } else {
+        },
+        MouseEventKind::ScrollDown => match state.pointer_pane(m.column, m.row) {
+            PointerPane::Sidebar => state.scroll_timeline(-3),
+            PointerPane::Input => state.scroll_input(2),
+            _ => {
                 state.selection = None;
                 state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
             }
-        }
+        },
         MouseEventKind::Down(MouseButton::Left) => {
             match state.pointer_pane(m.column, m.row) {
                 PointerPane::Sidebar => {
@@ -489,14 +551,33 @@ fn handle_mouse(
                         dragging: true,
                     });
                 }
+                PointerPane::Input => {
+                    state.selection = None;
+                    state.focus = FocusPane::Input;
+                    state.pending_rollback = None;
+                    let byte = state.input_byte_at(m.column, m.row);
+                    state.cursor_byte = byte;
+                    state.input_sel_anchor = Some(byte);
+                    state.input_dragging = true;
+                }
                 PointerPane::Outside => {
                     state.selection = None;
+                    state.input_dragging = false;
                     state.focus = FocusPane::Input;
                     state.pending_rollback = None;
                 }
             }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
+            if state.input_dragging {
+                if m.row < state.input_area.y.saturating_add(1) {
+                    state.scroll_input(-1);
+                } else if m.row >= state.input_area.y.saturating_add(state.input_area.height) {
+                    state.scroll_input(1);
+                }
+                state.cursor_byte = state.input_byte_at(m.column, m.row);
+                return;
+            }
             if let Some(sel) = &mut state.selection {
                 if sel.dragging && state.convo_area.width > 0 && state.convo_area.height > 0 {
                     let clamped_col = m.column.clamp(
@@ -512,6 +593,13 @@ fn handle_mouse(
             }
         }
         MouseEventKind::Up(MouseButton::Left) => {
+            if state.input_dragging {
+                state.input_dragging = false;
+                if state.input_sel_anchor == Some(state.cursor_byte) {
+                    state.input_sel_anchor = None;
+                }
+                return;
+            }
             let Some(mut sel) = state.selection else {
                 return;
             };

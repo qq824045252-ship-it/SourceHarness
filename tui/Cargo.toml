@@ -13,3 +13,11 @@ path = "src/main.rs"
 crossterm = "0.28"
 ratatui = "0.29"
 serde_json = "1"
+source_harness = { path = ".." }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }

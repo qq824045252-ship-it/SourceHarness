@@ -41,7 +41,20 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.sidebar_hits.clear();
     state.timeline_max_scroll = 0;
 
-    let input_rows = state.input.lines().count().clamp(1, 3) as u16;
+    let avail_input_w = area.width.saturating_sub(10).max(16) as usize;
+    let visual_input_rows: usize = if state.input.is_empty() {
+        1
+    } else {
+        state
+            .input
+            .split('\n')
+            .map(|l| {
+                let w = Span::raw(l).width();
+                w.div_ceil(avail_input_w).max(1)
+            })
+            .sum()
+    };
+    let input_rows = visual_input_rows.clamp(1, 6) as u16;
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -473,6 +486,49 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn fit_display_width(text: &str, max_w: usize) -> String {
+    if Span::raw(text).width() <= max_w {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    let budget = max_w.saturating_sub(1);
+    for ch in text.chars() {
+        let cw = Span::raw(ch.to_string()).width().max(1);
+        if w + cw > budget {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn wrap_plain_to_width(text: &str, max_w: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut cur = String::new();
+    let mut w = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            rows.push(std::mem::take(&mut cur));
+            w = 0;
+            continue;
+        }
+        let cw = Span::raw(ch.to_string()).width().max(1);
+        if w + cw > max_w && !cur.is_empty() {
+            rows.push(std::mem::take(&mut cur));
+            w = 0;
+        }
+        cur.push(ch);
+        w += cw;
+    }
+    if !cur.is_empty() || rows.is_empty() {
+        rows.push(cur);
+    }
+    rows
+}
+
 fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState) {
     state.sidebar_pane_area = to_pane_rect(area);
     let focused = state.focus == FocusPane::Timeline;
@@ -575,14 +631,16 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState) {
             continue;
         }
 
-        for node in &ep.children {
+        let child_count = ep.children.len();
+        for (child_pos, node) in ep.children.iter().enumerate() {
             let node_flat_idx = flat_idx;
             let is_sel = focused && node_flat_idx == state.selected_timeline_idx;
+            let is_last_child = child_pos + 1 == child_count && !ep.active;
             if is_sel {
                 selected_visual_row = Some(visual_tree.len());
             }
             flat_idx += 1;
-            let row_bg = if is_sel { BG_TOP } else { BG_SIDEBAR };
+            let row_bg = if is_sel || node.expanded { BG_TOP } else { BG_SIDEBAR };
             let tone = match node.kind {
                 TimelineNodeKind::RunStart => SKY,
                 TimelineNodeKind::Edit | TimelineNodeKind::ExecChanged => AMBER,
@@ -598,53 +656,72 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 _ => String::new(),
             };
             let node_hit = Some(HitTarget::TimelineNode(node_flat_idx));
-            let expand_mark = if node.expanded { "▾ " } else { "" };
-            visual_tree.extend(wrap_tagged_lines_exact(
-                vec![(
-                    Line::from(vec![
-                        Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
-                        Span::styled(expand_mark, Style::default().fg(FG_DIM).bg(row_bg)),
-                        Span::styled(node.label.clone(), Style::default().fg(tone).bg(row_bg)),
-                        Span::styled(anchor, Style::default().fg(FG_FAINT).bg(row_bg)),
-                    ]),
-                    node_hit,
-                )],
-                tree_w,
+            let branch_glyph = if node.kind == TimelineNodeKind::RunStart {
+                " ├─"
+            } else if is_last_child {
+                " └─"
+            } else {
+                " ├─"
+            };
+            let fold_glyph = if node.expanded { "▾ " } else { "▸ " };
+            let prefix_w = Span::raw(branch_glyph).width() + Span::raw(fold_glyph).width();
+            let anchor_w = Span::raw(&anchor).width();
+            let max_label_w = (tree_w as usize).saturating_sub(prefix_w + anchor_w).max(6);
+            let single_label = fit_display_width(&node.label, max_label_w);
+            let mut label_style = Style::default().fg(tone).bg(row_bg);
+            if node.kind == TimelineNodeKind::RunStart || node.expanded || is_sel {
+                label_style = label_style.add_modifier(Modifier::BOLD);
+            }
+            visual_tree.push((
+                Line::from(vec![
+                    Span::styled(
+                        branch_glyph,
+                        Style::default()
+                            .fg(if is_sel { CYAN } else { BORDER_SUBTLE })
+                            .bg(row_bg),
+                    ),
+                    Span::styled(
+                        fold_glyph,
+                        Style::default()
+                            .fg(if node.expanded { CYAN } else { FG_DIM })
+                            .bg(row_bg),
+                    ),
+                    Span::styled(single_label, label_style),
+                    Span::styled(anchor, Style::default().fg(FG_FAINT).bg(row_bg)),
+                ]),
+                node_hit,
             ));
+
+            let cont_prefix = if is_last_child { "     " } else { " │   " };
+            let detail_w = (tree_w as usize).saturating_sub(Span::raw(cont_prefix).width()).max(8);
             if node.expanded {
-                visual_tree.extend(wrap_tagged_lines_exact(
-                    vec![(
+                for part in wrap_plain_to_width(&node.detail, detail_w) {
+                    visual_tree.push((
                         Line::from(vec![
-                            Span::styled("  │   ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
-                            Span::styled(node.detail.clone(), Style::default().fg(FG_MUTED).bg(row_bg)),
+                            Span::styled(cont_prefix, Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                            Span::styled(part, Style::default().fg(FG_PRIMARY).bg(row_bg)),
                         ]),
                         node_hit,
-                    )],
-                    tree_w,
-                ));
+                    ));
+                }
                 if node.target_seq.or(node.seq).is_some() {
-                    visual_tree.extend(wrap_tagged_lines_exact(
-                        vec![(
-                            Line::from(vec![
-                                Span::styled("  │   ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
-                                Span::styled("[r] rollback  [b] branch", Style::default().fg(AMBER).bg(row_bg)),
-                            ]),
-                            node_hit,
-                        )],
-                        tree_w,
+                    visual_tree.push((
+                        Line::from(vec![
+                            Span::styled(cont_prefix, Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                            Span::styled("[r] rollback  [b] branch", Style::default().fg(AMBER).bg(row_bg)),
+                        ]),
+                        node_hit,
                     ));
                 }
             }
             for bname in &node.branches {
-                visual_tree.extend(wrap_tagged_lines_exact(
-                    vec![(
-                        Line::from(vec![
-                            Span::styled("  │   ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
-                            Span::styled(format!("⎇ {bname}"), Style::default().fg(CYAN).bg(row_bg)),
-                        ]),
-                        node_hit,
-                    )],
-                    tree_w,
+                let btext = fit_display_width(&format!("⎇ {bname}"), detail_w);
+                visual_tree.push((
+                    Line::from(vec![
+                        Span::styled(cont_prefix, Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                        Span::styled(btext, Style::default().fg(CYAN).bg(row_bg)),
+                    ]),
+                    node_hit,
                 ));
             }
         }
@@ -791,7 +868,8 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState) {
     frame.render_widget(footer, parts[2]);
 }
 
-fn render_input(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_input(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    state.input_area = PaneRect { x: area.x, y: area.y, width: area.width, height: area.height };
     let running = state.is_running();
     let label = if running { " Steer ▸ " } else { " Prompt ▸ " };
     let label_color = if running { AMBER } else { EMERALD };
@@ -813,48 +891,147 @@ fn render_input(frame: &mut Frame, area: Rect, state: &AppState) {
         "Enter prompt..."
     };
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let label_w = Span::raw(label).width();
+    state.input_label_width = label_w as u16;
+    let indent = " ".repeat(label_w);
+    let content_w = (area.width as usize).saturating_sub(label_w).max(8);
+
+    let mut visual_lines: Vec<Line<'static>> = Vec::new();
+    let mut visual_row_cols: Vec<Vec<(u16, usize)>> = Vec::new();
+    let mut cursor_vrow: usize = 0;
+    let mut cursor_vcol: usize = 0;
     if state.input.is_empty() {
-        lines.push(Line::from(vec![
+        visual_lines.push(Line::from(vec![
             Span::styled(label, Style::default().fg(label_color).add_modifier(Modifier::BOLD)),
             Span::styled(placeholder, Style::default().fg(FG_FAINT)),
         ]));
     } else {
-        let indent = " ".repeat(label.chars().count());
-        for (i, part) in state.input.split('\n').enumerate() {
-            if i == 0 {
-                lines.push(Line::from(vec![
-                    Span::styled(label, Style::default().fg(label_color).add_modifier(Modifier::BOLD)),
-                    Span::styled(part.to_owned(), Style::default().fg(FG_PRIMARY)),
-                ]));
-            } else {
-                lines.push(Line::from(vec![
-                    Span::raw(indent.clone()),
-                    Span::styled(part.to_owned(), Style::default().fg(FG_PRIMARY)),
-                ]));
+        let target_byte = state.cursor_byte.min(state.input.len());
+        let sel_range = state.input_selection_range();
+        let mut byte_pos = 0usize;
+        let mut cursor_placed = false;
+        let mut is_first_row = true;
+
+        for part in state.input.split('\n') {
+            let line_start = byte_pos;
+            let line_end = byte_pos + part.len();
+            let mut seg_start = 0usize;
+            let mut seg_w = 0usize;
+            let mut rows_for_part: Vec<(usize, usize)> = Vec::new();
+
+            for (rel_idx, ch) in part.char_indices() {
+                let cw = Span::raw(ch.to_string()).width().max(1);
+                if seg_w + cw > content_w && rel_idx > seg_start {
+                    rows_for_part.push((seg_start, rel_idx));
+                    seg_start = rel_idx;
+                    seg_w = cw;
+                } else {
+                    seg_w += cw;
+                }
             }
+            rows_for_part.push((seg_start, part.len()));
+
+            for (r_start, r_end) in rows_for_part {
+                let slice = &part[r_start..r_end];
+                let row_idx = visual_lines.len();
+                let abs_start = line_start + r_start;
+                let abs_end = line_start + r_end;
+                if !cursor_placed && target_byte >= abs_start && target_byte <= abs_end {
+                    cursor_vrow = row_idx;
+                    cursor_vcol = Span::raw(&part[r_start..(target_byte - line_start)]).width();
+                    cursor_placed = true;
+                }
+                let mut spans = if is_first_row {
+                    is_first_row = false;
+                    vec![Span::styled(
+                        label,
+                        Style::default().fg(label_color).add_modifier(Modifier::BOLD),
+                    )]
+                } else {
+                    vec![Span::raw(indent.clone())]
+                };
+                if let Some((s_start, s_end)) = sel_range {
+                    let ov_start = s_start.max(abs_start).min(abs_end) - abs_start;
+                    let ov_end = s_end.max(abs_start).min(abs_end) - abs_start;
+                    if ov_start < ov_end {
+                        if ov_start > 0 {
+                            spans.push(Span::styled(
+                                slice[..ov_start].to_owned(),
+                                Style::default().fg(FG_PRIMARY),
+                            ));
+                        }
+                        spans.push(Span::styled(
+                            slice[ov_start..ov_end].to_owned(),
+                            Style::default().fg(FG_PRIMARY).bg(BG_SELECT),
+                        ));
+                        if ov_end < slice.len() {
+                            spans.push(Span::styled(
+                                slice[ov_end..].to_owned(),
+                                Style::default().fg(FG_PRIMARY),
+                            ));
+                        }
+                    } else {
+                        spans.push(Span::styled(slice.to_owned(), Style::default().fg(FG_PRIMARY)));
+                    }
+                } else {
+                    spans.push(Span::styled(slice.to_owned(), Style::default().fg(FG_PRIMARY)));
+                }
+                let mut col_map = Vec::with_capacity(slice.len() + 1);
+                let mut cur_w = 0u16;
+                for (rel_i, ch) in slice.char_indices() {
+                    col_map.push((cur_w, abs_start + rel_i));
+                    cur_w = cur_w.saturating_add(Span::raw(ch.to_string()).width().max(1) as u16);
+                }
+                col_map.push((cur_w, abs_end));
+                visual_row_cols.push(col_map);
+                visual_lines.push(Line::from(spans));
+            }
+            byte_pos = line_end + 1;
         }
     }
 
-    let input_widget = Paragraph::new(lines)
+    let total_rows = visual_lines.len();
+    let visible_rows = area.height.saturating_sub(1).max(1) as usize;
+    let max_scroll = total_rows.saturating_sub(visible_rows);
+    state.input_max_scroll = max_scroll.min(u16::MAX as usize) as u16;
+    let scroll_y = if state.input_follow_tail {
+        max_scroll
+    } else {
+        (state.input_scroll as usize).min(max_scroll)
+    };
+    state.input_scroll = scroll_y.min(u16::MAX as usize) as u16;
+
+    let end_row = (scroll_y + visible_rows).min(total_rows);
+    let visible_slice: Vec<Line<'static>> = visual_lines[scroll_y..end_row].to_vec();
+    state.input_row_cols = if visual_row_cols.is_empty() {
+        Vec::new()
+    } else {
+        visual_row_cols[scroll_y..end_row.min(visual_row_cols.len())].to_vec()
+    };
+
+    let mut block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(BG_TOP));
+    if total_rows > visible_rows {
+        let title = format!(" ↑/↓ {}-{}/{} lines ", scroll_y + 1, end_row, total_rows);
+        block = block.title_top(Line::from(Span::styled(title, Style::default().fg(FG_DIM))).right_aligned());
+    }
+    let input_widget = Paragraph::new(visible_slice)
         .style(Style::default().bg(BG_TOP))
-        .block(
-            Block::default()
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(border_color))
-                .style(Style::default().bg(BG_TOP)),
-        );
+        .block(block);
     frame.render_widget(input_widget, area);
 
-    if state.focus == FocusPane::Input && state.activity != ActivityMode::Exited {
-        let before_cursor = &state.input[..state.cursor_byte.min(state.input.len())];
-        let row_offset = before_cursor.matches('\n').count().min(2) as u16;
-        let col_in_line = Span::raw(before_cursor.rsplit('\n').next().unwrap_or("")).width() as u16;
-        let label_width = Span::raw(label).width() as u16;
+    if state.focus == FocusPane::Input
+        && state.activity != ActivityMode::Exited
+        && cursor_vrow >= scroll_y
+        && cursor_vrow < end_row
+    {
+        let row_offset = (cursor_vrow - scroll_y) as u16;
         let cx = area
             .x
-            .saturating_add(label_width)
-            .saturating_add(col_in_line)
+            .saturating_add(label_w as u16)
+            .saturating_add(cursor_vcol as u16)
             .min(area.x.saturating_add(area.width.saturating_sub(1)));
         let cy = area.y.saturating_add(1).saturating_add(row_offset);
         if cy < area.y.saturating_add(area.height) {
@@ -929,9 +1106,9 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     ));
 
     let hints = if state.is_running() {
-        " Enter steer · Drag/Ctrl+Y copy · Click/Tab tools · Click/Ctrl+T timeline · Ctrl+C detach · :shutdown stop"
+        " Enter steer · Esc stop · Drag/Ctrl+Y copy · Click/Tab tools · Click/Ctrl+T timeline · Ctrl+C quit"
     } else {
-        " Enter send · Drag/Ctrl+Y copy · Click/Tab tools · Click/Ctrl+T timeline · Ctrl+C detach · :shutdown stop"
+        " Enter send · Esc stop · Drag/Ctrl+Y copy · Click/Tab tools · Click/Ctrl+T timeline · Ctrl+C quit"
     };
     let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_FAINT)));
 

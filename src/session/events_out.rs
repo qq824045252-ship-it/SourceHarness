@@ -136,6 +136,10 @@ impl JsonlObserver {
         self.emit_event("timeline_snapshot", json!({ "epochs": epochs }));
     }
 
+    pub fn emit_history_replay(&self, entries: Value) {
+        self.emit_event("history_replay", json!({ "entries": entries }));
+    }
+
     pub fn emit_timeline_action(&self, action: &str, status: &str, detail: Value) {
         self.emit_event(
             "timeline_action",

@@ -919,20 +919,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "source_harness-tray"
-version = "0.1.0"
-dependencies = [
- "source_harness",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "source_harness-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
  "ratatui",
  "serde_json",
+ "source_harness",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

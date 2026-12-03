@@ -277,8 +277,8 @@ def is_transient(failures):
     A wrong file or a missing timeline node is a real result and is never
     retried; only a dead agent process or an unreachable upstream qualifies.
     """
-    markers = ("agent exited", "agent timed out", "daemon start failed",
-               "no timeline_snapshot")
+    markers = ("agent exited", "agent timed out", "timeline read failed",
+               "timeline JSON invalid")
     return any(f.startswith(m) or m in f for f in failures for m in markers)
 
 

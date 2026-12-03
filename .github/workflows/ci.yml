@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Fail the build on the first warning rather than accumulating them.
+  RUSTFLAGS: -D warnings
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The three platforms AGENTS.md rule 1 promises. This is the only place the
+  # unix signal paths, the macOS clipboard branch, and the Linux PR_SET_PDEATHSIG
+  # pre_exec hook are ever compiled and exercised.
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The corpus driver is stdlib-only, but `python` must exist as a command on
+      # every runner; setup-python guarantees that and pins the version.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: cargo build --workspace --all-targets
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Includes the TUI crate's own suite (input parser, timeline state, render).
+      - name: Test
+        run: cargo test --workspace --all-targets
+
+      # The end-to-end corpus drives the real binary against a scripted gateway:
+      # tool calls, journal events, the projected timeline re-read from disk, and
+      # the resulting files. This is the layer that would catch a tool-contract
+      # regression that unit tests cannot see.
+      - name: End-to-end tool/timeline corpus
+        run: python -B scripts/eval_tool_event_tree.py --exe target/debug/source_harness --out ./tmp-ci-tree --workers 4
+
+      # Runs on every platform in the matrix, so it must not depend on a POSIX
+      # shell being the default one (Windows defaults to PowerShell).
+      - name: Corpus summary
+        if: always()
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("tmp-ci-tree/results.json")
+          if not p.exists():
+              print("no results.json produced")
+              raise SystemExit(0)
+          rows = json.loads(p.read_text(encoding="utf-8"))
+          bad = [r for r in rows if r["failures"]]
+          print(f"{len(rows) - len(bad)}/{len(rows)} corpus tasks passed")
+          for r in bad[:20]:
+              print(f"  FAIL {r['id']}: {r['failures'][0]}")
+          if bad:
+              raise SystemExit(1)
+          PY
+
+      - name: Upload corpus results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-${{ matrix.os }}
+          path: tmp-ci-tree/results.json
+          if-no-files-found: warn
+
+  # Fast, platform-independent gates that do not need a full build.
+  lint-scripts:
+    name: python unit tests + kernel budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Pure `unittest`, no third-party dependency: no pip install needed.
+      - name: Evaluation script unit tests
+        working-directory: scripts
+        run: python -B -m unittest discover -p "test_*.py" -v
+
+      # Enforces AGENTS.md rule 7. A count that nothing checks is not a rule.
+      - name: Kernel size budget
+        run: python -B scripts/check_kernel_budget.py --verbose
+
+  # `cargo fmt --check` is deliberately not a gate: the codebase is written in a
+  # hand-compacted style that rustfmt would rewrite wholesale (~850 hunks). Adding
+  # the gate today would mean either a giant formatting commit or a permanently
+  # red build. Revisit as a standalone commit if the style ever changes.
+  no-daemon-guard:
+    name: rule 6 guard (no daemon regressions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # AGENTS.md rule 6 bans reintroducing a resident host, loopback socket,
+      # pid/token record, replay ring, or tray shim. Grep is enough because the
+      # banned constructs have unambiguous names. `tests/` is excluded on purpose:
+      # the integration tests stand up an in-process mock gateway with a loopback
+      # listener inside the test binary itself, which is a fixture, not a daemon.
+      - name: No daemon/tray/socket regressions
+        run: |
+          set -eu
+          pattern='TcpListener|TcpStream|server\.json|EventHub|ReplayRing|source_harness-tray|serve_daemon'
+          status=0
+          if grep -rnE "$pattern" --include='*.rs' --include='*.toml' src tui Cargo.toml tui/Cargo.toml; then
+            echo "::error::AGENTS.md rule 6 bans a resident daemon, loopback socket, or tray host. Found the above."
+            status=1
+          fi
+
+          # A reintroduced tray/daemon/server crate shows up as an extra workspace
+          # member long before it acquires any of the identifiers above.
+          for banned in tray daemon server host; do
+            if grep -qE "\"$banned\"" Cargo.toml; then
+              echo "::error::AGENTS.md rule 6 bans a '$banned' workspace member."
+              status=1
+            fi
+            if [ -d "$banned" ]; then
+              echo "::error::AGENTS.md rule 6 bans a '$banned' crate directory."
+              status=1
+            fi
+          done
+
+          exit $status

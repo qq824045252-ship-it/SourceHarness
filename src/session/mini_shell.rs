@@ -53,6 +53,7 @@ enum Segment {
 struct Word {
     segments: Vec<Segment>,
     was_quoted: bool,
+    leading_quoted: bool,
 }
 
 impl Word {
@@ -206,7 +207,7 @@ fn is_var_char(c: char) -> bool {
 }
 
 fn split_assignment(word: &Word) -> Option<(String, Word)> {
-    if word.was_quoted || word.segments.is_empty() {
+    if word.leading_quoted || word.segments.is_empty() {
         return None;
     }
     let Segment::Lit(first) = &word.segments[0] else {
@@ -230,7 +231,8 @@ fn split_assignment(word: &Word) -> Option<(String, Word)> {
         name.to_owned(),
         Word {
             segments: rest_segments,
-            was_quoted: false,
+            was_quoted: word.was_quoted,
+            leading_quoted: word.was_quoted,
         },
     ))
 }
@@ -336,6 +338,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Fallback> {
         let mut segments: Vec<Segment> = Vec::new();
         let mut cur_lit = String::new();
         let mut was_quoted = false;
+        let mut leading_quoted = false;
+        let mut saw_unquoted_eq = false;
         let flush_lit = |lit: &mut String, segs: &mut Vec<Segment>| {
             if !lit.is_empty() {
                 segs.push(Segment::Lit(std::mem::take(lit)));
@@ -352,6 +356,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Fallback> {
             }
             if ch == '\'' {
                 was_quoted = true;
+                if !saw_unquoted_eq {
+                    leading_quoted = true;
+                }
                 i += 1;
                 while i < n && chars[i] != '\'' {
                     cur_lit.push(chars[i]);
@@ -365,6 +372,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Fallback> {
             }
             if ch == '"' {
                 was_quoted = true;
+                if !saw_unquoted_eq {
+                    leading_quoted = true;
+                }
                 i += 1;
                 while i < n && chars[i] != '"' {
                     let dc = chars[i];
@@ -418,6 +428,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Fallback> {
                     return Err(Fallback::Cmd);
                 }
             }
+            if ch == '=' {
+                saw_unquoted_eq = true;
+            }
             cur_lit.push(ch);
             i += 1;
         }
@@ -425,6 +438,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Fallback> {
         tokens.push(Token::Word(Word {
             segments,
             was_quoted,
+            leading_quoted,
         }));
     }
 

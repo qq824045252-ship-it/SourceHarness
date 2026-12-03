@@ -32,7 +32,7 @@ $env:OPENAI_MODEL    = "openkodo/deepseek-v4.1-flash-1017"
 ```powershell
 source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
 source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
-source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq>]
+source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq> | --timeline]
 source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>
 source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]
 source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>
@@ -42,29 +42,51 @@ source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <fil
 - Interactive `chat` accepts `:steer <instruction>` to redirect an active run, `:resume` to resume a paused run, and `:quit`/`:exit` to leave.
 - Pass `--checks <file>` (placed outside the workspace) mapping check names to `{ "program", "args", "description", "artifacts", "inputs", "timeout_seconds" }`.
 
-## System Tray Host & TUI
+## TUI (single process) & Headless Stdio
 
-`source_harness-tray` owns a workspace's loopback session host and puts it behind a tray icon. The detached `serve start` / `serve stop` / `serve restart` loop is gone: `serve` now only offers `status`, `--daemon` and `--stdio`.
+`source_harness-tui` is a single process: the Ratatui main loop and the `Session` worker
+thread live in the same binary and talk over an in-memory `mpsc::channel` plus a shared
+`Arc<AtomicBool>` cancel flag. No daemon, no loopback TCP listener, no `server.json`, no
+tray host, no console-handle inheritance: `Esc` cancels into the same 20 ms process-tree
+kill.
+
+Closing the window stops the worker; reopening the same workspace restores the
+conversation and the timeline from the durable journal (`events.jsonl` + `blobs/`), so
+a cold start after a reboot resumes byte-identically. Upstream KV-cache reuse depends on
+that byte-identical prefix plus gateway cache TTL, not on a resident process.
 
 ```powershell
-source_harness-tray --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--open-tui]
-source_harness-tui  --root <dir> [--session <name>]   # attaches, or launches the tray host when none is running
-source_harness serve status --root <dir>
+source_harness-tui  --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>]
 ```
 
-- Right-click the tray icon for `Open TUI`, `Restart TUI`, the host's `Running`/`Idle` state, and `Quit SourceHarness`. Double-clicking the icon opens the TUI.
-- `Quit` drops the server record and exits immediately, out of the way of an in-flight turn.
-- The tray binary is a `windows`-subsystem process with no console, so a launch that fails (bad `--checks`, a second host on the same workspace) exits non-zero and appends the reason to `<root>/.sourceharness/tray.log`.
-- The TUI mirrors the same state: a badge in the top bar (`RUNNING` / `STREAMING` / `DONE` / `FAILED` / `PAUSED` / `IDLE` / `DISCONNECTED`) and the terminal window title.
+The only cross-process transport left is the optional headless JSONL pipe, kept for a
+future Electron/Web/IDE frontend that wants to own the child's lifecycle:
+
+```powershell
+source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [--model <m>]
+```
 
 ## Verification
 
+`.github/workflows/ci.yml` runs exactly these gates on Windows, Linux, and macOS:
+
 ```powershell
-cargo test --all-targets
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+python -B scripts/eval_tool_event_tree.py --exe <source_harness_exe> --out <dir> --workers 4
+python -B scripts/check_kernel_budget.py --verbose          # AGENTS.md rule 7
+cd scripts; python -B -m unittest discover -p "test_*.py"   # script unit tests
+```
+
+A third CI job greps the tree for the daemon/socket/tray constructs banned by
+AGENTS.md rule 6. `cargo fmt --check` is intentionally not a gate; see the comment
+in the workflow.
+
+The live-model checks below are run manually, since they need gateway credentials:
+
+```powershell
 python scripts/eval_compact_adversarial.py --exe <source_harness_exe> --out <dir> --verify
 python scripts/eval_compact_adversarial.py --exe <source_harness_exe> --out <dir> --session-check
-python scripts/verify_tray_host.py --exe <source_harness-tray_exe>
 ```
 
 ## License

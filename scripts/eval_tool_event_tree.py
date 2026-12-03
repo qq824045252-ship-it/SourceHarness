@@ -7,7 +7,7 @@ agent``, then asserts:
 * the wire ``tool_call`` events: name, status, error code, workspace_changed,
   and whether a checkpoint was recorded;
 * that exactly one ``user_checkpoint`` is emitted per run;
-* the projected event tree read back from a daemon over the finished journal:
+* the projected event tree re-read from the finished journal on disk:
   epoch count and the ordered timeline node kinds;
 * the resulting workspace files.
 
@@ -19,7 +19,6 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -90,39 +89,23 @@ def read_events(log):
 
 
 def read_timeline(exe, root, session, env):
-    start = subprocess.run([exe, "serve", "start", "--root", str(root), "--session", session,
-                            "--model", "mock"], env=env, capture_output=True, timeout=120)
-    if start.returncode != 0:
-        return None, f"daemon start failed: {start.stderr.decode(errors='replace')[:300]}"
+    """Read the projected timeline straight from the finished journal.
+
+    No daemon, no TCP, no ``server.json``: ``history --timeline`` re-projects the
+    same epoch tree the TUI hydrates from ``events.jsonl`` on a cold start.
+    """
+    proc = subprocess.run([exe, "history", "--root", str(root), "--session", session,
+                           "--timeline"], env=env, capture_output=True, timeout=120)
+    if proc.returncode != 0:
+        return None, f"timeline read failed: {proc.stderr.decode(errors='replace')[:300]}"
     try:
-        record = json.loads((root / ".sourceharness" / "server.json").read_text(encoding="utf-8"))
-        sock = socket.create_connection(("127.0.0.1", record["port"]), timeout=10)
-        try:
-            sock.sendall((json.dumps({"cmd": "auth", "token": record["token"]}) + "\n").encode())
-            buf = b""
-            sock.settimeout(10)
-            while True:
-                chunk = sock.recv(8192)
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    if not line.strip():
-                        continue
-                    obj = json.loads(line)
-                    if obj.get("event") == "timeline_snapshot":
-                        epochs = obj["epochs"]
-                        return {
-                            "epochs": len(epochs),
-                            "kinds": [c["kind"] for ep in epochs for c in ep["children"]],
-                        }, None
-        finally:
-            sock.close()
-        return None, "no timeline_snapshot received"
-    finally:
-        subprocess.run([exe, "serve", "stop", "--root", str(root)],
-                       env=env, capture_output=True, timeout=120)
+        epochs = json.loads(proc.stdout.decode(errors="replace"))
+    except json.JSONDecodeError as err:
+        return None, f"timeline JSON invalid: {err}"
+    return {
+        "epochs": len(epochs),
+        "kinds": [c["kind"] for ep in epochs for c in ep["children"]],
+    }, None
 
 
 def run_task(task, exe, out_dir, verify_timeline):

@@ -1,42 +1,25 @@
 use super::branch::branch_session_with_held_lock;
 use super::events_out::{EventSink, JsonlObserver};
 use super::handoff;
-use super::journal::atomic_write_durable;
+use super::inbox::InputInbox;
+use super::journal::{self, Event};
 use super::rollback;
 use super::{inspect, Commands, Options, Session};
 use crate::budget::truncate_utf8_bytes;
 use crate::transport::{GatewayConfig, ResponsesClient};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
-use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-const MAX_REPLAY_EVENTS: usize = 512;
-pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ServerRecord {
-    pub pid: u32,
-    pub port: u16,
-    pub token: String,
-    pub session: String,
-    pub model: String,
-    pub cwd: String,
-    pub started_ms: u64,
-}
+use std::time::Instant;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum ServeCommand {
-    Auth { token: String },
     Prompt { text: String },
     Steer { text: String },
     Resume,
@@ -56,9 +39,6 @@ enum ServeCommand {
     },
     Inspect { result_ref: String },
     Cancel,
-    Status,
-    Detach,
-    Shutdown,
     Quit,
 }
 
@@ -80,211 +60,161 @@ enum LoopSignal {
     Exit,
 }
 
-fn server_record_path(root: &Path) -> PathBuf {
-    root.join(".sourceharness").join("server.json")
+/// Handle to an in-process session worker thread used by `source_harness-tui`.
+/// Communicates directly via `mpsc::channel` and a shared `AtomicBool` cancel flag—
+/// no TCP socket, daemon PID file, or system tray host required.
+pub struct InProcessHandle {
+    inbox: InputInbox,
+    cancel: Arc<AtomicBool>,
+    sender: mpsc::Sender<Result<LoopSignal, String>>,
+    root: PathBuf,
+    name: String,
+    sink: EventSink,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-fn generate_token(pid: u32, port: u16) -> String {
-    let mut hasher = Sha256::new();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    hasher.update(pid.to_le_bytes());
-    hasher.update(port.to_le_bytes());
-    hasher.update(nanos.to_le_bytes());
-    hasher.update((&hasher as *const _ as usize).to_le_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
-}
-
-fn read_server_record(root: &Path) -> Option<ServerRecord> {
-    let raw = fs::read_to_string(server_record_path(root)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-pub fn remove_server_record(root: &Path) {
-    let canonical = crate::workspace::canonicalize_clean(root).unwrap_or_else(|_| root.to_path_buf());
-    remove_server_record_if_pid(&canonical, std::process::id());
-}
-
-fn remove_server_record_if_pid(root: &Path, pid: u32) {
-    if let Some(rec) = read_server_record(root) {
-        if rec.pid == pid {
-            let _ = fs::remove_file(server_record_path(root));
+impl InProcessHandle {
+    pub fn send_prompt(&self, text: &str) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return Ok(());
         }
+        self.inbox.accept(text.to_owned(), false)?;
+        self.sender
+            .send(Ok(LoopSignal::Prompt))
+            .map_err(|_| "Session worker is closed".to_owned())
     }
-}
 
-/// Upper bound on one coalesced delta line. A pathological stream still has to
-/// stay replayable without letting a single turn hold unbounded memory.
-const MAX_COALESCED_BYTES: usize = 128 * 1024;
-
-/// Appends `next_line` onto `prev_line` when both are streaming deltas of the
-/// same turn and the same kind. Returns whether it merged.
-fn try_coalesce_delta(prev_line: &mut String, next_line: &str) -> bool {
-    let (Ok(mut prev), Ok(next)) = (
-        serde_json::from_str::<Value>(prev_line),
-        serde_json::from_str::<Value>(next_line),
-    ) else {
-        return false;
-    };
-    let ev = next["event"].as_str();
-    if !matches!(ev, Some("text_delta" | "reasoning_delta")) {
-        return false;
-    }
-    if prev["event"].as_str() != ev || prev["turn"] != next["turn"] {
-        return false;
-    }
-    let (Some(p_delta), Some(n_delta)) = (prev["delta"].as_str(), next["delta"].as_str()) else {
-        return false;
-    };
-    if p_delta.len() + n_delta.len() > MAX_COALESCED_BYTES {
-        return false;
-    }
-    let mut merged = String::with_capacity(p_delta.len() + n_delta.len());
-    merged.push_str(p_delta);
-    merged.push_str(n_delta);
-    prev["delta"] = json!(merged);
-    let Ok(serialized) = serde_json::to_string(&prev) else {
-        return false;
-    };
-    *prev_line = serialized;
-    true
-}
-
-struct EventHub {
-    session_ready: Option<String>,
-    timeline_snapshot: Option<String>,
-    history: VecDeque<String>,
-    clients: Vec<(u64, mpsc::Sender<String>)>,
-    next_client_id: u64,
-}
-
-impl EventHub {
-    fn new() -> Self {
-        Self {
-            session_ready: None,
-            timeline_snapshot: None,
-            history: VecDeque::with_capacity(MAX_REPLAY_EVENTS),
-            clients: Vec::new(),
-            next_client_id: 1,
+    pub fn send_steer(&self, text: &str) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return Ok(());
         }
+        self.inbox.accept(text.to_owned(), true)?;
+        self.sender
+            .send(Ok(LoopSignal::Correction))
+            .map_err(|_| "Session worker is closed".to_owned())
     }
 
-    fn push_line(&mut self, line: String) {
-        if line.contains(r#""event":"session_ready""#) {
-            self.session_ready = Some(line.clone());
-        } else if line.contains(r#""event":"timeline_snapshot""#) {
-            self.timeline_snapshot = Some(line.clone());
-        } else if !line.contains(r#""event":"tool_progress""#) {
-            // Coalesce adjacent streaming deltas of the same turn into one history
-            // slot instead of dropping them. A whole streamed turn then costs a
-            // single replay slot, so it neither evicts structured timeline events
-            // nor loses the text a re-attaching client has not read yet.
-            let coalesced = self
-                .history
-                .back_mut()
-                .is_some_and(|prev| try_coalesce_delta(prev, &line));
-            if !coalesced {
-                if self.history.len() >= MAX_REPLAY_EVENTS {
-                    self.history.pop_front();
-                }
-                self.history.push_back(line.clone());
-            }
-        }
-        self.clients.retain(|(_, tx)| tx.send(line.clone()).is_ok());
+    pub fn send_resume(&self) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::Resume))
+            .map_err(|_| "Session worker is closed".to_owned())
     }
 
-    fn subscribe(&mut self) -> (Vec<String>, mpsc::Receiver<String>, u64) {
-        let mut replay = Vec::with_capacity(self.history.len() + 2);
-        if let Some(ready) = &self.session_ready {
-            replay.push(ready.clone());
-        }
-        if let Some(snapshot) = &self.timeline_snapshot {
-            replay.push(snapshot.clone());
-        }
-        replay.extend(self.history.iter().cloned());
-        let (tx, rx) = mpsc::channel();
-        let id = self.next_client_id;
-        self.next_client_id += 1;
-        self.clients.push((id, tx));
-        (replay, rx, id)
+    pub fn send_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Drops a subscriber by id. Without this a client that only ever read a
-    /// status reply leaves a live channel behind, so `client_count` stays above
-    /// zero and the idle timeout never fires.
-    fn detach(&mut self, id: u64) {
-        self.clients.retain(|(cid, _)| *cid != id);
+    pub fn send_handoff(&self, note: Option<&str>) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::Handoff(note.map(str::to_owned))))
+            .map_err(|_| "Session worker is closed".to_owned())
     }
 
-    fn client_count(&mut self) -> usize {
-        self.clients.retain(|(_, tx)| tx.send(String::new()).is_ok());
-        self.clients.len()
+    pub fn send_rollback(&self, to_event: usize, dry_run: bool) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::Rollback { to_event, dry_run }))
+            .map_err(|_| "Session worker is closed".to_owned())
+    }
+
+    pub fn send_branch(
+        &self,
+        from_event: usize,
+        name: &str,
+        lesson: Option<&str>,
+        no_restore: bool,
+    ) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::Branch {
+                from_event,
+                name: name.to_owned(),
+                lesson: lesson.map(str::to_owned),
+                restore: !no_restore,
+            }))
+            .map_err(|_| "Session worker is closed".to_owned())
+    }
+
+    pub fn send_inspect(&self, result_ref: &str) {
+        let obs = JsonlObserver::new(self.sink.clone(), None);
+        let res = inspect(&self.root, &self.name, Some(result_ref), None);
+        obs.emit_inspect_result(result_ref, res);
+    }
+
+    pub fn shutdown(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let _ = self.sender.send(Ok(LoopSignal::Exit));
     }
 }
 
-/// Removes this connection from the hub on every return path, including the
-/// early ones taken when the peer has already gone away.
-struct ClientGuard {
-    hub: Arc<Mutex<EventHub>>,
-    id: u64,
-}
-
-impl Drop for ClientGuard {
+impl Drop for InProcessHandle {
     fn drop(&mut self) {
-        if let Ok(mut hub) = self.hub.lock() {
-            hub.detach(self.id);
+        self.shutdown();
+    }
+}
+
+fn emit_initial_session_state(
+    session: &Session,
+    name: &str,
+    cfg: &GatewayConfig,
+    observer: &JsonlObserver,
+) {
+    let cwd_display = session.ctx.root().to_string_lossy().into_owned();
+    observer.emit_session_ready(
+        name,
+        &cwd_display,
+        &cfg.model,
+        cfg.context_window,
+        cfg.max_turns,
+        cfg.rot_gc_pct,
+    );
+    if !session.journal.events.is_empty() {
+        observer.emit_timeline_snapshot(project_timeline_epochs(session));
+        let replay = project_conversation_replay(session);
+        if !replay.is_empty() {
+            observer.emit_history_replay(Value::Array(replay));
         }
     }
 }
 
-struct HubWriter {
-    hub: Arc<Mutex<EventHub>>,
-    buf: String,
-}
+/// Opens a session on the calling thread (so lock/config errors surface immediately),
+/// replays durable disk history from `events.jsonl`, and spawns the session worker thread.
+pub fn spawn_in_process(
+    root: PathBuf,
+    name: String,
+    commands: Commands,
+    cfg: GatewayConfig,
+    sink: EventSink,
+) -> Result<InProcessHandle, String> {
+    let mut session = Session::open(&root, &name, Options { commands })?;
+    let client = ResponsesClient::new(cfg.clone());
+    let mut observer = JsonlObserver::with_streaming(sink.clone(), None);
+    emit_initial_session_state(&session, &name, &cfg, &observer);
 
-impl HubWriter {
-    fn new(hub: Arc<Mutex<EventHub>>) -> Self {
-        Self {
-            hub,
-            buf: String::new(),
-        }
-    }
-}
+    let (sender, input) = mpsc::channel();
+    let inbox = session.input_inbox();
+    let cancel = session.cancel_handle();
+    let worker_root = session.ctx.root().to_path_buf();
+    let worker_name = name.clone();
+    let handle_root = worker_root.clone();
 
-impl Write for HubWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let s = String::from_utf8_lossy(data);
-        self.buf.push_str(&s);
-        while let Some(pos) = self.buf.find('\n') {
-            let line = self.buf[..pos].trim_end_matches('\r').to_owned();
-            self.buf.drain(..=pos);
-            if !line.is_empty() {
-                if let Ok(mut hub) = self.hub.lock() {
-                    hub.push_line(line);
-                }
-            }
-        }
-        Ok(data.len())
-    }
+    thread::spawn(move || {
+        let _ = run_session_loop(
+            &mut session,
+            &client,
+            &worker_root,
+            &worker_name,
+            &cfg,
+            &input,
+            &mut observer,
+        );
+    });
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    Ok(InProcessHandle {
+        inbox,
+        cancel,
+        sender,
+        root: handle_root,
+        name,
+        sink,
+    })
 }
 
 /// Runs a headless stdio JSONL server: reads single-line JSON commands from stdin and
@@ -299,18 +229,7 @@ pub fn serve_stdio(
     let client = ResponsesClient::new(cfg.clone());
     let sink = EventSink::stdout();
     let mut observer = JsonlObserver::with_streaming(sink.clone(), None);
-    let cwd_display = session.ctx.root().to_string_lossy().into_owned();
-    observer.emit_session_ready(
-        name,
-        &cwd_display,
-        &cfg.model,
-        cfg.context_window,
-        cfg.max_turns,
-        cfg.rot_gc_pct,
-    );
-    if !session.journal.events.is_empty() {
-        observer.emit_timeline_snapshot(project_timeline_epochs(&session));
-    }
+    emit_initial_session_state(&session, name, cfg, &observer);
 
     let (sender, input) = mpsc::channel();
     let inbox = session.input_inbox();
@@ -322,6 +241,7 @@ pub fn serve_stdio(
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
             let Ok(line) = line else {
+                cancel.store(true, Ordering::Relaxed);
                 let _ = sender.send(Ok(LoopSignal::Exit));
                 break;
             };
@@ -342,7 +262,7 @@ pub fn serve_stdio(
                 }
             };
             let signal = match cmd {
-                ServeCommand::Quit | ServeCommand::Shutdown | ServeCommand::Detach => {
+                ServeCommand::Quit => {
                     cancel.store(true, Ordering::Relaxed);
                     let _ = sender.send(Ok(LoopSignal::Exit));
                     break;
@@ -351,7 +271,6 @@ pub fn serve_stdio(
                     cancel.store(true, Ordering::Relaxed);
                     continue;
                 }
-                ServeCommand::Auth { .. } | ServeCommand::Status => continue,
                 ServeCommand::Inspect { result_ref } => {
                     let obs = JsonlObserver::new(reader_sink.clone(), None);
                     let res = inspect(&inspect_root, &inspect_name, Some(&result_ref), None);
@@ -401,311 +320,9 @@ pub fn serve_stdio(
         }
     });
 
-    run_session_loop(
-        &mut session,
-        &client,
-        root,
-        name,
-        cfg,
-        &input,
-        &mut observer,
-        None,
-        0,
-    )
+    run_session_loop(&mut session, &client, root, name, cfg, &input, &mut observer)
 }
 
-/// Runs a per-workspace loopback TCP server (`127.0.0.1:0`) with token auth and replay.
-pub fn serve_daemon(
-    root: &Path,
-    name: &str,
-    commands: Commands,
-    cfg: &GatewayConfig,
-    idle_timeout_secs: u64,
-) -> Result<(), String> {
-    let busy = Arc::new(AtomicBool::new(false));
-    let cancel = Arc::new(AtomicBool::new(false));
-    serve_daemon_embedded(root, name, commands, cfg, idle_timeout_secs, busy, cancel, None)
-}
-
-/// Embedded TCP host used by `source_harness-tray`: shares `busy` for lock-free
-/// tray status display and invokes `on_shutdown` immediately when a client asks
-/// to shut down, so exit is never blocked behind an in-flight model turn.
-#[allow(clippy::too_many_arguments)]
-pub fn serve_daemon_embedded(
-    root: &Path,
-    name: &str,
-    commands: Commands,
-    cfg: &GatewayConfig,
-    idle_timeout_secs: u64,
-    busy: Arc<AtomicBool>,
-    cancel: Arc<AtomicBool>,
-    on_shutdown: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<(), String> {
-    if let Some(existing) = read_server_record(root) {
-        if process_is_alive(existing.pid) && query_daemon_status(&existing).is_ok() {
-            return Err(format!(
-                "SourceHarness host is already running for this workspace (pid {}, port {}).",
-                existing.pid, existing.port
-            ));
-        }
-        let _ = fs::remove_file(server_record_path(root));
-    }
-
-    let mut session = Session::open(root, name, Options { commands })?;
-    session.set_cancel_handle(cancel.clone());
-    let client = ResponsesClient::new(cfg.clone());
-    let hub = Arc::new(Mutex::new(EventHub::new()));
-    let sink = EventSink::writer(HubWriter::new(hub.clone()));
-    let mut observer = JsonlObserver::with_streaming(sink.clone(), None);
-    let cwd_display = session.ctx.root().to_string_lossy().into_owned();
-    observer.emit_session_ready(
-        name,
-        &cwd_display,
-        &cfg.model,
-        cfg.context_window,
-        cfg.max_turns,
-        cfg.rot_gc_pct,
-    );
-    if !session.journal.events.is_empty() {
-        observer.emit_timeline_snapshot(project_timeline_epochs(&session));
-    }
-
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("Failed to bind loopback host socket: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("Failed to read bound port: {e}"))?
-        .port();
-    let pid = std::process::id();
-    let token = generate_token(pid, port);
-    let record = ServerRecord {
-        pid,
-        port,
-        token: token.clone(),
-        session: name.to_owned(),
-        model: cfg.model.clone(),
-        cwd: cwd_display.clone(),
-        started_ms: now_ms(),
-    };
-    let record_bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
-    atomic_write_durable(&server_record_path(session.ctx.root()), &record_bytes)?;
-
-    let (sender, input) = mpsc::channel();
-    let inbox = session.input_inbox();
-    let accept_hub = hub.clone();
-    let accept_root = session.ctx.root().to_path_buf();
-    let accept_name = name.to_owned();
-    let accept_sink = sink.clone();
-    let accept_busy = busy.clone();
-    let accept_cancel = cancel.clone();
-    let accept_record = record.clone();
-    let accept_shutdown = on_shutdown.clone();
-
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { break };
-            let hub_c = accept_hub.clone();
-            let tx_c = sender.clone();
-            let inbox_c = inbox.clone();
-            let root_c = accept_root.clone();
-            let name_c = accept_name.clone();
-            let sink_c = accept_sink.clone();
-            let busy_c = accept_busy.clone();
-            let cancel_c = accept_cancel.clone();
-            let rec_c = accept_record.clone();
-            let shutdown_c = accept_shutdown.clone();
-            thread::spawn(move || {
-                handle_tcp_client(
-                    stream, hub_c, tx_c, inbox_c, root_c, name_c, sink_c, busy_c, cancel_c, rec_c, shutdown_c,
-                );
-            });
-        }
-    });
-
-    let result = run_session_loop(
-        &mut session,
-        &client,
-        root,
-        name,
-        cfg,
-        &input,
-        &mut observer,
-        Some((&hub, &busy)),
-        idle_timeout_secs,
-    );
-    remove_server_record_if_pid(session.ctx.root(), pid);
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_tcp_client(
-    stream: TcpStream,
-    hub: Arc<Mutex<EventHub>>,
-    sender: mpsc::Sender<Result<LoopSignal, String>>,
-    inbox: super::inbox::InputInbox,
-    root: PathBuf,
-    name: String,
-    sink: EventSink,
-    busy: Arc<AtomicBool>,
-    cancel: Arc<AtomicBool>,
-    record: ServerRecord,
-    on_shutdown: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let Ok(mut writer_stream) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    let mut auth_line = String::new();
-    if reader.read_line(&mut auth_line).unwrap_or(0) == 0 {
-        return;
-    }
-    let authed = matches!(
-        serde_json::from_str::<ServeCommand>(auth_line.trim()),
-        Ok(ServeCommand::Auth { ref token }) if token == &record.token
-    );
-    if !authed {
-        let _ = writeln!(writer_stream, r#"{{"status":"error","error":"unauthorized"}}"#);
-        let _ = writer_stream.flush();
-        return;
-    }
-    let _ = reader.get_ref().set_read_timeout(None);
-
-    // Subscribe & replay buffered events before streaming live lines.
-    let (replay, rx, client_id) = {
-        let Ok(mut guard) = hub.lock() else { return };
-        guard.subscribe()
-    };
-    let _client_guard = ClientGuard {
-        hub: hub.clone(),
-        id: client_id,
-    };
-    for line in replay {
-        if writeln!(writer_stream, "{line}").is_err() {
-            return;
-        }
-    }
-    let _ = writer_stream.flush();
-
-    let Ok(mut direct_reply) = writer_stream.try_clone() else {
-        return;
-    };
-    thread::spawn(move || {
-        while let Ok(line) = rx.recv() {
-            if line.is_empty() {
-                continue;
-            }
-            if writeln!(writer_stream, "{line}").is_err() {
-                break;
-            }
-            let _ = writer_stream.flush();
-        }
-    });
-
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let cmd: ServeCommand = match serde_json::from_str(trimmed) {
-            Ok(cmd) => cmd,
-            Err(err) => {
-                let obs = JsonlObserver::new(sink.clone(), None);
-                obs.emit_timeline_action(
-                    "parse",
-                    "error",
-                    json!({"error": format!("Invalid command JSON: {err}")}),
-                );
-                continue;
-            }
-        };
-        let signal = match cmd {
-            ServeCommand::Auth { .. } => continue,
-            ServeCommand::Detach | ServeCommand::Quit => break,
-            ServeCommand::Cancel => {
-                cancel.store(true, Ordering::Relaxed);
-                continue;
-            }
-            ServeCommand::Shutdown => {
-                cancel.store(true, Ordering::Relaxed);
-                let _ = writeln!(direct_reply, r#"{{"status":"stopping"}}"#);
-                let _ = direct_reply.flush();
-                remove_server_record_if_pid(&root, record.pid);
-                if let Some(cb) = &on_shutdown {
-                    cb();
-                } else {
-                    let _ = sender.send(Ok(LoopSignal::Exit));
-                }
-                break;
-            }
-            ServeCommand::Status => {
-                let clients = hub.lock().map(|mut h| h.client_count()).unwrap_or(0);
-                let status_json = json!({
-                    "status": "running",
-                    "pid": record.pid,
-                    "port": record.port,
-                    "session": record.session,
-                    "model": record.model,
-                    "cwd": record.cwd,
-                    "busy": busy.load(Ordering::Relaxed),
-                    "clients": clients,
-                    "started_ms": record.started_ms,
-                });
-                let _ = writeln!(direct_reply, "{status_json}");
-                let _ = direct_reply.flush();
-                continue;
-            }
-            ServeCommand::Inspect { result_ref } => {
-                let obs = JsonlObserver::new(sink.clone(), None);
-                let res = inspect(&root, &name, Some(&result_ref), None);
-                obs.emit_inspect_result(&result_ref, res);
-                continue;
-            }
-            ServeCommand::Prompt { text } => {
-                if text.trim().is_empty() {
-                    continue;
-                }
-                if let Err(err) = inbox.accept(text, false) {
-                    let _ = sender.send(Err(err));
-                    break;
-                }
-                LoopSignal::Prompt
-            }
-            ServeCommand::Steer { text } => {
-                if text.trim().is_empty() {
-                    continue;
-                }
-                if let Err(err) = inbox.accept(text, true) {
-                    let _ = sender.send(Err(err));
-                    break;
-                }
-                LoopSignal::Correction
-            }
-            ServeCommand::Resume => LoopSignal::Resume,
-            ServeCommand::Handoff { note } => LoopSignal::Handoff(note),
-            ServeCommand::Rollback { to_event, dry_run } => {
-                LoopSignal::Rollback { to_event, dry_run }
-            }
-            ServeCommand::Branch {
-                from_event,
-                name: bname,
-                lesson,
-                no_restore,
-            } => LoopSignal::Branch {
-                from_event,
-                name: bname,
-                lesson,
-                restore: !no_restore,
-            },
-        };
-        if sender.send(Ok(signal)).is_err() {
-            break;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_session_loop(
     session: &mut Session,
     client: &ResponsesClient,
@@ -714,72 +331,25 @@ fn run_session_loop(
     cfg: &GatewayConfig,
     input: &mpsc::Receiver<Result<LoopSignal, String>>,
     observer: &mut JsonlObserver,
-    daemon_state: Option<(&Arc<Mutex<EventHub>>, &Arc<AtomicBool>)>,
-    idle_timeout_secs: u64,
 ) -> Result<(), String> {
     if session.is_pending()? && (!session.is_loop_paused()? || session.has_inbox_steering()?) {
-        if let Some((_, busy)) = daemon_state {
-            busy.store(true, Ordering::Relaxed);
-        }
         run_observed_turn(session, client, name, cfg, None, observer);
-        if let Some((_, busy)) = daemon_state {
-            busy.store(false, Ordering::Relaxed);
-        }
     }
 
-    let mut last_active = Instant::now();
     loop {
         if let Some(id) = session.next_inbox_prompt()? {
-            if let Some((_, busy)) = daemon_state {
-                busy.store(true, Ordering::Relaxed);
-            }
             run_observed_turn(session, client, name, cfg, Some(id), observer);
-            if let Some((_, busy)) = daemon_state {
-                busy.store(false, Ordering::Relaxed);
-            }
-            last_active = Instant::now();
             continue;
         }
-        let signal = if idle_timeout_secs > 0 {
-            match input.recv_timeout(Duration::from_secs(1)) {
-                Ok(sig) => sig?,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let has_clients = daemon_state
-                        .and_then(|(hub, _)| hub.lock().ok().map(|mut h| h.client_count() > 0))
-                        .unwrap_or(false);
-                    if has_clients {
-                        last_active = Instant::now();
-                    } else if last_active.elapsed() >= Duration::from_secs(idle_timeout_secs) {
-                        break;
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            let Ok(sig) = input.recv() else { break };
-            sig?
-        };
-        last_active = Instant::now();
+        let Ok(sig) = input.recv() else { break };
+        let signal = sig?;
         match signal {
             LoopSignal::Exit => break,
             LoopSignal::Resume => {
-                if let Some((_, busy)) = daemon_state {
-                    busy.store(true, Ordering::Relaxed);
-                }
                 run_observed_turn(session, client, name, cfg, None, observer);
-                if let Some((_, busy)) = daemon_state {
-                    busy.store(false, Ordering::Relaxed);
-                }
             }
             LoopSignal::Correction if session.has_inbox_steering()? => {
-                if let Some((_, busy)) = daemon_state {
-                    busy.store(true, Ordering::Relaxed);
-                }
                 run_observed_turn(session, client, name, cfg, None, observer);
-                if let Some((_, busy)) = daemon_state {
-                    busy.store(false, Ordering::Relaxed);
-                }
             }
             LoopSignal::Prompt | LoopSignal::Correction => {}
             LoopSignal::Handoff(note) => match handoff::perform_manual(session, note.as_deref()) {
@@ -832,7 +402,14 @@ fn run_session_loop(
                 lesson,
                 restore,
             } => {
-                match branch_session_with_held_lock(root, name, &branch_name, from_event, lesson.as_deref(), restore) {
+                match branch_session_with_held_lock(
+                    root,
+                    name,
+                    &branch_name,
+                    from_event,
+                    lesson.as_deref(),
+                    restore,
+                ) {
                     Ok(info) => {
                         observer.emit_timeline_action(
                             "branch",
@@ -860,9 +437,53 @@ fn compact_path_label(path: &str) -> String {
     }
 }
 
+/// Projects recent user prompts, steering notes, and assistant final replies from
+/// the durable on-disk journal so reopening a TUI restores conversation context.
+fn project_conversation_replay(session: &Session) -> Vec<Value> {
+    let mut entries = Vec::new();
+    for e in &session.journal.events {
+        match e.kind.as_str() {
+            "user" => {
+                if let Some(text) = e.data["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                    entries.push(json!({"role": "user", "text": text}));
+                }
+            }
+            "steer" => {
+                if let Some(text) = e.data["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                    entries.push(json!({"role": "steer", "text": text}));
+                }
+            }
+            "model_response" => {
+                if let Some(text) = e.data["final_text"].as_str().filter(|t| !t.trim().is_empty()) {
+                    entries.push(json!({"role": "assistant", "text": text}));
+                }
+            }
+            _ => {}
+        }
+    }
+    const MAX_REPLAY_TURNS: usize = 40;
+    if entries.len() > MAX_REPLAY_TURNS {
+        entries.drain(..entries.len() - MAX_REPLAY_TURNS);
+    }
+    entries
+}
+
 /// Projects durable causal checkpoints from `session.journal.events` into a TUI-ready
-/// epoch tree so cold starts and daemon re-attaches hydrate the full timeline.
+/// epoch tree so cold starts hydrate the full timeline from disk.
 fn project_timeline_epochs(session: &Session) -> Value {
+    project_timeline_from_events(&session.journal.events)
+}
+
+/// Reads a finished session's journal straight off disk and projects the same epoch
+/// tree the TUI shows, with no session worker, daemon, or socket involved.
+pub fn project_timeline_on_disk(root: &Path, name: &str) -> Result<Value, String> {
+    let ctx = crate::workspace::WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(root))?;
+    let dir = super::session_path(ctx.root(), name)?;
+    let (events, _) = journal::read_events(&dir)?;
+    Ok(project_timeline_from_events(&events))
+}
+
+fn project_timeline_from_events(events: &[Event]) -> Value {
     struct EpProj {
         epoch: usize,
         icon: &'static str,
@@ -885,7 +506,7 @@ fn project_timeline_epochs(session: &Session) -> Value {
     let mut exec_cmds: BTreeMap<String, String> = BTreeMap::new();
     let mut run_idx = 0usize;
 
-    for e in &session.journal.events {
+    for e in events {
         match e.kind.as_str() {
             "model_request" => {
                 if let Some(ep) = epochs.last_mut() {
@@ -979,7 +600,10 @@ fn project_timeline_epochs(session: &Session) -> Value {
                 let op = e.data["operation"].as_str().unwrap_or("");
                 let cmd = exec_cmds.get(op).map(String::as_str).unwrap_or("exec");
                 let changed = matches!(
-                    (e.data["before_workspace_revision"].as_str(), e.data["workspace_revision"].as_str()),
+                    (
+                        e.data["before_workspace_revision"].as_str(),
+                        e.data["workspace_revision"].as_str()
+                    ),
                     (Some(b), Some(a)) if b != a
                 );
                 let ok = e.data["exit_code"].as_i64() == Some(0);
@@ -1000,7 +624,11 @@ fn project_timeline_epochs(session: &Session) -> Value {
                         "label": format!("{glyph} {cmd}"),
                         "seq": e.seq,
                         "target_seq": null,
-                        "detail": format!("exec `{cmd}` exit={exit_str}{} (#{})", if changed { " [changed files]" } else { "" }, e.seq),
+                        "detail": format!(
+                            "exec `{cmd}` exit={exit_str}{} (#{})",
+                            if changed { " [changed files]" } else { "" },
+                            e.seq
+                        ),
                     }));
                 }
             }
@@ -1092,196 +720,46 @@ fn run_observed_turn(
     }
 }
 
-fn connect_and_auth(record: &ServerRecord) -> Result<(BufReader<TcpStream>, TcpStream), String> {
-    let addr = format!("127.0.0.1:{}", record.port);
-    let stream = TcpStream::connect_timeout(
-        &addr.parse().map_err(|e| format!("Invalid address {addr}: {e}"))?,
-        Duration::from_secs(2),
-    )
-    .map_err(|e| format!("Cannot connect to daemon on {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
-    let auth = json!({"cmd": "auth", "token": record.token});
-    writeln!(writer, "{auth}").map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())?;
-    Ok((BufReader::new(stream), writer))
-}
-
-fn query_daemon_status(record: &ServerRecord) -> Result<Value, String> {
-    let (mut reader, mut writer) = connect_and_auth(record)?;
-    writeln!(writer, r#"{{"cmd":"status"}}"#).map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    for _ in 0..(MAX_REPLAY_EVENTS + 16) {
-        line.clear();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            break;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
-            if val.get("status").and_then(Value::as_str) == Some("running") {
-                return Ok(val);
-            }
-        }
-    }
-    Err("Daemon did not respond to status query.".to_owned())
-}
-
-/// Checks whether a process is still running, by pid.
-#[cfg(windows)]
-fn process_is_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut code: u32 = 0;
-        let queried = GetExitCodeProcess(handle, &mut code) != 0;
-        CloseHandle(handle);
-        queried && code == STILL_ACTIVE as u32
-    }
-}
-
-/// Checks whether a process is still running, by pid.
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
-}
-
-pub fn serve_status(root: &Path) -> Result<Value, String> {
-    let canonical = crate::workspace::canonicalize_clean(root).unwrap_or_else(|_| root.to_path_buf());
-    let Some(record) = read_server_record(&canonical) else {
-        return Ok(json!({"status": "stopped", "root": canonical}));
-    };
-    if let Ok(val) = query_daemon_status(&record) {
-        return Ok(val);
-    }
-    // A silent daemon is not a dead daemon. Only claim `stopped` once the pid is
-    // gone, otherwise the record file is the only thing that can still find it.
-    if process_is_alive(record.pid) {
-        return Ok(json!({
-            "status": "unresponsive",
-            "pid": record.pid,
-            "port": record.port,
-            "root": canonical,
-            "hint": "Host process is alive (possibly running a turn); exit from the system tray icon.",
-        }));
-    }
-    let _ = fs::remove_file(server_record_path(&canonical));
-    Ok(json!({"status": "stopped", "cleaned_stale_pid": record.pid, "root": canonical}))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_stdio_and_daemon_commands() {
-        let a: ServeCommand = serde_json::from_str(r#"{"cmd":"auth","token":"abc"}"#).unwrap();
-        assert!(matches!(a, ServeCommand::Auth { ref token } if token == "abc"));
-        let p: ServeCommand = serde_json::from_str(r#"{"cmd":"prompt","text":"hello"}"#).unwrap();
-        assert!(matches!(p, ServeCommand::Prompt { ref text } if text == "hello"));
-        let s: ServeCommand = serde_json::from_str(r#"{"cmd":"steer","text":"adjust"}"#).unwrap();
-        assert!(matches!(s, ServeCommand::Steer { ref text } if text == "adjust"));
-        let i: ServeCommand = serde_json::from_str(r#"{"cmd":"inspect","result_ref":"r9"}"#).unwrap();
-        assert!(matches!(i, ServeCommand::Inspect { ref result_ref } if result_ref == "r9"));
-        let d: ServeCommand = serde_json::from_str(r#"{"cmd":"detach"}"#).unwrap();
-        assert!(matches!(d, ServeCommand::Detach));
-        let sd: ServeCommand = serde_json::from_str(r#"{"cmd":"shutdown"}"#).unwrap();
-        assert!(matches!(sd, ServeCommand::Shutdown));
-        let st: ServeCommand = serde_json::from_str(r#"{"cmd":"status"}"#).unwrap();
-        assert!(matches!(st, ServeCommand::Status));
-        let cn: ServeCommand = serde_json::from_str(r#"{"cmd":"cancel"}"#).unwrap();
-        assert!(matches!(cn, ServeCommand::Cancel));
-    }
+    fn projects_conversation_replay_from_journal_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::open(dir.path(), "replay", Options::default()).unwrap();
+        session.journal.append(1, "user", json!({"text": "hello"})).unwrap();
+        session.journal.append(1, "steer", json!({"text": "focus on tests"})).unwrap();
+        session.journal.append(1, "model_response", json!({"final_text": "done!"})).unwrap();
 
-    #[test]
-    fn event_hub_detaches_a_client_by_id() {
-        let mut hub = EventHub::new();
-        let (_replay, _rx, id) = hub.subscribe();
-        assert_eq!(hub.client_count(), 1);
-        hub.detach(id);
-        assert_eq!(hub.client_count(), 0, "detached client must not be counted");
-    }
-
-    #[test]
-    fn event_hub_replays_session_ready_and_recent_history() {
-        let mut hub = EventHub::new();
-        hub.push_line(r#"{"event":"session_ready","session":"work"}"#.to_owned());
-        hub.push_line(r#"{"event":"turn_start","turn":1}"#.to_owned());
-        hub.push_line(r#"{"event":"text_delta","turn":1,"delta":"hi"}"#.to_owned());
-        hub.push_line(r#"{"event":"reasoning_delta","turn":1,"delta":"thinking"}"#.to_owned());
-        hub.push_line(r#"{"event":"tool_call","name":"edit"}"#.to_owned());
-        let (replay, _rx, _id) = hub.subscribe();
-        // Streamed text survives a re-attach, so a client that detached mid-turn
-        // still receives every byte it had not read yet.
-        assert_eq!(replay.len(), 5);
-        assert!(replay[0].contains("session_ready"));
-        assert!(replay[1].contains("turn_start"));
-        assert!(replay[2].contains(r#""delta":"hi""#));
-        assert!(replay[3].contains(r#""delta":"thinking""#));
-        assert!(replay[4].contains("tool_call"));
-    }
-
-    #[test]
-    fn event_hub_coalesces_adjacent_deltas_into_one_replay_slot() {
-        let mut hub = EventHub::new();
-        for chunk in ["CHUNK0 ", "CHUNK1 ", "CHUNK2 "] {
-            hub.push_line(format!(r#"{{"event":"text_delta","turn":1,"delta":"{chunk}"}}"#));
-        }
-        hub.push_line(r#"{"event":"turn_start","turn":2}"#.to_owned());
-        for chunk in ["more ", "text"] {
-            hub.push_line(format!(r#"{{"event":"text_delta","turn":2,"delta":"{chunk}"}}"#));
-        }
-        let (replay, _rx, _id) = hub.subscribe();
-        // One slot per streamed turn, and the turn boundary is not crossed.
+        let replay = project_conversation_replay(&session);
         assert_eq!(replay.len(), 3);
-        let first: Value = serde_json::from_str(&replay[0]).unwrap();
-        assert_eq!(first["event"], "text_delta");
-        assert_eq!(first["turn"], 1);
-        assert_eq!(first["delta"], "CHUNK0 CHUNK1 CHUNK2 ");
-        assert!(replay[1].contains("turn_start"));
-        let second: Value = serde_json::from_str(&replay[2]).unwrap();
-        assert_eq!(second["turn"], 2);
-        assert_eq!(second["delta"], "more text");
+        assert_eq!(replay[0], json!({"role": "user", "text": "hello"}));
+        assert_eq!(replay[1], json!({"role": "steer", "text": "focus on tests"}));
+        assert_eq!(replay[2], json!({"role": "assistant", "text": "done!"}));
+    }
+
+    /// A cold start with no live session must still project the timeline from disk:
+    /// that is what replaces the deleted in-memory replay ring.
+    #[test]
+    fn projects_timeline_from_a_finished_journal_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut session = Session::open(dir.path(), "cold", Options::default()).unwrap();
+            session.journal.append(1, "user", json!({"text": "do the thing"})).unwrap();
+        }
+
+        let epochs = project_timeline_on_disk(dir.path(), "cold").unwrap();
+        let epochs = epochs.as_array().expect("epoch array");
+        assert_eq!(epochs.len(), 1);
+        let children = epochs[0]["children"].as_array().expect("children");
+        assert_eq!(children[0]["kind"], json!("run_start"));
+        assert_eq!(children[0]["seq"], json!(1));
     }
 
     #[test]
-    fn event_hub_keeps_delta_kinds_apart_and_stops_at_the_byte_cap() {
-        let mut hub = EventHub::new();
-        hub.push_line(r#"{"event":"text_delta","turn":1,"delta":"a"}"#.to_owned());
-        hub.push_line(r#"{"event":"reasoning_delta","turn":1,"delta":"b"}"#.to_owned());
-        let big = "x".repeat(MAX_COALESCED_BYTES);
-        hub.push_line(format!(r#"{{"event":"reasoning_delta","turn":1,"delta":"{big}"}}"#));
-        hub.push_line(r#"{"event":"reasoning_delta","turn":1,"delta":"tail"}"#.to_owned());
-        let (replay, _rx, _id) = hub.subscribe();
-        // text vs reasoning never merge; an over-cap line starts a fresh slot.
-        assert_eq!(replay.len(), 4);
-        assert!(replay[0].contains(r#""event":"text_delta""#));
-        assert!(replay[1].contains(r#""delta":"b""#));
-        assert!(replay[2].contains(&big));
-        assert!(replay[3].contains(r#""delta":"tail""#));
-    }
-
-    #[test]
-    fn event_hub_replays_the_latest_timeline_snapshot_once() {
-        let mut hub = EventHub::new();
-        hub.push_line(r#"{"event":"session_ready","session":"work"}"#.to_owned());
-        hub.push_line(r#"{"event":"timeline_snapshot","epochs":[]}"#.to_owned());
-        hub.push_line(r#"{"event":"turn_start","turn":1}"#.to_owned());
-        hub.push_line(r#"{"event":"timeline_snapshot","epochs":[{"id":2}]}"#.to_owned());
-        let (replay, _rx, _id) = hub.subscribe();
-        let snapshots = replay
-            .iter()
-            .filter(|l| l.contains("timeline_snapshot"))
-            .count();
-        assert_eq!(snapshots, 1, "only the newest snapshot is replayed");
-        assert_eq!(replay.len(), 3);
-        assert!(replay[0].contains("session_ready"));
-        assert!(replay[1].contains(r#""id":2"#), "replay carries the newest snapshot");
-        assert!(replay[2].contains("turn_start"));
+    fn timeline_on_disk_surfaces_missing_sessions_as_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(project_timeline_on_disk(dir.path(), "never-existed").is_err());
     }
 }

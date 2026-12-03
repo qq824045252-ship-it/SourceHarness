@@ -24,7 +24,7 @@ pub use branch::{branch_session, read_branch_info, BranchInfo};
 pub use events_out::{EventSink, JsonlObserver};
 pub use handoff::{handoff_session, HandoffInfo};
 pub use orchestrate::{orchestrate, OrchestratePlan, OrchestrateReport, WorkerOutcome, WorkerTask};
-pub use serve::{remove_server_record, serve_daemon, serve_daemon_embedded, serve_status, serve_stdio, DEFAULT_IDLE_TIMEOUT_SECS};
+pub use serve::{project_timeline_on_disk, serve_stdio, spawn_in_process, InProcessHandle};
 pub use inbox::InputInbox;
 pub use merge::{merge_worker, rebase_worker, spawn_worker, FailedCheck, MergeReport, RebaseReport, WorkerInfo};
 pub use validation::Commands;

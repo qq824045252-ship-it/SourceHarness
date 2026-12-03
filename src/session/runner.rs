@@ -590,7 +590,7 @@ impl ChildGuard {
                 SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             };
-            use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
             let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if job.is_null() {
@@ -614,7 +614,7 @@ impl ChildGuard {
 
             // A suspended child cannot fork before it joins the job, so the
             // tree is owned from the first instruction.
-            cmd.creation_flags(CREATE_SUSPENDED);
+            cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(err) => {
