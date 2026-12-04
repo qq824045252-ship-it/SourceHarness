@@ -107,27 +107,68 @@ pub(super) fn wait_with_progress(
     stderr_path: &Path,
     last_lens: &mut (u64, u64),
 ) -> Result<WaitOutcome, String> {
+    wait_all_with_progress(
+        std::slice::from_mut(guard),
+        started,
+        deadline,
+        poll_interval,
+        cancel,
+        on_progress,
+        last_progress,
+        stdout_path,
+        stderr_path,
+        last_lens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wait_all_with_progress(
+    guards: &mut [ChildGuard],
+    started: Instant,
+    deadline: Instant,
+    poll_interval: Duration,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut Option<ProgressCallback<'_>>,
+    last_progress: &mut Instant,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    last_lens: &mut (u64, u64),
+) -> Result<WaitOutcome, String> {
+    if guards.is_empty() {
+        return Ok(WaitOutcome::Finished(Some(0)));
+    }
+    let mut exit_codes: Vec<Option<Option<i32>>> = vec![None; guards.len()];
     loop {
-        match guard.try_wait() {
-            Ok(Some(code)) => return Ok(WaitOutcome::Finished(code)),
-            Ok(None) => {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Ok(WaitOutcome::Cancelled);
-                }
-                if Instant::now() >= deadline {
-                    return Ok(WaitOutcome::TimedOut);
-                }
-                if on_progress.is_some() && last_progress.elapsed() >= PROGRESS_INTERVAL {
-                    *last_progress = Instant::now();
-                    let preview = read_latest_line(stdout_path, stderr_path, last_lens);
-                    if let Some(cb) = on_progress.as_deref_mut() {
-                        cb(started.elapsed().as_millis(), &preview);
-                    }
-                }
-                std::thread::sleep(poll_interval);
+        let mut all_done = true;
+        for (idx, guard) in guards.iter_mut().enumerate() {
+            if exit_codes[idx].is_some() {
+                continue;
             }
-            Err(err) => return Err(err.to_string()),
+            match guard.try_wait() {
+                Ok(Some(code)) => exit_codes[idx] = Some(code),
+                Ok(None) => all_done = false,
+                Err(err) => return Err(err.to_string()),
+            }
         }
+        if all_done {
+            return Ok(WaitOutcome::Finished(
+                exit_codes.last().copied().flatten().flatten(),
+            ));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(WaitOutcome::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Ok(WaitOutcome::TimedOut);
+        }
+        if on_progress.is_some() && last_progress.elapsed() >= PROGRESS_INTERVAL {
+            *last_progress = Instant::now();
+            let preview = read_latest_line(stdout_path, stderr_path, last_lens);
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(started.elapsed().as_millis(), &preview);
+            }
+        }
+        std::thread::sleep(poll_interval);
     }
 }
 
@@ -798,6 +839,21 @@ mod tests {
 
     #[test]
     fn injects_a_non_interactive_env_and_scrubs_api_keys() {
+        // Restore on drop, not at the end of the test: `run(...)` unwraps, and a
+        // panic here used to leave `OPENAI_API_KEY=secret` set for the rest of
+        // the process, silently changing what every later gateway-config load
+        // in this test binary sees.
+        struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _restore = RestoreEnv("OPENAI_API_KEY", std::env::var_os("OPENAI_API_KEY"));
+
         let dir = tempfile::tempdir().unwrap();
         let command = if cfg!(windows) {
             "echo CI=%CI% GIT=%GIT_TERMINAL_PROMPT% NC=%NO_COLOR% OVER=%SH_TEST_VAR% KEY=%OPENAI_API_KEY%"
@@ -818,7 +874,6 @@ mod tests {
             on_progress: None,
         })
         .unwrap();
-        std::env::remove_var("OPENAI_API_KEY");
         assert_eq!(out.exit_code, Some(0));
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(text.contains("CI=true"), "{text}");

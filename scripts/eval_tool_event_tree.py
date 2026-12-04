@@ -88,6 +88,23 @@ def read_events(log):
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def read_exact(path):
+    """Read text with every newline preserved exactly as on disk.
+
+    Deliberately not `Path.read_text(newline="")`: that keyword only exists on
+    Python 3.13+, and CI pins 3.12, where it raises TypeError at the call site.
+    `open(..., newline="")` gives the same no-translation read on every version.
+    """
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
+def write_exact(path, content):
+    """Write text without newline translation, for the same reason as `read_exact`."""
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(content)
+
+
 def read_timeline(exe, root, session, env):
     """Read the projected timeline straight from the finished journal.
 
@@ -117,7 +134,7 @@ def run_task(task, exe, out_dir, verify_timeline):
     for name, content in task["seed"].items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="")
+        write_exact(path, content)
 
     script = substitute_script(task["script"])
     capture = out_dir / "requests" / f"{tid}.jsonl"
@@ -175,7 +192,7 @@ def run_task(task, exe, out_dir, verify_timeline):
         if not path.exists():
             failures.append(f"expected file {name} missing")
         else:
-            actual = path.read_text(encoding="utf-8", newline="")
+            actual = read_exact(path)
             if actual != content:
                 failures.append(f"file {name} = {actual!r}, expected {content!r}")
 

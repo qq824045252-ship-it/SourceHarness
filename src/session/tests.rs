@@ -7,6 +7,26 @@ use super::journal::Journal;
 use serde_json::{json, Value};
 use std::fs;
 
+/// The bounded wait must not turn "workspace busy" into "workspace free".
+/// A guard that a live session is still holding has to be refused; only a
+/// guard that was just dropped may be waited out.
+#[test]
+fn a_live_session_still_blocks_a_second_open_of_the_same_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let held = Session::open(root.path(), "work", Options::default()).unwrap();
+    let error = Session::open(root.path(), "other", Options::default())
+        .err()
+        .expect("a second session on a held workspace must be refused");
+    assert!(error.starts_with("Workspace already has an open SourceHarness session:"), "{error}");
+    drop(held);
+
+    // Once the first session drops, the same call succeeds without any retry
+    // loop above the API: the lock is released synchronously by the drop.
+    let reopened = Session::open(root.path(), "other", Options::default())
+        .expect("a dropped session must free the workspace immediately");
+    drop(reopened);
+}
+
 #[test]
 fn restores_receipts_by_operation_in_recorded_completion_order() {
     let root = tempfile::tempdir().unwrap();

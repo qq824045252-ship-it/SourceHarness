@@ -19,7 +19,7 @@
 //! to Git Bash.
 
 use super::runner::{
-    read_stream, resolve_program_in_env, wait_with_progress, ChildGuard, ProgressCallback,
+    read_stream, resolve_program_in_env, wait_all_with_progress, ChildGuard, ProgressCallback,
     RunOutcome, RunSpec, WaitOutcome, NON_INTERACTIVE_ENV, SCRUB_ENV_KEYS,
 };
 use std::collections::BTreeMap;
@@ -888,6 +888,9 @@ pub(super) fn try_run(
     let mut cwd = crate::workspace::strip_verbatim_prefix(spec.cwd.to_path_buf());
     let mut env = build_base_env(spec.env_overrides);
     set_env(&mut env, "PWD".to_owned(), cwd.display().to_string());
+    if script_needs_msys_posix_fallback(&script, &cwd, &env) {
+        return Ok(ExecAttempt::Fallback(Fallback::Posix));
+    }
     let mut last_exit: Option<i32> = Some(0);
     let mut timed_out = false;
     let mut cancelled = false;
@@ -1097,11 +1100,97 @@ fn write_builtin_output(
     }
 }
 
+fn arg_triggers_msys_quote_bug(arg: &str) -> bool {
+    arg.contains('"') || arg.ends_with('\\')
+}
+
+fn is_msys_binary(program: &Path) -> bool {
+    program.parent().is_some_and(|dir| {
+        dir.join("msys-2.0.dll").is_file() || dir.join("cygwin1.dll").is_file()
+    })
+}
+
+fn is_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "true" | "false" | "cd" | "export" | "unset" | "pwd" | "echo"
+    )
+}
+
+/// Pre-flight check before any side effects: on Windows, passing arguments containing
+/// literal `"` or trailing `\` from a native Win32 process (MSVC `CreateProcessW`
+/// quoting) to an MSYS2/Cygwin binary (`msys-2.0.dll`, e.g. Git's `/usr/bin/grep`)
+/// causes MSYS2 `build_argv` to misparse quote boundaries and swallow subsequent
+/// flags/paths. Routing such commands to `Fallback::Posix` (`git_bash`) lets MSYS2
+/// pass native shared-memory `argv` directly between parent and child.
+fn script_needs_msys_posix_fallback(
+    script: &Script,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    let path_env = lookup_env(env, "PATH");
+    let pathext_env = lookup_env(env, "PATHEXT");
+    for (_, pipeline) in script {
+        for stage in pipeline {
+            if stage.argv.is_empty() {
+                continue;
+            }
+            let mut stage_env = env.clone();
+            for (k, v) in &stage.env {
+                let expanded = v.expand(&stage_env);
+                set_env(&mut stage_env, k.clone(), expanded);
+            }
+            let argv = expand_argv(&stage.argv, cwd, &stage_env);
+            let Some(prog) = argv.first() else {
+                continue;
+            };
+            if is_builtin_name(prog) {
+                continue;
+            }
+            if !argv[1..].iter().any(|a| arg_triggers_msys_quote_bug(a)) {
+                continue;
+            }
+            let prog_str = normalize_path_str(prog);
+            let resolved = resolve_program_in_env(
+                &prog_str,
+                cwd,
+                lookup_env(&stage_env, "PATH").or(path_env),
+                lookup_env(&stage_env, "PATHEXT").or(pathext_env),
+            );
+            if is_msys_binary(&resolved) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 enum PipeOutcome {
     Finished(Option<i32>),
     TimedOut,
     Cancelled,
     LaunchError(String),
+}
+
+enum OutputDest {
+    File(File),
+    Pipe(io::PipeWriter),
+}
+
+impl OutputDest {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::File(f) => f.try_clone().map(Self::File),
+            Self::Pipe(p) => p.try_clone().map(Self::Pipe),
+        }
+    }
+
+    fn into_stdio(self) -> Stdio {
+        match self {
+            Self::File(f) => Stdio::from(f),
+            Self::Pipe(p) => Stdio::from(p),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1122,17 +1211,19 @@ fn run_pipeline(
     last_progress: &mut Instant,
     last_lens: &mut (u64, u64),
 ) -> Result<PipeOutcome, String> {
-    let mut pipe_in: Option<File> = match initial_stdin {
+    let mut prev_stdin: Option<Stdio> = match initial_stdin {
         Some(bytes) => {
             let mut f = tempfile::tempfile().map_err(|e| e.to_string())?;
             f.write_all(bytes).map_err(|e| e.to_string())?;
             f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            Some(f)
+            Some(Stdio::from(f))
         }
         None => None,
     };
 
-    let mut last_code: Option<i32> = Some(0);
+    let mut guards: Vec<ChildGuard> = Vec::with_capacity(pipeline.len());
+    let mut builtin_last_code: Option<i32> = None;
+
     for (stage_idx, stage) in pipeline.iter().enumerate() {
         let is_last = stage_idx + 1 == pipeline.len();
         let mut stage_env = base_env.clone();
@@ -1145,15 +1236,16 @@ fn run_pipeline(
             continue;
         }
 
-        let mut next_pipe_buf = if is_last {
-            None
-        } else {
-            Some(tempfile::tempfile().map_err(|e| e.to_string())?)
-        };
-
         if matches!(argv[0].as_str(), "echo" | "pwd" | "true" | "false") {
+            // Drop any incoming pipe reader immediately so upstream producers see BROKEN_PIPE.
+            prev_stdin = None;
             let mut temp_cwd = cwd.to_path_buf();
-            let out_dest = next_pipe_buf.as_mut().unwrap_or(stdout_file);
+            let mut next_buf = if is_last {
+                None
+            } else {
+                Some(tempfile::tempfile().map_err(|e| e.to_string())?)
+            };
+            let out_dest = next_buf.as_mut().unwrap_or(stdout_file);
             if let Some(code) = try_builtin(
                 &argv,
                 &stage.redirs,
@@ -1162,16 +1254,28 @@ fn run_pipeline(
                 out_dest,
                 stderr_file,
             )? {
-                last_code = Some(code);
-                if let Some(mut buf) = next_pipe_buf {
+                if let Some(mut buf) = next_buf {
                     buf.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-                    pipe_in = Some(buf);
+                    prev_stdin = Some(Stdio::from(buf));
                 } else {
-                    pipe_in = None;
+                    builtin_last_code = Some(code);
                 }
                 continue;
             }
         }
+
+        let (next_reader, mut stdout_dest): (Option<io::PipeReader>, Option<OutputDest>) =
+            if is_last {
+                (
+                    None,
+                    Some(OutputDest::File(
+                        stdout_file.try_clone().map_err(|e| e.to_string())?,
+                    )),
+                )
+            } else {
+                let (reader, writer) = io::pipe().map_err(|e| e.to_string())?;
+                (Some(reader), Some(OutputDest::Pipe(writer)))
+            };
 
         let prog_str = normalize_path_str(&argv[0]);
         let program = resolve_program_in_env(
@@ -1186,13 +1290,10 @@ fn run_pipeline(
             cmd.env(k, v);
         }
 
-        let mut stdin_stdio = pipe_in.take().map_or_else(Stdio::null, Stdio::from);
-        let mut stdout_handle: Option<File> = Some(match next_pipe_buf.as_ref() {
-            Some(buf) => buf.try_clone().map_err(|e| e.to_string())?,
-            None => stdout_file.try_clone().map_err(|e| e.to_string())?,
-        });
-        let mut stderr_handle: Option<File> =
-            Some(stderr_file.try_clone().map_err(|e| e.to_string())?);
+        let mut stdin_stdio = prev_stdin.take().unwrap_or_else(Stdio::null);
+        let mut stderr_dest: Option<OutputDest> = Some(OutputDest::File(
+            stderr_file.try_clone().map_err(|e| e.to_string())?,
+        ));
 
         for r in &stage.redirs {
             match r {
@@ -1202,68 +1303,74 @@ fn run_pipeline(
                     stdin_stdio = f.map_or_else(Stdio::null, Stdio::from);
                 }
                 Redir::StdoutTrunc(w) => {
-                    stdout_handle = open_redir_file(cwd, &w.expand(&stage_env), false, false)
-                        .map_err(|e| e.to_string())?;
+                    stdout_dest = open_redir_file(cwd, &w.expand(&stage_env), false, false)
+                        .map_err(|e| e.to_string())?
+                        .map(OutputDest::File);
                 }
                 Redir::StdoutAppend(w) => {
-                    stdout_handle = open_redir_file(cwd, &w.expand(&stage_env), false, true)
-                        .map_err(|e| e.to_string())?;
+                    stdout_dest = open_redir_file(cwd, &w.expand(&stage_env), false, true)
+                        .map_err(|e| e.to_string())?
+                        .map(OutputDest::File);
                 }
                 Redir::StderrTrunc(w) => {
-                    stderr_handle = open_redir_file(cwd, &w.expand(&stage_env), false, false)
-                        .map_err(|e| e.to_string())?;
+                    stderr_dest = open_redir_file(cwd, &w.expand(&stage_env), false, false)
+                        .map_err(|e| e.to_string())?
+                        .map(OutputDest::File);
                 }
                 Redir::StderrAppend(w) => {
-                    stderr_handle = open_redir_file(cwd, &w.expand(&stage_env), false, true)
-                        .map_err(|e| e.to_string())?;
+                    stderr_dest = open_redir_file(cwd, &w.expand(&stage_env), false, true)
+                        .map_err(|e| e.to_string())?
+                        .map(OutputDest::File);
                 }
                 Redir::StderrToStdout => {
-                    stderr_handle = stdout_handle
+                    stderr_dest = stdout_dest
                         .as_ref()
-                        .map(|f| f.try_clone().map_err(|e| e.to_string()))
+                        .map(|d| d.try_clone().map_err(|e| e.to_string()))
                         .transpose()?;
                 }
             }
         }
 
         cmd.stdin(stdin_stdio)
-            .stdout(stdout_handle.map_or_else(Stdio::null, Stdio::from))
-            .stderr(stderr_handle.map_or_else(Stdio::null, Stdio::from));
+            .stdout(stdout_dest.map_or_else(Stdio::null, OutputDest::into_stdio))
+            .stderr(stderr_dest.map_or_else(Stdio::null, OutputDest::into_stdio));
 
         match ChildGuard::spawn(cmd) {
-            Ok(mut guard) => {
-                let outcome = match wait_with_progress(
-                    &mut guard,
-                    started,
-                    deadline,
-                    poll_interval,
-                    cancel,
-                    on_progress,
-                    last_progress,
-                    stdout_path,
-                    stderr_path,
-                    last_lens,
-                )? {
-                    WaitOutcome::Finished(code) => PipeOutcome::Finished(code),
-                    WaitOutcome::TimedOut => PipeOutcome::TimedOut,
-                    WaitOutcome::Cancelled => PipeOutcome::Cancelled,
-                };
-                drop(guard);
-                match outcome {
-                    PipeOutcome::Finished(code) => last_code = code,
-                    other => return Ok(other),
-                }
+            Ok(guard) => {
+                guards.push(guard);
+                prev_stdin = next_reader.map(Stdio::from);
             }
-            Err(err) => return Ok(PipeOutcome::LaunchError(format!("{}: {err}", argv[0]))),
-        }
-
-        if let Some(mut buf) = next_pipe_buf {
-            buf.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            pipe_in = Some(buf);
+            Err(err) => {
+                // Dropping `guards` kills any upstream stages already spawned.
+                drop(guards);
+                return Ok(PipeOutcome::LaunchError(format!("{}: {err}", argv[0])));
+            }
         }
     }
 
-    Ok(PipeOutcome::Finished(last_code))
+    // Ensure parent holds no pipe read-end while waiting.
+    drop(prev_stdin);
+
+    let outcome = match wait_all_with_progress(
+        &mut guards,
+        started,
+        deadline,
+        poll_interval,
+        cancel,
+        on_progress,
+        last_progress,
+        stdout_path,
+        stderr_path,
+        last_lens,
+    )? {
+        WaitOutcome::Finished(code) => {
+            PipeOutcome::Finished(builtin_last_code.or(code))
+        }
+        WaitOutcome::TimedOut => PipeOutcome::TimedOut,
+        WaitOutcome::Cancelled => PipeOutcome::Cancelled,
+    };
+    drop(guards);
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1392,5 +1499,82 @@ mod tests {
         assert_eq!(normalize_msys_drive_path("/c").as_deref(), Some("C:\\"));
         assert_eq!(normalize_msys_drive_path("/usr/bin/env"), None);
         assert_eq!(normalize_msys_drive_path("relative/path"), None);
+    }
+
+    #[test]
+    fn detects_msys_quote_fallback_before_side_effects() {
+        assert!(arg_triggers_msys_quote_bug(r#"temp_dir()\|join("ws\|fixed"#));
+        assert!(arg_triggers_msys_quote_bug(r#"session.lock\|\.lock""#));
+        assert!(arg_triggers_msys_quote_bug(r#"Path::new("\.")"#));
+        assert!(arg_triggers_msys_quote_bug(r#"trailing\"#));
+        assert!(!arg_triggers_msys_quote_bug(r#"cfg(windows)\|cfg(unix)"#));
+        assert!(!arg_triggers_msys_quote_bug("--include=*.rs"));
+
+        // Simulate an MSYS2 usr/bin directory with msys-2.0.dll + grep binary.
+        let dir = tempfile::tempdir().unwrap();
+        let msys_bin = dir.path().join("usr").join("bin");
+        std::fs::create_dir_all(&msys_bin).unwrap();
+        std::fs::write(msys_bin.join("msys-2.0.dll"), b"").unwrap();
+        let fake_grep = if cfg!(windows) {
+            msys_bin.join("grep.exe")
+        } else {
+            msys_bin.join("grep")
+        };
+        std::fs::write(&fake_grep, b"").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_owned(), msys_bin.display().to_string());
+        if cfg!(windows) {
+            env.insert("PATHEXT".to_owned(), ".EXE;.CMD;.BAT".to_owned());
+        }
+
+        let grep_rel = if cfg!(windows) {
+            "usr/bin/grep.exe"
+        } else {
+            "usr/bin/grep"
+        };
+        let risky = parse_script(&format!(
+            "cd . && {grep_rel} -rn 'Path::new(\"\\.\")' --include=*.rs src/ | head -20"
+        ))
+        .unwrap();
+        assert!(script_needs_msys_posix_fallback(&risky, dir.path(), &env));
+
+        let safe = parse_script(&format!(
+            "cd . && {grep_rel} -rn 'cfg(windows)' --include=*.rs src/ | head -20"
+        ))
+        .unwrap();
+        assert!(!script_needs_msys_posix_fallback(&safe, dir.path(), &env));
+    }
+
+    #[test]
+    fn streams_pipelines_concurrently_and_short_circuits_on_broken_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        // Upstream produces 100_000 lines; downstream reads only 3 lines and exits immediately.
+        let cmd = format!(
+            "{py} -c 'import sys\ntry:\n for i in range(100000): print(i, flush=True)\nexcept (BrokenPipeError, OSError):\n pass' | {py} -c 'import sys\nfor _ in range(3): print(sys.stdin.readline().strip())'"
+        );
+        let ExecAttempt::Ran(out) = try_run(
+            &mut RunSpec {
+                launch: super::super::runner::Launch::Shell(""),
+                cwd: dir.path(),
+                timeout: Duration::from_secs(10),
+                poll_interval: Duration::from_millis(10),
+                stdin: None,
+                stream_limit: 64 * 1024,
+                env_overrides: &[],
+                cancel: None,
+                on_progress: None,
+            },
+            &cmd,
+        )
+        .unwrap() else {
+            panic!("should execute streaming pipeline inside mini_shell");
+        };
+        assert_eq!(out.backend, "mini_shell");
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.timed_out);
+        let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(lines, vec!["0", "1", "2"]);
     }
 }

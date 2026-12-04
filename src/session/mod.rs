@@ -7,6 +7,7 @@ mod handoff;
 mod ignore;
 mod inbox;
 mod journal;
+mod lock;
 mod merge;
 #[cfg(any(windows, test))]
 mod mini_shell;
@@ -37,7 +38,7 @@ use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use journal::{get_blob, read_events, revision, Journal};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -145,9 +146,8 @@ impl Session {
         if !canonical.starts_with(ctx.root().join(".sourceharness")) {
             return Err("Session storage must stay inside the workspace's .sourceharness directory".to_owned());
         }
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(ctx.root().join(".sourceharness/workspace.lock")).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| format!("Workspace already has an open SourceHarness session: {e}"))?;
+        let lock = lock::acquire(&ctx.root().join(".sourceharness/workspace.lock"), lock::SESSION_WAIT)
+            .map_err(|e| format!("Workspace already has an open SourceHarness session: {}", e.describe()))?;
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
         let mut session = Self { ctx, journal, inbox, options, limits, cancel: Arc::new(AtomicBool::new(false)), _workspace_lock: lock };
         tools::resume_changesets(&session.ctx, &mut session.journal)?;

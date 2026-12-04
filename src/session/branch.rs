@@ -5,7 +5,7 @@ use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,9 +74,8 @@ fn branch_session_locked(
     }
     let _ws_lock = if restore_workspace && acquire_workspace_lock {
         fs::create_dir_all(ctx.root().join(".sourceharness")).map_err(|e| e.to_string())?;
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(ctx.root().join(".sourceharness/workspace.lock")).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| format!("Workspace already has an open SourceHarness session: {e}"))?;
+        let lock = super::lock::acquire(&ctx.root().join(".sourceharness/workspace.lock"), super::lock::SESSION_WAIT)
+            .map_err(|e| format!("Workspace already has an open SourceHarness session: {}", e.describe()))?;
         Some(lock)
     } else {
         None

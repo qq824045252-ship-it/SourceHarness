@@ -359,6 +359,10 @@ pub(super) fn prepare_detached(
     let record = state.join(format!("check-{}.json", snapshot_dir_name(check)));
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(state.join(format!("check-{}.lock", snapshot_dir_name(check)))).map_err(|e| e.to_string())?;
+    // Deliberately a bare `try_lock`, unlike every other lock in this layer:
+    // "busy" is not an error here but a routing decision. A second concurrent
+    // run of the same check falls back to a private temp copy of the workspace
+    // instead of queuing, so the two checks do not serialize.
     let (snapshot, _temporary, before) = match lock.try_lock() {
         Ok(()) => { let before = sync_snapshot(ctx, journal, &folder, &record)?; (folder, None, before) }
         Err(_) => {

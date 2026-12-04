@@ -6,39 +6,29 @@ use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const LOCK_WAIT: Duration = Duration::from_secs(5);
-const LOCK_POLL: Duration = Duration::from_millis(25);
+const LOCK_WAIT: Duration = super::lock::MERGE_WAIT;
 
 /// Take the workspace lock, waiting briefly for an in-flight merge or session.
 /// Merges finish in tens of milliseconds, so a short bounded wait turns a
 /// concurrent fan-in into a transparent queue instead of a caller-visible error.
 pub(super) fn lock_workspace(path: &Path, wait: Duration) -> Result<File, String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let file = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(path).map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + wait;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "workspace stayed locked for {}s while another merge or session held it (MERGE_BUSY)",
-                        wait.as_secs()
-                    ));
-                }
-                std::thread::sleep(LOCK_POLL);
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(format!("workspace cannot be locked: {error}")),
+    super::lock::acquire(path, wait).map_err(|error| {
+        // Two very different situations share this helper: a merge queuing
+        // behind another merge (recoverable, `MERGE_BUSY`), and a lock that can
+        // never be taken because the path is unusable.
+        match error {
+            super::lock::LockError::Busy(_) => format!(
+                "workspace stayed locked for {}s while another merge or session held it (MERGE_BUSY)",
+                wait.as_secs()
+            ),
+            super::lock::LockError::Io(error) => format!("workspace cannot be locked: {error}"),
         }
-    }
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -558,9 +548,11 @@ pub fn rebase_worker(main_root: &Path, worker_dir: &Path) -> Result<RebaseReport
     ).map_err(|e| e.to_string())?;
 
     fs::create_dir_all(worker_ctx.root().join(".sourceharness")).map_err(|e| e.to_string())?;
-    let ws_lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(worker_ctx.root().join(".sourceharness/workspace.lock")).map_err(|e| e.to_string())?;
-    ws_lock.try_lock().map_err(|e| format!("Worker workspace is locked by an active session: {e}"))?;
+    // Held for the whole rebase so a concurrent session cannot run tools against
+    // a half-updated worker tree. Named `_`-prefixed because the guard is the
+    // point: the binding only has to stay alive.
+    let _ws_lock = super::lock::acquire(&worker_ctx.root().join(".sourceharness/workspace.lock"), super::lock::SESSION_WAIT)
+        .map_err(|e| format!("Worker workspace is locked by an active session: {}", e.describe()))?;
 
     let main_blobs = main_ctx.root().join(".sourceharness/blobs");
     let worker_blobs = worker_ctx.root().join(".sourceharness/blobs");

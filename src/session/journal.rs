@@ -63,8 +63,8 @@ pub struct Journal {
 impl Journal {
     pub fn open(dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(dir.join("blobs")).map_err(io_error)?;
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("session.lock")).map_err(io_error)?;
-        lock.try_lock().map_err(|err| format!("Session is already open or cannot be locked: {err}"))?;
+        let lock = super::lock::acquire(&dir.join("session.lock"), super::lock::JOURNAL_WAIT)
+            .map_err(|err| format!("Session is already open or cannot be locked: {}", err.describe()))?;
         let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("events.jsonl")).map_err(io_error)?;
         let (events, length) = read_events(dir)?;
         if file.metadata().map_err(io_error)?.len() != length {

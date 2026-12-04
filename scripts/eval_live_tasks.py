@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from eval_tool_event_tree import read_events, read_timeline  # noqa: E402
+from eval_tool_event_tree import read_events, read_exact, read_timeline, write_exact  # noqa: E402
 
 POLICY = "timeout=30\nretries=2\nsection=primary\n"
 PY_CHECK = {"acceptance": {"program": "@python", "args": ["-c", "import sys; sys.exit(0)"]}}
@@ -267,7 +267,7 @@ def workspace_files(root):
         rel = path.relative_to(root).as_posix()
         if rel.startswith(".sourceharness/"):
             continue
-        out[rel] = path.read_text(encoding="utf-8", newline="")
+        out[rel] = read_exact(path)
     return out
 
 
@@ -303,7 +303,7 @@ def run_task(task, exe, out_dir, base_url, model):
     for name, content in task["seed"].items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="")
+        write_exact(path, content)
 
     env = dict(os.environ, OPENAI_BASE_URL=base_url, OPENAI_MODEL=model,
                OPENAI_API_KEY=os.environ.get("OPENAI_API_KEY", "magpie"))

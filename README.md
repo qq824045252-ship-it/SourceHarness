@@ -85,6 +85,15 @@ A third CI job greps the tree for the daemon/socket/tray constructs banned by
 AGENTS.md rule 6. `cargo fmt --check` is intentionally not a gate; see the comment
 in the workflow.
 
+### Concurrency
+
+One workspace lock (`.sourceharness/workspace.lock`) defines an open session, and a
+second session on a held workspace is still refused. Every lock goes through
+`src/session/lock.rs`, which polls a bounded wait instead of failing on the first
+`try_lock` collision: a holder releases in milliseconds, so an overlap is a short
+queue, not an error. The bound is what makes the guarantee testable — a live
+session outlasts it and is rejected, a dropped one is free immediately.
+
 The live-model checks below are run manually, since they need gateway credentials:
 
 ```powershell
