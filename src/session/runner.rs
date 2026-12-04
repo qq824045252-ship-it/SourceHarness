@@ -825,7 +825,16 @@ mod tests {
         assert!(text.contains("GIT=0"), "{text}");
         assert!(text.contains("NC=1"), "{text}");
         assert!(text.contains("OVER=ok"), "{text}");
-        assert!(text.contains("KEY=%") || text.contains("KEY= "), "api key must be scrubbed: {text}");
+        // The point of the assertion is that the secret never reaches the child.
+        // What "scrubbed" looks like differs by platform: unix `printf` expands the
+        // unset variable to the empty string (`KEY=`), while Windows `cmd` leaves an
+        // unexpanded `%OPENAI_API_KEY%` literal (`KEY=%OPENAI_API_KEY%`). Both mean
+        // the same thing, so assert on the absence of the value, not on the shape.
+        assert!(!text.contains("secret"), "api key must be scrubbed: {text}");
+        assert!(
+            text.contains("KEY=%") || text.ends_with("KEY="),
+            "api key must be scrubbed: {text}"
+        );
     }
 
     #[test]
