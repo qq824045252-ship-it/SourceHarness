@@ -1,0 +1,8 @@
+# Pinned so CI and a local `cargo` use the same rustc/clippy. Without this, the
+# "stable" in CI silently moves ahead of whatever is installed locally, and a new
+# lint can turn the build red in CI only (this already happened: 1.97.1 locally
+# vs 1.100.1 in CI, which flagged an index-in-loop and two dead-code warnings).
+[toolchain]
+channel = "1.100.1"
+components = ["clippy"]
+profile = "minimal"

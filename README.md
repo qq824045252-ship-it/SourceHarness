@@ -68,7 +68,10 @@ source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [
 
 ## Verification
 
-`.github/workflows/ci.yml` runs exactly these gates on Windows, Linux, and macOS:
+`.github/workflows/ci.yml` runs exactly these gates on Windows, Linux, and macOS.
+The Rust version is pinned in `rust-toolchain.toml` (and matched by CI, which fails
+if the two disagree), so a newly added clippy lint cannot turn the build red in CI
+while a local toolchain still passes.
 
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings

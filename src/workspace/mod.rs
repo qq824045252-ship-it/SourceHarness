@@ -87,9 +87,14 @@ mod tests {
     fn canonicalize_clean_omits_windows_verbatim_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(dir.path())).unwrap();
+        // Asserted on every platform, not just `#[cfg(windows)]`: on unix the prefix
+        // never appears, so keeping it unconditional costs nothing and stops the
+        // binding from being dead code there.
         let root_str = ctx.root().to_string_lossy();
-        #[cfg(windows)]
-        assert!(!root_str.starts_with(r"\\?\"), "unexpected verbatim prefix: {root_str}");
+        assert!(
+            !root_str.starts_with(r"\\?\"),
+            "unexpected verbatim prefix: {root_str}"
+        );
         assert_eq!(ctx.root(), canonicalize_clean(dir.path()).unwrap().as_path());
     }
 }

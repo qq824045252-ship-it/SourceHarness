@@ -40,6 +40,9 @@ pub(super) enum Fallback {
 
 pub(super) enum ExecAttempt {
     Ran(RunOutcome),
+    // The reason is matched only by the Windows dispatch in `runner::run`; on unix
+    // `mini_shell` is compiled for its own unit tests, which never inspect it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Fallback(Fallback),
 }
 

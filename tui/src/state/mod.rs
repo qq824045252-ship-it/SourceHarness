@@ -588,8 +588,13 @@ impl AppState {
             end_row_is_full = true;
         }
         let mut out_lines = Vec::with_capacity(end_row - start_row + 1);
-        for row in start_row..=end_row {
-            let line = &self.convo_visible_lines[row];
+        let selected = self
+            .convo_visible_lines
+            .iter()
+            .enumerate()
+            .take(end_row + 1)
+            .skip(start_row);
+        for (row, line) in selected {
             let col_start = if row == start_row { c0 as usize } else { 0 };
             let col_end = if row == end_row && !end_row_is_full {
                 end_col

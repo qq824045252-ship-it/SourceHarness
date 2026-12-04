@@ -31,18 +31,37 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
+      # Pinned, not `stable`. An unpinned toolchain meant CI silently ran a newer
+      # rustc than any developer machine, so a newly added lint turned the build
+      # red in CI only. `rust-toolchain.toml` is the source of truth; the step
+      # below fails loudly if this line and that file ever disagree.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain pin matches rust-toolchain.toml
+        shell: bash
+        run: |
+          set -eu
+          want=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          got=$(rustc --version | cut -d' ' -f2)
+          echo "rust-toolchain.toml=$want rustc=$got"
+          [ "$want" = "$got" ] || {
+            echo "::error::rust-toolchain.toml says '$want' but rustc is '$got'. Bump both in the same commit."
+            exit 1
+          }
+
+      - uses: Swatinem/rust-cache@v2.9.3
 
       # The corpus driver is stdlib-only, but `python` must exist as a command on
       # every runner; setup-python guarantees that and pins the version.
-      - uses: actions/setup-python@v5
+      # Also guarantees a bare `python` (not just `python3`) on PATH: the corpus
+      # tasks spawn `python` by name on every platform.
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -86,7 +105,7 @@ jobs:
 
       - name: Upload corpus results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: corpus-${{ matrix.os }}
           path: tmp-ci-tree/results.json
@@ -97,9 +116,9 @@ jobs:
     name: python unit tests + kernel budget
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -120,7 +139,7 @@ jobs:
     name: rule 6 guard (no daemon regressions)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # AGENTS.md rule 6 bans reintroducing a resident host, loopback socket,
       # pid/token record, replay ring, or tray shim. Grep is enough because the
