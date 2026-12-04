@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::mpsc;
 
+use source_harness::config::load_gateway_config_with_profile;
 use source_harness::session::{self, Commands, EventSink, JsonlObserver, Options, OrchestratePlan, Session};
 use source_harness::transport::{GatewayConfig, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 
@@ -36,8 +37,8 @@ fn run_cli() -> Result<(), String> {
     };
     match cmd {
         "agent" => {
-            let (_, name, mut session) = open_session(&args[1..], false)?;
-            let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
+            let (root, name, mut session) = open_session(&args[1..], false)?;
+            let cfg = load_cli_gateway_config(&root, &args[1..])?;
             let prompt = parse_flag(&args[1..], "--prompt")?;
             let resume = args[1..].iter().any(|a| a == "--resume");
             let cont = args[1..].iter().any(|a| a == "--continue");
@@ -70,8 +71,8 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         "chat" => {
-            let (_, _, session) = open_session(&args[1..], false)?;
-            let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
+            let (root, _, session) = open_session(&args[1..], false)?;
+            let cfg = load_cli_gateway_config(&root, &args[1..])?;
             run_session_chat(session, ResponsesClient::new(cfg))
         }
         "serve" => {
@@ -84,7 +85,7 @@ fn run_cli() -> Result<(), String> {
                 Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
                 None => Commands::default(),
             };
-            let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
+            let cfg = load_cli_gateway_config(&root, &args[1..])?;
             session::serve_stdio(&root, &name, commands, &cfg)
         }
         "history" => {
@@ -147,7 +148,7 @@ fn run_cli() -> Result<(), String> {
                 None => Commands::default(),
             };
             let main_sess = parse_flag(&args[1..], "--session")?;
-            let cfg = apply_gateway_flags(GatewayConfig::from_env(), &args[1..])?;
+            let cfg = load_cli_gateway_config(&root, &args[1..])?;
             let sink = parse_events_sink(&args[1..])?;
             let report = session::orchestrate(&root, &plan, &commands, main_sess.as_deref(), &cfg, sink)?;
             println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
@@ -221,7 +222,16 @@ fn parse_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
         .transpose()
 }
 
+fn load_cli_gateway_config(root: &Path, args: &[String]) -> Result<GatewayConfig, String> {
+    let profile = parse_flag(args, "--profile")?;
+    let cfg = load_gateway_config_with_profile(root, profile.as_deref())?;
+    apply_gateway_flags(cfg, args)
+}
+
 fn apply_gateway_flags(mut cfg: GatewayConfig, args: &[String]) -> Result<GatewayConfig, String> {
+    if let Some(base_url) = parse_flag(args, "--base-url")? {
+        cfg.base_url = base_url;
+    }
     if let Some(model) = parse_flag(args, "--model")? {
         cfg.model = model;
     }
@@ -229,21 +239,20 @@ fn apply_gateway_flags(mut cfg: GatewayConfig, args: &[String]) -> Result<Gatewa
         cfg.reasoning_effort = Some(effort);
     }
     if let Some(raw) = parse_flag(args, "--max-turns")? {
-        let parsed: usize = raw.parse().map_err(|_| format!("Invalid --max-turns `{raw}`"))?;
+        cfg.max_turns = raw.parse().map_err(|_| format!("Invalid --max-turns `{raw}`"))?;
+    }
+    if let Some(raw) = parse_flag(args, "--timeout-secs")? {
+        let parsed: u64 = raw.parse().map_err(|_| format!("Invalid --timeout-secs `{raw}`"))?;
         if parsed == 0 {
-            return Err("--max-turns must be >= 1".to_owned());
+            return Err("--timeout-secs must be >= 1".to_owned());
         }
-        cfg.max_turns = parsed;
+        cfg.timeout_secs = parsed;
     }
     if let Some(raw) = parse_flag(args, "--context-window")? {
         cfg.context_window = raw.parse().map_err(|_| format!("Invalid --context-window `{raw}`"))?;
     }
     if let Some(raw) = parse_flag(args, "--max-handoffs")? {
-        let parsed: usize = raw.parse().map_err(|_| format!("Invalid --max-handoffs `{raw}`"))?;
-        if parsed == 0 {
-            return Err("--max-handoffs must be >= 1".to_owned());
-        }
-        cfg.max_handoffs_per_run = parsed;
+        cfg.max_handoffs_per_run = raw.parse().map_err(|_| format!("Invalid --max-handoffs `{raw}`"))?;
     }
     if let Some(raw) = parse_flag(args, "--rot-gc-pct")? {
         let parsed: usize = raw.parse().map_err(|_| format!("Invalid --rot-gc-pct `{raw}`"))?;
@@ -373,10 +382,10 @@ impl RunObserver for StreamingTerminalObserver {
 fn print_usage() {
     println!(
         "Usage:\n  \
-         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness chat --root <dir> [--session <name>] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq> | --timeline]\n  \
          source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>\n  \
          source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \

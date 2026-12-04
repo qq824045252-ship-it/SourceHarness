@@ -543,7 +543,7 @@ impl Session {
             return Ok(());
         };
         let max_handoffs = client.config().max_handoffs_per_run;
-        if cp.handoff_count >= max_handoffs {
+        if max_handoffs > 0 && cp.handoff_count >= max_handoffs {
             self.journal.append(cp.run, "paused", json!({
                 "reason":"HANDOFF_LIMIT_REACHED","round":cp.round,"handoffs":cp.handoff_count,"max_handoffs":max_handoffs
             }))?;

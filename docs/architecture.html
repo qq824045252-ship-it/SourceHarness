@@ -192,8 +192,8 @@
     <tr><td class="file">main.rs</td><td class="num">383</td>
         <td>CLI 解析与分发：<code>agent</code> <code>chat</code> <code>serve</code> <code>history</code> <code>fork</code> <code>branch</code> <code>handoff</code> <code>orchestrate</code> <code>worker spawn|merge|rebase</code></td></tr>
     <tr><td class="file">lib.rs</td><td class="num">4</td><td>库入口（供测试与 TUI 复用）</td></tr>
-    <tr><td class="file">tui/src/main.rs</td><td class="num">308</td><td>终端界面启动与 <code>serve</code> 子进程拉起</td></tr>
-    <tr><td class="file">tui/src/protocol.rs</td><td class="num">291</td><td>与 <code>serve</code> 的 JSON 行协议（<code>sh.event.v1</code>）编解码</td></tr>
+    <tr><td class="file">tui/src/main.rs</td><td class="num">800+</td><td>单进程终端界面主循环：直接内嵌会话工作线程、键盘/鼠标交互与 Windows VT 输入</td></tr>
+    <tr><td class="file">tui/src/protocol.rs</td><td class="num">330+</td><td>内存 <code>mpsc</code> 通道桥接（<code>InProcessHandle</code>）与 <code>sh.event.v1</code> 事件解码</td></tr>
     <tr><td class="file">tui/src/state.rs</td><td class="num">1017</td><td>界面状态机：时间线、工具卡片折叠、待处理事件归并</td></tr>
     <tr><td class="file">tui/src/ui.rs</td><td class="num">833</td><td>渲染（纯展示层，不含业务判断）</td></tr>
   </tbody>
@@ -217,8 +217,8 @@
     <tr><td class="file">session/events_out.rs</td><td class="num">311</td>
         <td>事件出口：stderr / stdout / file / 任意 writer 四种 sink + <code>JsonlObserver</code>；
             发出 <code>run_start</code>、<code>session_ready</code>、<code>inspect_result</code>、<code>worker_merge</code> 等</td></tr>
-    <tr><td class="file">session/serve.rs</td><td class="num">266</td>
-        <td>stdio 服务器：按行收 JSON 命令（run / branch / rollback / handoff / inspect），向 TUI 流式回传事件</td></tr>
+    <tr><td class="file">session/serve.rs</td><td class="num">490+</td>
+        <td>会话宿主：提供给 TUI 的进程内 <code>spawn_in_process</code> / <code>InProcessHandle</code>、磁盘 <code>events.jsonl</code> 对话与时间线恢复，以及面向外部 GUI 的 <code>serve --stdio</code> JSONL 管道</td></tr>
     <tr><td class="file">session/guard.rs</td><td class="num">220</td>
         <td>循环护栏：<code>REPEATED_FAILURE</code>、<code>EDIT_ERROR_STREAK</code>、
             <code>EXEC_WITHOUT_PROGRESS</code>、<code>VALIDATION_OSCILLATION</code></td></tr>

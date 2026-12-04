@@ -461,9 +461,9 @@ fn project_conversation_replay(session: &Session) -> Vec<Value> {
             _ => {}
         }
     }
-    const MAX_REPLAY_TURNS: usize = 40;
-    if entries.len() > MAX_REPLAY_TURNS {
-        entries.drain(..entries.len() - MAX_REPLAY_TURNS);
+    let max_replay = session.limits.max_replay_turns;
+    if max_replay > 0 && entries.len() > max_replay {
+        entries.drain(..entries.len() - max_replay);
     }
     entries
 }

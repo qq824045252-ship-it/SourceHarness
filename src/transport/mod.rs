@@ -58,16 +58,16 @@ impl GatewayConfig {
             api_key: env_or("OPENAI_API_KEY", "magpie"),
             model: env_or("OPENAI_MODEL", "openkodo/deepseek-v4.1-flash-1017"),
             reasoning_effort: Some(env_or("OPENAI_REASONING_EFFORT", "low")),
-            max_turns: 50,
-            timeout_secs: 120,
+            max_turns: std::env::var("SOURCE_HARNESS_MAX_TURNS").ok()
+                .and_then(|value| value.trim().parse().ok()).unwrap_or(50),
+            timeout_secs: std::env::var("OPENAI_TIMEOUT_SECS").ok()
+                .and_then(|value| value.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(120),
             context_window: std::env::var("OPENAI_CONTEXT_WINDOW").ok()
                 .and_then(|value| value.trim().parse().ok()).unwrap_or(128_000),
             handoff_soft_pct: 65,
             handoff_hard_pct: 82,
             max_handoffs_per_run: std::env::var("SOURCE_HARNESS_MAX_HANDOFFS").ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(12),
+                .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(12),
             // Shadow accounting is always on; switching epochs on rot is opt-in
             // because each switch re-pays the cached prefix. Measured at 5-6K
             // windows, a 40% trigger fired at 3-5 KB of stale reads and cost more

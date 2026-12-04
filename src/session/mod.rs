@@ -30,6 +30,7 @@ pub use merge::{merge_worker, rebase_worker, spawn_worker, FailedCheck, MergeRep
 pub use validation::Commands;
 
 use crate::budget::{json_byte_len, truncate_utf8_bytes};
+use crate::config::RuntimeLimits;
 use crate::transport::sse::ParsedResponse;
 use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, RunObserver, ToolCallTrace, TransportError, TurnMetrics};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
@@ -50,6 +51,7 @@ pub struct Session {
     journal: Journal,
     inbox: InputInbox,
     options: Options,
+    limits: RuntimeLimits,
     cancel: Arc<AtomicBool>,
     _workspace_lock: File,
 }
@@ -126,7 +128,11 @@ fn session_path(root: &Path, name: &str) -> Result<PathBuf, String> {
 
 impl Session {
     pub fn open(root: &Path, name: &str, options: Options) -> Result<Self, String> {
-        let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root))?;
+        let limits = RuntimeLimits::load_for_workspace(root)?;
+        let mut ws_cfg = WorkspaceConfig::with_root(root);
+        ws_cfg.max_file_bytes = limits.max_file_bytes;
+        ws_cfg.max_list_entries = limits.max_list_entries;
+        let ctx = WorkspaceContext::new(ws_cfg)?;
         options.commands.check_exec_boundary(ctx.root())?;
         let dir = session_path(ctx.root(), name)?;
         for path in [ctx.root().join(".sourceharness"), ctx.root().join(".sourceharness/sessions"), dir.clone()] {
@@ -143,7 +149,7 @@ impl Session {
             .open(ctx.root().join(".sourceharness/workspace.lock")).map_err(|e| e.to_string())?;
         lock.try_lock().map_err(|e| format!("Workspace already has an open SourceHarness session: {e}"))?;
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
-        let mut session = Self { ctx, journal, inbox, options, cancel: Arc::new(AtomicBool::new(false)), _workspace_lock: lock };
+        let mut session = Self { ctx, journal, inbox, options, limits, cancel: Arc::new(AtomicBool::new(false)), _workspace_lock: lock };
         tools::resume_changesets(&session.ctx, &mut session.journal)?;
         let cp = session.checkpoint()?;
         if cp.run > 0 && cp.final_text.is_none() { session.inbox.lock()?.active_run = Some(cp.run); }
@@ -171,8 +177,6 @@ impl Session {
     pub fn input_inbox(&self) -> InputInbox { self.inbox.clone() }
 
     pub fn cancel_handle(&self) -> Arc<AtomicBool> { self.cancel.clone() }
-
-    pub fn set_cancel_handle(&mut self, cancel: Arc<AtomicBool>) { self.cancel = cancel; }
 
     pub fn next_inbox_prompt(&self) -> Result<Option<usize>, String> {
         let cp = self.checkpoint()?;
@@ -268,9 +272,10 @@ impl Session {
         let last_pause = self.journal.events.iter().rev().take_while(|e| e.run == run)
             .find(|e| e.kind == "paused" && e.data["reason"] == "MODEL_TURN_LIMIT")
             .and_then(|e| e.data["round"].as_u64()).unwrap_or(0) as usize;
-        let turn_budget = last_pause.saturating_add(client.config().max_turns).saturating_sub(cp.round);
+        let max_turns = client.config().max_turns;
+        let turn_budget = last_pause.saturating_add(max_turns).saturating_sub(cp.round);
 
-        for step in 0..=turn_budget {
+        for step in 0usize.. {
             let mut new_pause = None;
             while !cp.pending.is_empty() {
                 self.collect_steering(&mut cp, poll_steering)?;
@@ -310,7 +315,7 @@ impl Session {
                 observer.on_paused("LOOP_GUARD_TRIGGERED", cp.round);
                 return Err("Loop guard paused this run. Use :steer with guidance in chat or --continue --prompt with a correction.".to_owned());
             }
-            if step == turn_budget { break; }
+            if max_turns > 0 && step == turn_budget { break; }
 
             while cp.accounted_events < self.journal.events.len() {
                 let idx = cp.accounted_events;
@@ -684,7 +689,7 @@ impl Session {
         let result = match (call.name.as_str(), args.as_ref()) {
             (_, Err(err)) => json!({"status":"error","code":"INVALID_ARGUMENT","reason":err.to_string()}),
             ("read", Ok(args)) => compact::read(&self.ctx, &mut self.journal, run, args)?,
-            ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()))?,
+            ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()), &self.limits)?,
             ("rollback", Ok(args)) => rollback::run(&self.ctx, &mut self.journal, run, &call.operation, args)?,
             ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
             ("validate", Ok(args)) => compact::validate(&self.ctx, &mut self.journal, run, &call.operation, &self.options.commands, args)?,

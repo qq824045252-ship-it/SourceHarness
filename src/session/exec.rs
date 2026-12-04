@@ -2,6 +2,7 @@ use super::journal::Journal;
 use super::output;
 use super::tools::{changed_paths, parse, rejected, Reply};
 use super::validation::save_workspace;
+use crate::config::RuntimeLimits;
 use crate::transport::RunObserver;
 use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
@@ -13,8 +14,7 @@ use std::time::Duration;
 pub(super) const MAX_COMMAND_BYTES: usize = 32768;
 pub(super) const MAX_STDIN_BYTES: usize = 65536;
 pub(super) const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
-pub(super) const MAX_TIMEOUT_SECONDS: u64 = 300;
-const STREAM_LIMIT: u64 = 512 * 1024;
+pub(super) const MAX_TIMEOUT_SECONDS: u64 = 1800;
 
 #[derive(Deserialize)]
 struct Args {
@@ -24,12 +24,14 @@ struct Args {
     stdin: Option<String>,
 }
 
-pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value, observer: &mut dyn RunObserver, cancel: Option<&AtomicBool>) -> Reply {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value, observer: &mut dyn RunObserver, cancel: Option<&AtomicBool>, limits: &RuntimeLimits) -> Reply {
     let args: Args = match parse(args) { Ok(args) => args, Err(error) => return Ok(error) };
-    let timeout = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+    let max_timeout = limits.exec_max_timeout_seconds.max(1);
+    let timeout = args.timeout_seconds.unwrap_or(limits.exec_default_timeout_seconds);
     let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
-    if !(1..=MAX_TIMEOUT_SECONDS).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES {
-        return Ok(rejected("INVALID_ARGUMENT", "Supply optional stdin up to 65536 bytes and a timeout of 1–300 seconds."));
+    if !(1..=max_timeout).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES {
+        return Ok(rejected("INVALID_ARGUMENT", &format!("Supply optional stdin up to {MAX_STDIN_BYTES} bytes and a timeout of 1–{max_timeout} seconds.")));
     }
     let (launch_mode, tool_family) = match (&args.command, &args.argv) {
         (Some(cmd), None) => {
@@ -88,7 +90,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         timeout: Duration::from_secs(timeout),
         poll_interval: Duration::from_millis(20),
         stdin: args.stdin.as_deref().map(str::as_bytes),
-        stream_limit: STREAM_LIMIT,
+        stream_limit: limits.exec_stream_limit_bytes,
         env_overrides: &[],
         cancel,
         on_progress: Some(&mut report_progress),

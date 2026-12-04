@@ -17,6 +17,7 @@ use crossterm::terminal::{
 use protocol::{AppEvent, BackendClient};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use source_harness::config::load_gateway_config_with_profile;
 use source_harness::session::Commands;
 use source_harness::transport::GatewayConfig;
 use state::{ActivityMode, AppState, FocusPane, HitTarget, PointerPane, TextSelection};
@@ -45,14 +46,23 @@ fn parse_cli() -> Result<CliOpts, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "Usage:\n  source_harness-tui [--root <dir>] [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]"
+            "Usage:\n  source_harness-tui [--root <dir>] [--session <name>] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]"
         );
         std::process::exit(0);
     }
     let mut root = PathBuf::from(".");
+    if let Some(pos) = args.iter().position(|a| a == "--root") {
+        let val = args.get(pos + 1).ok_or("Missing value for --root")?;
+        root = PathBuf::from(val);
+    }
+    let mut profile: Option<String> = None;
+    if let Some(pos) = args.iter().position(|a| a == "--profile") {
+        let val = args.get(pos + 1).ok_or("Missing value for --profile")?;
+        profile = Some(val.clone());
+    }
     let mut session = "default".to_owned();
     let mut checks: Option<PathBuf> = None;
-    let mut cfg = GatewayConfig::from_env();
+    let mut cfg = load_gateway_config_with_profile(&root, profile.as_deref())?;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -71,6 +81,14 @@ fn parse_cli() -> Result<CliOpts, String> {
                 checks = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--profile" => {
+                i += 2;
+            }
+            "--base-url" => {
+                let val = args.get(i + 1).ok_or("Missing value for --base-url")?;
+                cfg.base_url = val.clone();
+                i += 2;
+            }
             "--model" => {
                 let val = args.get(i + 1).ok_or("Missing value for --model")?;
                 cfg.model = val.clone();
@@ -83,29 +101,26 @@ fn parse_cli() -> Result<CliOpts, String> {
             }
             "--max-turns" => {
                 let val = args.get(i + 1).ok_or("Missing value for --max-turns")?;
-                let parsed: usize = val.parse().map_err(|_| format!("Invalid --max-turns `{val}`"))?;
+                cfg.max_turns = val.parse().map_err(|_| format!("Invalid --max-turns `{val}`"))?;
+                i += 2;
+            }
+            "--timeout-secs" => {
+                let val = args.get(i + 1).ok_or("Missing value for --timeout-secs")?;
+                let parsed: u64 = val.parse().map_err(|_| format!("Invalid --timeout-secs `{val}`"))?;
                 if parsed == 0 {
-                    return Err("--max-turns must be >= 1".to_owned());
+                    return Err("--timeout-secs must be >= 1".to_owned());
                 }
-                cfg.max_turns = parsed;
+                cfg.timeout_secs = parsed;
                 i += 2;
             }
             "--context-window" => {
                 let val = args.get(i + 1).ok_or("Missing value for --context-window")?;
-                let parsed: usize = val.parse().map_err(|_| format!("Invalid --context-window `{val}`"))?;
-                if parsed == 0 {
-                    return Err("--context-window must be >= 1".to_owned());
-                }
-                cfg.context_window = parsed;
+                cfg.context_window = val.parse().map_err(|_| format!("Invalid --context-window `{val}`"))?;
                 i += 2;
             }
             "--max-handoffs" => {
                 let val = args.get(i + 1).ok_or("Missing value for --max-handoffs")?;
-                let parsed: usize = val.parse().map_err(|_| format!("Invalid --max-handoffs `{val}`"))?;
-                if parsed == 0 {
-                    return Err("--max-handoffs must be >= 1".to_owned());
-                }
-                cfg.max_handoffs_per_run = parsed;
+                cfg.max_handoffs_per_run = val.parse().map_err(|_| format!("Invalid --max-handoffs `{val}`"))?;
                 i += 2;
             }
             "--rot-gc-pct" => {
