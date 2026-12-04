@@ -1,3 +1,5 @@
+mod clipboard;
+mod events;
 mod protocol;
 mod state;
 mod ui;
@@ -9,21 +11,21 @@ use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event,
 };
-use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::KeyEventKind;
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use events::{handle_key, handle_mouse, KeyOutcome};
 use protocol::{AppEvent, BackendClient};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use source_harness::config::load_gateway_config_with_profile;
 use source_harness::session::Commands;
 use source_harness::transport::GatewayConfig;
-use state::{ActivityMode, AppState, FocusPane, HitTarget, PointerPane, TextSelection};
+use state::{ActivityMode, AppState, FocusPane};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -282,7 +284,7 @@ fn run() -> Result<(), String> {
             AppEvent::Wire(wire) => state.apply_wire(wire),
             AppEvent::BackendClosed => {
                 state.activity = ActivityMode::Exited;
-                state.push_system("Backend process exited. Press Ctrl+C to close.".to_owned());
+                state.push_system("Session worker closed. Press Ctrl+C to exit.".to_owned());
             }
             AppEvent::Paste(text) => {
                 state.focus = FocusPane::Input;
@@ -307,367 +309,6 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-enum KeyOutcome {
-    Continue,
-    Quit,
-}
-
-fn handle_key(
-    state: &mut AppState,
-    backend: &mut BackendClient,
-    key: crossterm::event::KeyEvent,
-) -> KeyOutcome {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-
-    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-        return KeyOutcome::Quit;
-    }
-    if ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
-        state.toggle_sidebar();
-        return KeyOutcome::Continue;
-    }
-    if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-        if !state.sidebar_open {
-            state.toggle_sidebar();
-        }
-        state.focus = if state.focus == FocusPane::Timeline {
-            state.pending_rollback = None;
-            FocusPane::Input
-        } else {
-            FocusPane::Timeline
-        };
-        // Reveal the selected node when the pane takes focus, not on the first arrow key.
-        state.timeline_follow_selection = state.focus == FocusPane::Timeline;
-        return KeyOutcome::Continue;
-    }
-    if ctrl && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) {
-        if let Some(reference) = state.toggle_selected_tool_detail() {
-            let _ = backend.send_inspect(&reference);
-        }
-        return KeyOutcome::Continue;
-    }
-    if ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
-        state.toggle_latest_thinking();
-        return KeyOutcome::Continue;
-    }
-    if ctrl && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-        let to_copy = state
-            .extract_selection_text()
-            .or_else(|| state.latest_assistant_text().map(str::to_owned));
-        if let Some(text) = to_copy {
-            copy_and_report(state, &text);
-        } else {
-            state.set_copy_toast("Nothing to copy yet".to_owned());
-        }
-        return KeyOutcome::Continue;
-    }
-    if key.code == KeyCode::PageUp {
-        state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(10);
-        return KeyOutcome::Continue;
-    }
-    if key.code == KeyCode::PageDown {
-        state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(10);
-        return KeyOutcome::Continue;
-    }
-    if key.code == KeyCode::Tab && !ctrl && !alt {
-        state.toggle_latest_tool_group();
-        return KeyOutcome::Continue;
-    }
-
-    if state.focus == FocusPane::Timeline {
-        match key.code {
-            KeyCode::Esc => {
-                if state.pending_rollback.is_some() {
-                    state.pending_rollback = None;
-                } else {
-                    state.focus = FocusPane::Input;
-                }
-            }
-            KeyCode::Up => state.move_timeline_selection(-1),
-            KeyCode::Down => state.move_timeline_selection(1),
-            KeyCode::Enter | KeyCode::Char(' ') => state.toggle_selected_timeline_node_expanded(),
-            KeyCode::Char('r') => {
-                if let Some((_, node)) = state.selected_timeline_node() {
-                    if let Some(target) = node.target_seq.or(node.seq) {
-                        let confirmed = state
-                            .pending_rollback
-                            .as_ref()
-                            .is_some_and(|p| p.to_event == target);
-                        if confirmed {
-                            state.pending_rollback = None;
-                            if let Err(err) = backend.send_rollback(target) {
-                                state.push_system(format!("✗ rollback failed: {err}"));
-                            }
-                        } else if let Err(err) = backend.send_rollback_preview(target) {
-                            state.push_system(format!("✗ rollback preview failed: {err}"));
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('b') => {
-                if let Some((_, node)) = state.selected_timeline_node() {
-                    if let Some(seq) = node.seq {
-                        let branch_name = format!("exp-from-{seq}");
-                        if let Err(err) = backend.send_branch(seq, &branch_name) {
-                            state.push_system(format!("✗ branch failed: {err}"));
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('h') => {
-                if let Err(err) = backend.send_handoff(Some("Manual checkpoint from TUI")) {
-                    state.push_system(format!("✗ handoff failed: {err}"));
-                }
-            }
-            _ => {}
-        }
-        return KeyOutcome::Continue;
-    }
-
-    // Input pane keys
-    match key.code {
-        KeyCode::Esc => {
-            if state.is_running() {
-                if let Err(err) = backend.send_cancel() {
-                    state.push_system(format!("✗ cancel failed: {err}"));
-                } else {
-                    state.push_system("⏹ Cancelling current run...".to_owned());
-                }
-            } else {
-                state.selection = None;
-            }
-        }
-        KeyCode::Up if alt => state.cycle_selected_tool(-1),
-        KeyCode::Down if alt => state.cycle_selected_tool(1),
-        KeyCode::Up => state.scroll_input(-1),
-        KeyCode::Down => state.scroll_input(1),
-        KeyCode::Enter if shift || alt => state.insert_char('\n'),
-        KeyCode::Enter => {
-            let text = state.take_input();
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return KeyOutcome::Continue;
-            }
-            if trimmed == ":resume" {
-                let _ = backend.send_resume();
-                state.push_system("Resuming session...".to_owned());
-                return KeyOutcome::Continue;
-            }
-            if trimmed == ":stop" || trimmed == ":cancel" {
-                if let Err(err) = backend.send_cancel() {
-                    state.push_system(format!("✗ cancel failed: {err}"));
-                } else {
-                    state.push_system("⏹ Cancelling current run...".to_owned());
-                }
-                return KeyOutcome::Continue;
-            }
-            if trimmed == ":handoff" {
-                let _ = backend.send_handoff(None);
-                return KeyOutcome::Continue;
-            }
-            if trimmed == ":copy" {
-                if let Some(text) = state.latest_assistant_text().map(str::to_owned) {
-                    copy_and_report(state, &text);
-                } else {
-                    state.set_copy_toast("No assistant reply to copy".to_owned());
-                }
-                return KeyOutcome::Continue;
-            }
-            if trimmed == ":quit" || trimmed == ":exit" {
-                return KeyOutcome::Quit;
-            }
-            if state.is_running()
-                || matches!(state.last_run_outcome, Some(state::RunOutcome::Paused { .. }))
-            {
-                let resuming_pause = !state.is_running();
-                state.push_steer(trimmed.to_owned());
-                if resuming_pause {
-                    state.last_run_outcome = None;
-                    state.activity = ActivityMode::Thinking;
-                    state.phase_started = Some(std::time::Instant::now());
-                }
-                if let Err(err) = backend.send_steer(trimmed) {
-                    state.push_system(format!("✗ steer failed: {err}"));
-                    if resuming_pause {
-                        state.activity = ActivityMode::Idle;
-                    }
-                }
-            } else {
-                state.push_user_prompt(trimmed.to_owned());
-                if let Err(err) = backend.send_prompt(trimmed) {
-                    state.push_system(format!("✗ prompt failed: {err}"));
-                    state.activity = ActivityMode::Idle;
-                }
-            }
-        }
-        KeyCode::Char('a' | 'A') if ctrl => state.select_all_input(),
-        KeyCode::Char('u' | 'U') if ctrl => state.clear_input(),
-        KeyCode::Char('w' | 'W') if ctrl => state.delete_prev_word(),
-        KeyCode::Backspace => state.backspace(),
-        KeyCode::Delete => state.delete_forward(),
-        KeyCode::Left => state.move_cursor_left(shift),
-        KeyCode::Right => state.move_cursor_right(shift),
-        KeyCode::Home => state.move_cursor_home(shift),
-        KeyCode::End => state.move_cursor_end(shift),
-        KeyCode::Char(c) if !ctrl => state.insert_char(c),
-        _ => {}
-    }
-    KeyOutcome::Continue
-}
-
-fn handle_mouse(
-    state: &mut AppState,
-    backend: &mut BackendClient,
-    m: crossterm::event::MouseEvent,
-) {
-    match m.kind {
-        MouseEventKind::ScrollUp => match state.pointer_pane(m.column, m.row) {
-            PointerPane::Sidebar => state.scroll_timeline(3),
-            PointerPane::Input => state.scroll_input(-2),
-            _ => {
-                state.selection = None;
-                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
-            }
-        },
-        MouseEventKind::ScrollDown => match state.pointer_pane(m.column, m.row) {
-            PointerPane::Sidebar => state.scroll_timeline(-3),
-            PointerPane::Input => state.scroll_input(2),
-            _ => {
-                state.selection = None;
-                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
-            }
-        },
-        MouseEventKind::Down(MouseButton::Left) => {
-            match state.pointer_pane(m.column, m.row) {
-                PointerPane::Sidebar => {
-                    state.selection = None;
-                    match state.hit_at(m.column, m.row) {
-                        Some(HitTarget::TimelineEpoch(ep_idx)) => {
-                            state.focus = FocusPane::Timeline;
-                            state.toggle_epoch_collapsed(ep_idx);
-                        }
-                        Some(HitTarget::TimelineNode(flat_idx)) => {
-                            state.click_timeline_node(flat_idx);
-                        }
-                        _ => {
-                            state.focus = FocusPane::Timeline;
-                        }
-                    }
-                }
-                PointerPane::Conversation => {
-                    state.focus = FocusPane::Input;
-                    state.pending_rollback = None;
-                    let rel = (m.column - state.convo_area.x, m.row - state.convo_area.y);
-                    state.selection = Some(TextSelection {
-                        anchor: rel,
-                        cursor: rel,
-                        dragging: true,
-                    });
-                }
-                PointerPane::Input => {
-                    state.selection = None;
-                    state.focus = FocusPane::Input;
-                    state.pending_rollback = None;
-                    let byte = state.input_byte_at(m.column, m.row);
-                    state.cursor_byte = byte;
-                    state.input_sel_anchor = Some(byte);
-                    state.input_dragging = true;
-                }
-                PointerPane::Outside => {
-                    state.selection = None;
-                    state.input_dragging = false;
-                    state.focus = FocusPane::Input;
-                    state.pending_rollback = None;
-                }
-            }
-        }
-        MouseEventKind::Drag(MouseButton::Left) => {
-            if state.input_dragging {
-                if m.row < state.input_area.y.saturating_add(1) {
-                    state.scroll_input(-1);
-                } else if m.row >= state.input_area.y.saturating_add(state.input_area.height) {
-                    state.scroll_input(1);
-                }
-                state.cursor_byte = state.input_byte_at(m.column, m.row);
-                return;
-            }
-            if let Some(sel) = &mut state.selection {
-                if sel.dragging && state.convo_area.width > 0 && state.convo_area.height > 0 {
-                    let clamped_col = m.column.clamp(
-                        state.convo_area.x,
-                        state.convo_area.x.saturating_add(state.convo_area.width),
-                    ) - state.convo_area.x;
-                    let clamped_row = m.row.clamp(
-                        state.convo_area.y,
-                        state.convo_area.y.saturating_add(state.convo_area.height.saturating_sub(1)),
-                    ) - state.convo_area.y;
-                    sel.cursor = (clamped_col, clamped_row);
-                }
-            }
-        }
-        MouseEventKind::Up(MouseButton::Left) => {
-            if state.input_dragging {
-                state.input_dragging = false;
-                if state.input_sel_anchor == Some(state.cursor_byte) {
-                    state.input_sel_anchor = None;
-                }
-                return;
-            }
-            let Some(mut sel) = state.selection else {
-                return;
-            };
-            if !sel.dragging {
-                return;
-            }
-            sel.dragging = false;
-            if sel.is_empty() {
-                state.selection = None;
-                let rel_row = sel.anchor.1 as usize;
-                match state.convo_hits.get(rel_row).copied().flatten() {
-                    Some(HitTarget::ThinkingHeader(entry_idx)) => {
-                        state.toggle_thinking_at(entry_idx);
-                    }
-                    Some(HitTarget::ToolGroupHeader(entry_idx)) => {
-                        state.toggle_tool_group_at(entry_idx);
-                    }
-                    Some(HitTarget::ToolItem {
-                        entry_idx,
-                        tool_idx,
-                    }) => {
-                        if let Some(reference) = state.toggle_tool_detail_at(entry_idx, tool_idx) {
-                            let _ = backend.send_inspect(&reference);
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                state.selection = Some(sel);
-                if let Some(text) = state.extract_selection_text() {
-                    copy_and_report(state, &text);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CopySink {
-    Native,
-    Osc52,
-}
-
-impl CopySink {
-    fn label(self) -> &'static str {
-        match self {
-            CopySink::Native => "clipboard",
-            CopySink::Osc52 => "OSC 52",
-        }
-    }
-}
-
 fn window_title_for_state(state: &AppState) -> String {
     match state.activity {
         ActivityMode::Thinking | ActivityMode::Streaming => {
@@ -689,109 +330,10 @@ fn window_title_for_state(state: &AppState) -> String {
     }
 }
 
-fn copy_and_report(state: &mut AppState, text: &str) {
-    let count = text.chars().count();
-    match copy_to_clipboard(text) {
-        Ok(sink) => state.set_copy_toast(format!("✓ Copied {count} chars via {}", sink.label())),
-        Err(err) => state.set_copy_toast(format!("✗ copy failed: {err}")),
-    }
-}
-
-fn copy_to_clipboard(text: &str) -> Result<CopySink, String> {
-    // 1. Emit OSC 52 so modern terminals (Windows Terminal, iTerm2, WezTerm, Alacritty, tmux)
-    //    update the clipboard even over SSH. Terminals acknowledge nothing, so a clean write
-    //    only proves the escape sequence reached stdout.
-    let encoded = base64_encode(text.as_bytes());
-    let mut stdout = io::stdout();
-    let osc_written = write!(stdout, "\x1b]52;c;{encoded}\x07").is_ok() && stdout.flush().is_ok();
-
-    // 2. Also write via the native OS clipboard utility when available.
-    let candidates: &[(&str, &[&str])] = if cfg!(windows) {
-        &[("clip", &[])]
-    } else if cfg!(target_os = "macos") {
-        &[("pbcopy", &[])]
-    } else {
-        &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ]
-    };
-    for (prog, args) in candidates {
-        let Ok(mut child) = Command::new(prog)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let mut stdin_ok = true;
-        if let Some(mut stdin) = child.stdin.take() {
-            if cfg!(windows) {
-                // Windows clip.exe reads UTF-16LE cleanly when prefixed with a BOM,
-                // avoiding ACP/GBK mojibake on CJK text.
-                let mut utf16_bytes = Vec::with_capacity(2 + text.len() * 2);
-                utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
-                for unit in text.encode_utf16() {
-                    utf16_bytes.extend_from_slice(&unit.to_le_bytes());
-                }
-                stdin_ok = stdin.write_all(&utf16_bytes).is_ok();
-            } else {
-                stdin_ok = stdin.write_all(text.as_bytes()).is_ok();
-            }
-        }
-        // Reap the child even when the write failed, so a broken pipe never leaves a zombie.
-        let exited_ok = child.wait().is_ok_and(|status| status.success());
-        if stdin_ok && exited_ok {
-            return Ok(CopySink::Native);
-        }
-    }
-    if osc_written {
-        Ok(CopySink::Osc52)
-    } else {
-        Err("no clipboard tool succeeded and OSC 52 could not be written".to_owned())
-    }
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, window_title_for_state};
+    use super::window_title_for_state;
     use crate::state::{ActivityMode, AppState, RunOutcome};
-
-    #[test]
-    fn base64_encoding_matches_rfc4648_vectors() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"a"), "YQ==");
-        assert_eq!(base64_encode(b"ab"), "YWI=");
-        assert_eq!(base64_encode(b"abc"), "YWJj");
-        assert_eq!(base64_encode(b"abcd"), "YWJjZA==");
-        assert_eq!(base64_encode("你好".as_bytes()), "5L2g5aW9");
-    }
 
     fn titled(outcome: Option<RunOutcome>, activity: ActivityMode) -> String {
         let mut state = AppState::new();
