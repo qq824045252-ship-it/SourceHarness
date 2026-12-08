@@ -14,6 +14,9 @@ fn sample_state() -> AppState {
         context_window: 128_000,
         max_turns: 50,
         rot_gc_pct: 40,
+        title: None,
+        parent_session: None,
+        renamed_from: None,
     });
     state.apply_wire(WireEvent::TurnStart { turn: 1 });
     state.apply_wire(WireEvent::ReasoningDelta { delta: "weighing the options".to_owned() });
@@ -355,4 +358,83 @@ fn pointer_rows_translate_into_pane_hit_targets() {
     // Rows past the frame belong to neither pane, so they resolve to no target.
     assert_eq!(state.pointer_pane(convo_col, 200), PointerPane::Outside);
     assert_eq!(state.hit_at(convo_col, 200), None);
+}
+
+#[test]
+fn renders_session_picker_modal_and_top_bar_session_pill() {
+    use crate::state::{PointerPane, SessionModalMode};
+    use source_harness::session::{SessionStatus, SessionSummary};
+
+    let mut state = sample_state();
+    state.metrics.parent_session = Some("main".to_owned());
+    let top_screen = render_at(120, 36, &mut state);
+    assert!(top_screen.contains("render-test"));
+    assert!(top_screen.contains("⎇ main"));
+    assert!(top_screen.contains("[Ctrl+S]"));
+    assert!(state.top_session_pill_area.width > 0);
+    assert_eq!(
+        state.pointer_pane(state.top_session_pill_area.x, state.top_session_pill_area.y),
+        PointerPane::TopBar
+    );
+
+    // Populate sessions and open the Session Picker modal
+    state.apply_wire(WireEvent::SessionList {
+        active: "render-test".to_owned(),
+        sessions: vec![
+            SessionSummary {
+                name: "main".to_owned(),
+                title: Some("Primary work".to_owned()),
+                auto_title: None,
+                display_title: "Primary work".to_owned(),
+                status: SessionStatus::Done,
+                pause_reason: None,
+                pinned: true,
+                archived: false,
+                is_current: false,
+                is_locked: false,
+                created_ms: 1000,
+                updated_ms: 2000,
+                event_count: 10,
+                run_count: 2,
+                epoch_count: 1,
+                last_model: Some("stub-model".to_owned()),
+                disk_bytes: 4096,
+                branch: None,
+                children: vec!["render-test".to_owned()],
+            },
+            SessionSummary {
+                name: "render-test".to_owned(),
+                title: None,
+                auto_title: Some("Render experiment".to_owned()),
+                display_title: "Render experiment".to_owned(),
+                status: SessionStatus::Running,
+                pause_reason: None,
+                pinned: false,
+                archived: false,
+                is_current: true,
+                is_locked: true,
+                created_ms: 1500,
+                updated_ms: 2500,
+                event_count: 4,
+                run_count: 1,
+                epoch_count: 1,
+                last_model: Some("stub-model".to_owned()),
+                disk_bytes: 2048,
+                branch: None,
+                children: Vec::new(),
+            },
+        ],
+    });
+    state.focus = FocusPane::Sessions;
+    let modal_screen = render_at(120, 36, &mut state);
+    assert!(modal_screen.contains("Sessions (2)"));
+    assert!(modal_screen.contains("Primary work"));
+    assert!(modal_screen.contains("render-test"));
+    assert_eq!(state.session_picker.row_hits.len(), 2);
+
+    state.session_picker.mode = SessionModalMode::ConfirmDelete {
+        target: "main".to_owned(),
+    };
+    let confirm_screen = render_at(120, 36, &mut state);
+    assert!(confirm_screen.contains("Delete `main`?"));
 }

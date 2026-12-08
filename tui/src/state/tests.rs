@@ -141,3 +141,79 @@ fn calibrates_tok_per_sec_on_turn_complete() {
     assert!((state.metrics.tok_per_sec - 100.0).abs() < 0.1);
     assert_eq!(state.metrics.ctx_tokens, 10_000);
 }
+
+#[test]
+fn session_switch_resets_state_while_rename_preserves_conversation() {
+    let mut state = AppState::new();
+    state.apply_wire(WireEvent::SessionReady {
+        session: "alpha".to_owned(),
+        cwd: "/repo".to_owned(),
+        model: "m1".to_owned(),
+        context_window: 64_000,
+        max_turns: 20,
+        rot_gc_pct: 50,
+        title: Some("Alpha".to_owned()),
+        parent_session: None,
+        renamed_from: None,
+    });
+    state.push_user_prompt("hello".to_owned());
+    assert_eq!(state.entries.len(), 1);
+
+    // Active-session rename preserves conversation entries.
+    state.apply_wire(WireEvent::SessionReady {
+        session: "alpha-renamed".to_owned(),
+        cwd: "/repo".to_owned(),
+        model: "m1".to_owned(),
+        context_window: 64_000,
+        max_turns: 20,
+        rot_gc_pct: 50,
+        title: Some("Alpha".to_owned()),
+        parent_session: None,
+        renamed_from: Some("alpha".to_owned()),
+    });
+    assert_eq!(state.metrics.task_name, "alpha-renamed");
+    assert_eq!(state.entries.len(), 1);
+
+    // Switching to another session resets conversation, timeline, and token counters.
+    state.metrics.in_tokens = 5000;
+    state.apply_wire(WireEvent::SessionReady {
+        session: "beta".to_owned(),
+        cwd: "/repo".to_owned(),
+        model: "m1".to_owned(),
+        context_window: 64_000,
+        max_turns: 20,
+        rot_gc_pct: 50,
+        title: None,
+        parent_session: Some("alpha-renamed".to_owned()),
+        renamed_from: None,
+    });
+    assert_eq!(state.metrics.task_name, "beta");
+    assert_eq!(state.metrics.parent_session.as_deref(), Some("alpha-renamed"));
+    assert!(state.entries.is_empty());
+    assert_eq!(state.metrics.in_tokens, 0);
+}
+
+#[test]
+fn timeline_snapshot_hydrates_child_branches() {
+    let mut state = AppState::new();
+    state.apply_wire(WireEvent::TimelineSnapshot {
+        epochs: serde_json::json!([{
+            "epoch": 0,
+            "icon": "◉",
+            "turns": 1,
+            "steps": 1,
+            "ledger_tag": null,
+            "active": true,
+            "children": [{
+                "kind": "run_start",
+                "label": "▶ R1 init",
+                "seq": 1,
+                "target_seq": null,
+                "detail": "Run #1",
+                "branches": ["exp-from-1", "exp-from-1-2"]
+            }]
+        }]),
+    });
+    assert_eq!(state.branch_name_at(0, 0).as_deref(), Some("exp-from-1"));
+    assert_eq!(state.branch_name_at(0, 1).as_deref(), Some("exp-from-1-2"));
+}

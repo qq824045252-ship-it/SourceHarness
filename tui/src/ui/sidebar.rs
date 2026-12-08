@@ -193,20 +193,23 @@ pub(super) fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState
                     visual_tree.push((
                         Line::from(vec![
                             Span::styled(cont_prefix, Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
-                            Span::styled("[r] rollback  [b] branch", Style::default().fg(AMBER).bg(row_bg)),
+                            Span::styled("[r] rollback  [b] branch+go  [B] branch", Style::default().fg(AMBER).bg(row_bg)),
                         ]),
                         node_hit,
                     ));
                 }
             }
-            for bname in &node.branches {
+            for (branch_idx, bname) in node.branches.iter().enumerate() {
                 let btext = fit_display_width(&format!("⎇ {bname}"), detail_w);
                 visual_tree.push((
                     Line::from(vec![
                         Span::styled(cont_prefix, Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
                         Span::styled(btext, Style::default().fg(CYAN).bg(row_bg)),
                     ]),
-                    node_hit,
+                    Some(HitTarget::TimelineBranch {
+                        flat_idx: node_flat_idx,
+                        branch_idx,
+                    }),
                 ));
             }
         }

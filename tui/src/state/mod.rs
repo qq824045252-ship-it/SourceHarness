@@ -7,6 +7,7 @@ mod tests;
 
 pub use format::{format_compact_tokens, slice_by_display_cols, summarize_tool_group};
 
+use source_harness::session::{order_session_tree, SessionSummary, SessionTreeRow};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,47 @@ pub enum RunOutcome {
 pub enum FocusPane {
     Input,
     Timeline,
+    Sessions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionModalMode {
+    Browse,
+    NewInput(String),
+    RenameInput { target: String, input: String },
+    TitleInput { target: String, input: String },
+    ConfirmDelete { target: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionPickerState {
+    pub sessions: Vec<SessionSummary>,
+    pub include_archived: bool,
+    pub filter: String,
+    pub selected_idx: usize,
+    pub scroll_offset: usize,
+    pub mode: SessionModalMode,
+    pub modal_area: PaneRect,
+    pub list_area: PaneRect,
+    pub row_hits: Vec<Option<usize>>,
+    pub last_click: Option<(usize, Instant)>,
+}
+
+impl Default for SessionPickerState {
+    fn default() -> Self {
+        Self {
+            sessions: Vec::new(),
+            include_archived: false,
+            filter: String::new(),
+            selected_idx: 0,
+            scroll_offset: 0,
+            mode: SessionModalMode::Browse,
+            modal_area: PaneRect::default(),
+            list_area: PaneRect::default(),
+            row_hits: Vec::new(),
+            last_click: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -142,11 +184,13 @@ pub enum HitTarget {
     ToolItem { entry_idx: usize, tool_idx: usize },
     TimelineEpoch(usize),
     TimelineNode(usize),
+    TimelineBranch { flat_idx: usize, branch_idx: usize },
 }
 
 /// Which pane owns a pointer position, in screen coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerPane {
+    TopBar,
     Sidebar,
     Conversation,
     Input,
@@ -155,7 +199,9 @@ pub enum PointerPane {
 
 impl AppState {
     pub fn pointer_pane(&self, col: u16, row: u16) -> PointerPane {
-        if self.sidebar_pane_area.contains(col, row) {
+        if self.top_session_pill_area.contains(col, row) {
+            PointerPane::TopBar
+        } else if self.sidebar_pane_area.contains(col, row) {
             PointerPane::Sidebar
         } else if self.input_area.contains(col, row) {
             PointerPane::Input
@@ -213,6 +259,8 @@ pub struct StatusMetrics {
     pub model: String,
     pub workspace_dir: String,
     pub task_name: String,
+    pub session_title: Option<String>,
+    pub parent_session: Option<String>,
     pub epoch: usize,
     pub turn: usize,
     pub max_turns: usize,
@@ -235,6 +283,8 @@ impl Default for StatusMetrics {
             model: "connecting...".to_owned(),
             workspace_dir: ".".to_owned(),
             task_name: "default".to_owned(),
+            session_title: None,
+            parent_session: None,
             epoch: 0,
             turn: 0,
             max_turns: 50,
@@ -275,6 +325,7 @@ pub struct AppState {
     pub inspect_cache: BTreeMap<String, Vec<String>>,
     pub step_in_turn: usize,
     pub convo_area: PaneRect,
+    pub top_session_pill_area: PaneRect,
     pub input_area: PaneRect,
     pub input_scroll: u16,
     pub input_max_scroll: u16,
@@ -293,6 +344,8 @@ pub struct AppState {
     pub selection: Option<TextSelection>,
     pub copy_toast: Option<(String, Instant)>,
     pub last_run_outcome: Option<RunOutcome>,
+    pub session_picker: SessionPickerState,
+    pub(super) session_initialized: bool,
     run_start_turns: usize,
     run_start_steps: usize,
     run_counter: usize,
@@ -338,6 +391,7 @@ impl AppState {
             inspect_cache: BTreeMap::new(),
             step_in_turn: 0,
             convo_area: PaneRect::default(),
+            top_session_pill_area: PaneRect::default(),
             input_area: PaneRect::default(),
             input_scroll: 0,
             input_max_scroll: 0,
@@ -356,11 +410,93 @@ impl AppState {
             selection: None,
             copy_toast: None,
             last_run_outcome: None,
+            session_picker: SessionPickerState::default(),
+            session_initialized: false,
             run_start_turns: 0,
             run_start_steps: 0,
             run_counter: 0,
             stream_samples: VecDeque::new(),
         }
+    }
+
+    pub fn reset_for_session_switch(&mut self) {
+        self.entries.clear();
+        self.epochs = vec![TimelineEpoch {
+            epoch: 0,
+            icon: "◉",
+            turns: 0,
+            steps: 0,
+            ledger_tag: None,
+            active: true,
+            children: Vec::new(),
+            collapsed: false,
+        }];
+        self.inspect_cache.clear();
+        self.pending_rollback = None;
+        self.selection = None;
+        self.last_run_outcome = None;
+        self.activity = ActivityMode::Idle;
+        self.phase_started = None;
+        self.turn_started = None;
+        self.running_tool_label.clear();
+        self.running_tool_progress = None;
+        self.scroll_from_bottom = 0;
+        self.selected_timeline_idx = 0;
+        self.timeline_scroll_from_bottom = 0;
+        self.timeline_follow_selection = false;
+        self.step_in_turn = 0;
+        self.run_start_turns = 0;
+        self.run_start_steps = 0;
+        self.run_counter = 0;
+        self.stream_samples.clear();
+        self.metrics.epoch = 0;
+        self.metrics.turn = 0;
+        self.metrics.total_steps = 0;
+        self.metrics.active_ledger = None;
+        self.metrics.in_tokens = 0;
+        self.metrics.cache_tokens = 0;
+        self.metrics.out_tokens = 0;
+        self.metrics.ctx_tokens = 0;
+        self.metrics.tok_per_sec = 0.0;
+        self.metrics.tok_calibrated = false;
+        self.metrics.ttft_sec = None;
+    }
+
+    pub fn visible_session_rows(&self) -> Vec<SessionTreeRow> {
+        let rows = order_session_tree(self.session_picker.sessions.clone());
+        let q = self.session_picker.filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|r| {
+                let s = &r.summary;
+                s.name.to_ascii_lowercase().contains(&q)
+                    || s.display_title.to_ascii_lowercase().contains(&q)
+                    || s.title
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                    || s.last_model
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub fn move_session_selection(&mut self, delta: isize) {
+        let count = self.visible_session_rows().len();
+        if count == 0 {
+            self.session_picker.selected_idx = 0;
+            return;
+        }
+        let cur = self.session_picker.selected_idx.min(count - 1) as isize;
+        self.session_picker.selected_idx = (cur + delta).clamp(0, count as isize - 1) as usize;
+    }
+
+    pub fn branch_name_at(&self, flat_idx: usize, branch_idx: usize) -> Option<String> {
+        let nodes = self.flat_timeline_nodes();
+        let (_, node) = nodes.get(flat_idx)?;
+        node.branches.get(branch_idx).cloned()
     }
 
     pub fn is_running(&self) -> bool {

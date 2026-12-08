@@ -18,13 +18,25 @@ impl AppState {
                 context_window,
                 max_turns,
                 rot_gc_pct,
+                title,
+                parent_session,
+                renamed_from,
             } => {
+                let is_rename = renamed_from
+                    .as_deref()
+                    .is_some_and(|old| old == self.metrics.task_name);
+                if self.session_initialized && self.metrics.task_name != session && !is_rename {
+                    self.reset_for_session_switch();
+                }
+                self.session_initialized = true;
                 self.metrics.task_name = session;
                 self.metrics.workspace_dir = compact_cwd(&cwd);
                 self.metrics.model = model;
                 self.metrics.ctx_window = context_window.max(1);
                 self.metrics.max_turns = max_turns;
                 self.metrics.rot_gc_pct = rot_gc_pct;
+                self.metrics.session_title = title;
+                self.metrics.parent_session = parent_session;
             }
             WireEvent::RunStart {
                 session,
@@ -493,6 +505,62 @@ impl AppState {
                         .or_else(|| detail["reason"].as_str())
                         .unwrap_or("failed");
                     self.push_system(format!("✗ {action}: {err}"));
+                }
+            }
+            WireEvent::SessionList { active, sessions } => {
+                self.session_picker.sessions = sessions;
+                let visible = self.visible_session_rows();
+                if let Some(pos) = visible.iter().position(|r| r.summary.name == active) {
+                    if self.session_picker.selected_idx >= visible.len()
+                        || self.session_picker.filter.is_empty()
+                    {
+                        self.session_picker.selected_idx = pos;
+                    }
+                } else if !visible.is_empty() {
+                    self.session_picker.selected_idx =
+                        self.session_picker.selected_idx.min(visible.len() - 1);
+                } else {
+                    self.session_picker.selected_idx = 0;
+                }
+            }
+            WireEvent::SessionAction {
+                action,
+                status,
+                detail,
+            } => {
+                if status == "ok" {
+                    match action.as_str() {
+                        "switch" => {
+                            let s = detail["session"].as_str().unwrap_or(&self.metrics.task_name);
+                            if detail["unchanged"].as_bool() != Some(true) {
+                                self.push_system(format!("⇄ Switched to session `{s}`"));
+                            }
+                        }
+                        "new" => {
+                            let s = detail["session"].as_str().unwrap_or(&self.metrics.task_name);
+                            self.push_system(format!("＋ Created & switched to session `{s}`"));
+                        }
+                        "rename" => {
+                            let old = detail["old_name"].as_str().unwrap_or("?");
+                            let new_n = detail["new_name"].as_str().unwrap_or("?");
+                            self.push_system(format!("✎ Renamed session `{old}` → `{new_n}`"));
+                        }
+                        "delete" => {
+                            let del = detail["deleted"].as_str().unwrap_or("?");
+                            self.push_system(format!("⌫ Deleted session `{del}`"));
+                        }
+                        "update" => {
+                            let n = detail["name"].as_str().unwrap_or(&self.metrics.task_name);
+                            self.set_copy_toast(format!("Updated session `{n}`"));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let err = detail["error"]
+                        .as_str()
+                        .or_else(|| detail["reason"].as_str())
+                        .unwrap_or("failed");
+                    self.push_system(format!("✗ session {action}: {err}"));
                 }
             }
         }

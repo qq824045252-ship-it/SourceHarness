@@ -1,11 +1,12 @@
 mod conversation;
 mod input;
+mod sessions;
 mod sidebar;
 mod text;
 #[cfg(test)]
 mod tests;
 
-use crate::state::{format_compact_tokens, ActivityMode, AppState, PaneRect, RunOutcome};
+use crate::state::{format_compact_tokens, ActivityMode, AppState, FocusPane, PaneRect, RunOutcome};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -42,6 +43,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
     state.sidebar_pane_area = PaneRect::default();
     state.sidebar_area = PaneRect::default();
+    state.top_session_pill_area = PaneRect::default();
     state.sidebar_hits.clear();
     state.timeline_max_scroll = 0;
 
@@ -85,18 +87,40 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 
     input::render_input(frame, vertical[2], state);
     render_bottom_bar(frame, vertical[3], state);
+
+    if state.focus == FocusPane::Sessions {
+        sessions::render_sessions_modal(frame, area, state);
+    }
 }
 
-fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let m = &state.metrics;
     let mut left_spans = vec![
         Span::styled(" SourceHarness", Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)),
-        Span::styled(" v2.7 ", Style::default().fg(FG_DIM)),
+        Span::styled(concat!(" v", env!("CARGO_PKG_VERSION"), " "), Style::default().fg(FG_DIM)),
         Span::styled("· ", Style::default().fg(FG_FAINT)),
         Span::styled(m.workspace_dir.as_str(), Style::default().fg(SKY)),
         Span::styled(" / ", Style::default().fg(FG_FAINT)),
-        Span::styled(m.task_name.as_str(), Style::default().fg(AMBER)),
     ];
+    let pill_start_w: usize = left_spans.iter().map(Span::width).sum();
+    left_spans.push(Span::styled(
+        m.task_name.as_str(),
+        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+    ));
+    if let Some(parent) = &m.parent_session {
+        left_spans.push(Span::styled(
+            format!(" ⎇ {parent}"),
+            Style::default().fg(CYAN),
+        ));
+    }
+    left_spans.push(Span::styled(" [Ctrl+S]", Style::default().fg(FG_DIM)));
+    let pill_end_w: usize = left_spans.iter().map(Span::width).sum();
+    state.top_session_pill_area = PaneRect {
+        x: area.x.saturating_add(pill_start_w as u16),
+        y: area.y,
+        width: pill_end_w.saturating_sub(pill_start_w) as u16,
+        height: 1,
+    };
 
     let (badge_text, badge_style) = match state.activity {
         ActivityMode::Thinking => (
@@ -248,9 +272,9 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     ));
 
     let hints = if state.is_running() {
-        " Enter steer · Esc stop · Drag/Ctrl+Y copy · Click/Tab tools · Click/Ctrl+T timeline · Ctrl+C quit"
+        " Enter steer · Esc stop · Ctrl+S sessions · Drag/Ctrl+Y copy · Click/Tab tools · Ctrl+T timeline · Ctrl+C quit"
     } else {
-        " Enter send · Esc stop · Drag/Ctrl+Y copy · Click/Tab tools · Click/Ctrl+T timeline · Ctrl+C quit"
+        " Enter send · Esc stop · Ctrl+S sessions · Drag/Ctrl+Y copy · Click/Tab tools · Ctrl+T timeline · Ctrl+C quit"
     };
     let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_FAINT)));
 

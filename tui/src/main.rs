@@ -21,7 +21,7 @@ use protocol::{AppEvent, BackendClient};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use source_harness::config::load_gateway_config_with_profile;
-use source_harness::session::Commands;
+use source_harness::session::{resolve_session_target, Commands};
 use source_harness::transport::GatewayConfig;
 use state::{ActivityMode, AppState, FocusPane};
 use std::io::{self, Write};
@@ -48,7 +48,7 @@ fn parse_cli() -> Result<CliOpts, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "Usage:\n  source_harness-tui [--root <dir>] [--session <name>] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]"
+            "Usage:\n  source_harness-tui [--root <dir>] [--session <name> | --new [<prefix>]] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]"
         );
         std::process::exit(0);
     }
@@ -62,7 +62,8 @@ fn parse_cli() -> Result<CliOpts, String> {
         let val = args.get(pos + 1).ok_or("Missing value for --profile")?;
         profile = Some(val.clone());
     }
-    let mut session = "default".to_owned();
+    let mut explicit_session: Option<String> = None;
+    let mut create_new: Option<Option<String>> = None;
     let mut checks: Option<PathBuf> = None;
     let mut cfg = load_gateway_config_with_profile(&root, profile.as_deref())?;
     let mut i = 0;
@@ -75,8 +76,14 @@ fn parse_cli() -> Result<CliOpts, String> {
             }
             "--session" => {
                 let val = args.get(i + 1).ok_or("Missing value for --session")?;
-                session = val.clone();
+                explicit_session = Some(val.clone());
                 i += 2;
+            }
+            "--new" => {
+                let next = args.get(i + 1).filter(|a| !a.starts_with('-')).cloned();
+                let step = if next.is_some() { 2 } else { 1 };
+                create_new = Some(next);
+                i += step;
             }
             "--checks" => {
                 let val = args.get(i + 1).ok_or("Missing value for --checks")?;
@@ -139,6 +146,12 @@ fn parse_cli() -> Result<CliOpts, String> {
             }
         }
     }
+    let session = resolve_session_target(
+        &root,
+        explicit_session.as_deref(),
+        create_new.as_ref().map(|o| o.as_deref()),
+        false,
+    )?;
     Ok(CliOpts {
         root,
         session,

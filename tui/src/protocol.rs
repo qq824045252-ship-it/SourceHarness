@@ -1,6 +1,8 @@
 use crossterm::event::{KeyEvent, MouseEvent};
 use serde_json::Value;
-use source_harness::session::{spawn_in_process, Commands, EventSink, InProcessHandle};
+use source_harness::session::{
+    spawn_in_process, Commands, EventSink, InProcessHandle, MetaPatch, SessionSummary,
+};
 use source_harness::transport::GatewayConfig;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -26,6 +28,9 @@ pub enum WireEvent {
         context_window: usize,
         max_turns: usize,
         rot_gc_pct: usize,
+        title: Option<String>,
+        parent_session: Option<String>,
+        renamed_from: Option<String>,
     },
     RunStart {
         session: String,
@@ -111,6 +116,15 @@ pub enum WireEvent {
         status: String,
         detail: Value,
     },
+    SessionList {
+        active: String,
+        sessions: Vec<SessionSummary>,
+    },
+    SessionAction {
+        action: String,
+        status: String,
+        detail: Value,
+    },
 }
 
 pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
@@ -124,6 +138,9 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
             context_window: val["context_window"].as_u64().unwrap_or(128_000) as usize,
             max_turns: val["max_turns"].as_u64().unwrap_or(50) as usize,
             rot_gc_pct: val["rot_gc_pct"].as_u64().unwrap_or(0) as usize,
+            title: val["title"].as_str().map(str::to_owned),
+            parent_session: val["parent_session"].as_str().map(str::to_owned),
+            renamed_from: val["renamed_from"].as_str().map(str::to_owned),
         }),
         "run_start" => Some(WireEvent::RunStart {
             session: val["session"].as_str().unwrap_or("default").to_owned(),
@@ -219,6 +236,17 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
             status: val["status"].as_str().unwrap_or("error").to_owned(),
             detail: val["detail"].clone(),
         }),
+        "session_list" => {
+            let active = val["active"].as_str().unwrap_or("default").to_owned();
+            let sessions: Vec<SessionSummary> =
+                serde_json::from_value(val["sessions"].clone()).unwrap_or_default();
+            Some(WireEvent::SessionList { active, sessions })
+        }
+        "session_action" => Some(WireEvent::SessionAction {
+            action: val["action"].as_str().unwrap_or("").to_owned(),
+            status: val["status"].as_str().unwrap_or("error").to_owned(),
+            detail: val["detail"].clone(),
+        }),
         _ => None,
     }
 }
@@ -304,8 +332,53 @@ impl BackendClient {
         self.handle.send_rollback(to_event, false)
     }
 
-    pub fn send_branch(&mut self, from_event: usize, name: &str) -> Result<(), String> {
-        self.handle.send_branch(from_event, name, None, true)
+    pub fn send_branch(
+        &mut self,
+        from_event: usize,
+        name: &str,
+        restore: bool,
+        switch: bool,
+    ) -> Result<(), String> {
+        self.handle
+            .send_branch(from_event, name, None, !restore, switch)
+    }
+
+    pub fn send_list_sessions(&mut self, include_archived: bool) -> Result<(), String> {
+        self.handle.send_list_sessions(include_archived)
+    }
+
+    pub fn send_switch_session(&mut self, name: &str, create: bool) -> Result<(), String> {
+        self.handle.send_switch_session(name, create)
+    }
+
+    pub fn send_new_session(
+        &mut self,
+        name: Option<&str>,
+        prefix: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<(), String> {
+        self.handle.send_new_session(name, prefix, title)
+    }
+
+    pub fn send_rename_session(
+        &mut self,
+        old_name: Option<&str>,
+        new_name: &str,
+    ) -> Result<(), String> {
+        self.handle.send_rename_session(old_name, new_name)
+    }
+
+    pub fn send_update_session(
+        &mut self,
+        name: Option<&str>,
+        patch: MetaPatch,
+        switch_away: bool,
+    ) -> Result<(), String> {
+        self.handle.send_update_session(name, patch, switch_away)
+    }
+
+    pub fn send_delete_session(&mut self, name: &str, force: bool) -> Result<(), String> {
+        self.handle.send_delete_session(name, force)
     }
 
     pub fn send_inspect(&mut self, result_ref: &str) -> Result<(), String> {

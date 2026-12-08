@@ -143,13 +143,21 @@ impl AppState {
                         "merge" => TimelineNodeKind::Merge,
                         _ => continue,
                     };
+                    let branches = ch["branches"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     children.push(TimelineChildNode {
                         kind,
                         label: ch["label"].as_str().unwrap_or("").to_owned(),
                         seq: ch["seq"].as_u64().map(|n| n as usize),
                         target_seq: ch["target_seq"].as_u64().map(|n| n as usize),
                         detail: ch["detail"].as_str().unwrap_or("").to_owned(),
-                        branches: Vec::new(),
+                        branches,
                         expanded: false,
                     });
                 }
