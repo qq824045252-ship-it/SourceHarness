@@ -119,7 +119,20 @@ pub fn orchestrate(
     let batch_root = main_ctx.root().join(".sourceharness").join(format!("orch-{stamp}"));
     fs::create_dir_all(&batch_root).map_err(|e| e.to_string())?;
 
-    let queue = Mutex::new(plan.workers.iter().cloned().collect::<VecDeque<_>>());
+    // Pre-spawn every worker worktree from the same initial mainline revision
+    // before launching concurrent threads so a fast worker merging first cannot
+    // shift a slower sibling's base_revision.
+    let prepared: VecDeque<(WorkerTask, Result<(), String>)> = plan
+        .workers
+        .iter()
+        .map(|task| {
+            let spawn_res = spawn_worker(main_ctx.root(), &task.name, &batch_root.join(&task.name))
+                .map(|_| ());
+            (task.clone(), spawn_res)
+        })
+        .collect();
+
+    let queue = Mutex::new(prepared);
     let serial_merge_gate = Mutex::new(());
     let merge_order = Mutex::new(Vec::<String>::new());
     let outcomes = Mutex::new(Vec::<WorkerOutcome>::with_capacity(plan.workers.len()));
@@ -136,12 +149,13 @@ pub fn orchestrate(
             let events = events.clone();
 
             scope.spawn(move || loop {
-                let next_task = queue.lock().ok().and_then(|mut q| q.pop_front());
-                let Some(task) = next_task else { break };
+                let next_item = queue.lock().ok().and_then(|mut q| q.pop_front());
+                let Some((task, spawn_res)) = next_item else { break };
                 let outcome = execute_worker(
                     main_root,
                     &batch_root.join(&task.name),
                     &task,
+                    spawn_res,
                     plan,
                     commands,
                     main_session,
@@ -203,6 +217,7 @@ fn execute_worker(
     main_root: &Path,
     worker_dir: &Path,
     task: &WorkerTask,
+    spawn_res: Result<(), String>,
     plan: &OrchestratePlan,
     commands: &Commands,
     main_session: Option<&str>,
@@ -232,7 +247,7 @@ fn execute_worker(
         worker_dir: Some(worker_dir.to_path_buf()),
     };
 
-    if let Err(err) = spawn_worker(main_root, &task.name, worker_dir) {
+    if let Err(err) = spawn_res {
         outcome.status = "spawn_failed".to_owned();
         outcome.error = Some(err);
         return finish_outcome(outcome, started, jsonl.as_ref());

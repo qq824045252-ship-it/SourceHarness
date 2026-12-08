@@ -60,7 +60,7 @@ impl JsonlObserver {
         Self { sink, worker, emit_deltas: true, current_turn: 0 }
     }
 
-    fn emit_event(&self, event: &str, mut body: Value) {
+    pub(super) fn emit_event(&self, event: &str, mut body: Value) {
         if let Some(obj) = body.as_object_mut() {
             obj.insert("schema".to_owned(), json!(EVENT_SCHEMA));
             obj.insert("ms".to_owned(), json!(now_ms()));

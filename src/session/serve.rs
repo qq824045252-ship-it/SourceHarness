@@ -1,8 +1,13 @@
-use super::branch::branch_session_with_held_lock;
+use super::branch::{branch_session_with_held_lock, read_branch_info};
 use super::events_out::{EventSink, JsonlObserver};
 use super::handoff;
 use super::inbox::InputInbox;
 use super::journal::{self, Event};
+use super::manage::{
+    self, child_branches_by_event, create_session, delete_session, generate_branch_name,
+    list_sessions, read_meta_file, rename_session, update_session_meta, validate_session_name,
+    write_last_session, MetaPatch,
+};
 use super::rollback;
 use super::{inspect, Commands, Options, Session};
 use crate::budget::truncate_utf8_bytes;
@@ -13,7 +18,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -36,8 +41,49 @@ enum ServeCommand {
         lesson: Option<String>,
         #[serde(default)]
         no_restore: bool,
+        #[serde(default)]
+        switch: bool,
     },
     Inspect { result_ref: String },
+    ListSessions {
+        #[serde(default)]
+        include_archived: bool,
+    },
+    SwitchSession {
+        name: String,
+        #[serde(default)]
+        create: bool,
+    },
+    NewSession {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        prefix: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    RenameSession {
+        #[serde(default)]
+        old_name: Option<String>,
+        new_name: String,
+    },
+    UpdateSession {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        archived: Option<bool>,
+        #[serde(default)]
+        switch_away: bool,
+    },
+    DeleteSession {
+        name: String,
+        #[serde(default)]
+        force: bool,
+    },
     Cancel,
     Quit,
 }
@@ -56,19 +102,50 @@ enum LoopSignal {
         name: String,
         lesson: Option<String>,
         restore: bool,
+        switch: bool,
+    },
+    ListSessions {
+        include_archived: bool,
+    },
+    SwitchSession {
+        name: String,
+        create: bool,
+    },
+    NewSession {
+        name: Option<String>,
+        prefix: Option<String>,
+        title: Option<String>,
+    },
+    RenameSession {
+        old_name: Option<String>,
+        new_name: String,
+    },
+    UpdateSession {
+        name: Option<String>,
+        patch: MetaPatch,
+        switch_away: bool,
+    },
+    DeleteSession {
+        name: String,
+        force: bool,
     },
     Exit,
 }
 
-/// Handle to an in-process session worker thread used by `source_harness-tui`.
-/// Communicates directly via `mpsc::channel` and a shared `AtomicBool` cancel flag—
-/// no TCP socket, daemon PID file, or system tray host required.
-pub struct InProcessHandle {
-    inbox: InputInbox,
+struct ActiveSlot {
+    name: String,
+    inbox: Option<InputInbox>,
     cancel: Arc<AtomicBool>,
+}
+
+/// Handle to an in-process session worker thread used by `source_harness-tui`.
+/// Communicates directly via `mpsc::channel` and a shared `ActiveSlot` (holding
+/// the active inbox and cancel flag) — no TCP socket, daemon PID file, or system
+/// tray host required.
+pub struct InProcessHandle {
+    slot: Arc<Mutex<ActiveSlot>>,
     sender: mpsc::Sender<Result<LoopSignal, String>>,
     root: PathBuf,
-    name: String,
     sink: EventSink,
 }
 
@@ -77,7 +154,17 @@ impl InProcessHandle {
         if text.trim().is_empty() {
             return Ok(());
         }
-        self.inbox.accept(text.to_owned(), false)?;
+        let inbox = {
+            let guard = self
+                .slot
+                .lock()
+                .map_err(|_| "Active session slot lock poisoned".to_owned())?;
+            guard
+                .inbox
+                .clone()
+                .ok_or_else(|| "Session is currently switching; retry in a moment.".to_owned())?
+        };
+        inbox.accept(text.to_owned(), false)?;
         self.sender
             .send(Ok(LoopSignal::Prompt))
             .map_err(|_| "Session worker is closed".to_owned())
@@ -87,7 +174,17 @@ impl InProcessHandle {
         if text.trim().is_empty() {
             return Ok(());
         }
-        self.inbox.accept(text.to_owned(), true)?;
+        let inbox = {
+            let guard = self
+                .slot
+                .lock()
+                .map_err(|_| "Active session slot lock poisoned".to_owned())?;
+            guard
+                .inbox
+                .clone()
+                .ok_or_else(|| "Session is currently switching; retry in a moment.".to_owned())?
+        };
+        inbox.accept(text.to_owned(), true)?;
         self.sender
             .send(Ok(LoopSignal::Correction))
             .map_err(|_| "Session worker is closed".to_owned())
@@ -100,7 +197,9 @@ impl InProcessHandle {
     }
 
     pub fn send_cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        if let Ok(guard) = self.slot.lock() {
+            guard.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn send_handoff(&self, note: Option<&str>) -> Result<(), String> {
@@ -121,6 +220,7 @@ impl InProcessHandle {
         name: &str,
         lesson: Option<&str>,
         no_restore: bool,
+        switch: bool,
     ) -> Result<(), String> {
         self.sender
             .send(Ok(LoopSignal::Branch {
@@ -128,18 +228,91 @@ impl InProcessHandle {
                 name: name.to_owned(),
                 lesson: lesson.map(str::to_owned),
                 restore: !no_restore,
+                switch,
+            }))
+            .map_err(|_| "Session worker is closed".to_owned())
+    }
+
+    pub fn send_list_sessions(&self, include_archived: bool) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::ListSessions { include_archived }))
+            .map_err(|_| "Session worker is closed".to_owned())
+    }
+
+    pub fn send_switch_session(&self, name: &str, create: bool) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::SwitchSession {
+                name: name.to_owned(),
+                create,
+            }))
+            .map_err(|_| "Session worker is closed".to_owned())
+    }
+
+    pub fn send_new_session(
+        &self,
+        name: Option<&str>,
+        prefix: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::NewSession {
+                name: name.map(str::to_owned),
+                prefix: prefix.map(str::to_owned),
+                title: title.map(str::to_owned),
+            }))
+            .map_err(|_| "Session worker is closed".to_owned())
+    }
+
+    pub fn send_rename_session(
+        &self,
+        old_name: Option<&str>,
+        new_name: &str,
+    ) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::RenameSession {
+                old_name: old_name.map(str::to_owned),
+                new_name: new_name.to_owned(),
+            }))
+            .map_err(|_| "Session worker is closed".to_owned())
+    }
+
+    pub fn send_update_session(
+        &self,
+        name: Option<&str>,
+        patch: MetaPatch,
+        switch_away: bool,
+    ) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::UpdateSession {
+                name: name.map(str::to_owned),
+                patch,
+                switch_away,
+            }))
+            .map_err(|_| "Session worker is closed".to_owned())
+    }
+
+    pub fn send_delete_session(&self, name: &str, force: bool) -> Result<(), String> {
+        self.sender
+            .send(Ok(LoopSignal::DeleteSession {
+                name: name.to_owned(),
+                force,
             }))
             .map_err(|_| "Session worker is closed".to_owned())
     }
 
     pub fn send_inspect(&self, result_ref: &str) {
+        let name = self
+            .slot
+            .lock()
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|_| "default".to_owned());
         let obs = JsonlObserver::new(self.sink.clone(), None);
-        let res = inspect(&self.root, &self.name, Some(result_ref), None);
+        let res = inspect(&self.root, &name, Some(result_ref), None);
         obs.emit_inspect_result(result_ref, res);
     }
 
     pub fn shutdown(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.send_cancel();
         let _ = self.sender.send(Ok(LoopSignal::Exit));
     }
 }
@@ -150,23 +323,69 @@ impl Drop for InProcessHandle {
     }
 }
 
+fn emit_session_ready_rich(
+    observer: &JsonlObserver,
+    session: &Session,
+    name: &str,
+    cfg: &GatewayConfig,
+    renamed_from: Option<&str>,
+) {
+    let cwd_display = session.ctx.root().to_string_lossy().into_owned();
+    let meta = read_meta_file(session.journal.dir());
+    let branch = read_branch_info(session.journal.dir());
+    observer.emit_event(
+        "session_ready",
+        json!({
+            "session": name,
+            "cwd": cwd_display,
+            "model": cfg.model,
+            "context_window": cfg.context_window,
+            "max_turns": cfg.max_turns,
+            "rot_gc_pct": cfg.rot_gc_pct,
+            "title": meta.title,
+            "parent_session": branch.map(|b| b.parent_session),
+            "renamed_from": renamed_from,
+        }),
+    );
+}
+
+fn emit_session_list(
+    observer: &JsonlObserver,
+    root: &Path,
+    active_name: &str,
+    include_archived: bool,
+) {
+    let sessions = list_sessions(root, include_archived).unwrap_or_default();
+    observer.emit_event(
+        "session_list",
+        json!({
+            "active": active_name,
+            "sessions": sessions,
+        }),
+    );
+}
+
+fn emit_session_action(observer: &JsonlObserver, action: &str, status: &str, detail: Value) {
+    observer.emit_event(
+        "session_action",
+        json!({
+            "action": action,
+            "status": status,
+            "detail": detail,
+        }),
+    );
+}
+
 fn emit_initial_session_state(
+    root: &Path,
     session: &Session,
     name: &str,
     cfg: &GatewayConfig,
     observer: &JsonlObserver,
 ) {
-    let cwd_display = session.ctx.root().to_string_lossy().into_owned();
-    observer.emit_session_ready(
-        name,
-        &cwd_display,
-        &cfg.model,
-        cfg.context_window,
-        cfg.max_turns,
-        cfg.rot_gc_pct,
-    );
+    emit_session_ready_rich(observer, session, name, cfg, None);
     if !session.journal.events.is_empty() {
-        observer.emit_timeline_snapshot(project_timeline_epochs(session));
+        observer.emit_timeline_snapshot(project_timeline_epochs(root, name, session));
         let replay = project_conversation_replay(session);
         if !replay.is_empty() {
             observer.emit_history_replay(Value::Array(replay));
@@ -183,36 +402,40 @@ pub fn spawn_in_process(
     cfg: GatewayConfig,
     sink: EventSink,
 ) -> Result<InProcessHandle, String> {
-    let mut session = Session::open(&root, &name, Options { commands })?;
+    let session = Session::open(&root, &name, Options { commands: commands.clone() })?;
+    let worker_root = session.ctx.root().to_path_buf();
+    let _ = write_last_session(&worker_root, &name);
     let client = ResponsesClient::new(cfg.clone());
     let mut observer = JsonlObserver::with_streaming(sink.clone(), None);
-    emit_initial_session_state(&session, &name, &cfg, &observer);
+    emit_initial_session_state(&worker_root, &session, &name, &cfg, &observer);
 
     let (sender, input) = mpsc::channel();
-    let inbox = session.input_inbox();
-    let cancel = session.cancel_handle();
-    let worker_root = session.ctx.root().to_path_buf();
-    let worker_name = name.clone();
+    let slot = Arc::new(Mutex::new(ActiveSlot {
+        name: name.clone(),
+        inbox: Some(session.input_inbox()),
+        cancel: session.cancel_handle(),
+    }));
+    let worker_slot = slot.clone();
     let handle_root = worker_root.clone();
 
     thread::spawn(move || {
         let _ = run_session_loop(
-            &mut session,
+            session,
             &client,
             &worker_root,
-            &worker_name,
+            name,
+            commands,
             &cfg,
+            &worker_slot,
             &input,
             &mut observer,
         );
     });
 
     Ok(InProcessHandle {
-        inbox,
-        cancel,
+        slot,
         sender,
         root: handle_root,
-        name,
         sink,
     })
 }
@@ -225,23 +448,30 @@ pub fn serve_stdio(
     commands: Commands,
     cfg: &GatewayConfig,
 ) -> Result<(), String> {
-    let mut session = Session::open(root, name, Options { commands })?;
+    let session = Session::open(root, name, Options { commands: commands.clone() })?;
+    let worker_root = session.ctx.root().to_path_buf();
+    let _ = write_last_session(&worker_root, name);
     let client = ResponsesClient::new(cfg.clone());
     let sink = EventSink::stdout();
     let mut observer = JsonlObserver::with_streaming(sink.clone(), None);
-    emit_initial_session_state(&session, name, cfg, &observer);
+    emit_initial_session_state(&worker_root, &session, name, cfg, &observer);
 
     let (sender, input) = mpsc::channel();
-    let inbox = session.input_inbox();
-    let cancel = session.cancel_handle();
-    let inspect_root = root.to_path_buf();
-    let inspect_name = name.to_owned();
+    let slot = Arc::new(Mutex::new(ActiveSlot {
+        name: name.to_owned(),
+        inbox: Some(session.input_inbox()),
+        cancel: session.cancel_handle(),
+    }));
+    let reader_slot = slot.clone();
+    let inspect_root = worker_root.clone();
     let reader_sink = sink.clone();
 
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
             let Ok(line) = line else {
-                cancel.store(true, Ordering::Relaxed);
+                if let Ok(g) = reader_slot.lock() {
+                    g.cancel.store(true, Ordering::Relaxed);
+                }
                 let _ = sender.send(Ok(LoopSignal::Exit));
                 break;
             };
@@ -263,17 +493,25 @@ pub fn serve_stdio(
             };
             let signal = match cmd {
                 ServeCommand::Quit => {
-                    cancel.store(true, Ordering::Relaxed);
+                    if let Ok(g) = reader_slot.lock() {
+                        g.cancel.store(true, Ordering::Relaxed);
+                    }
                     let _ = sender.send(Ok(LoopSignal::Exit));
                     break;
                 }
                 ServeCommand::Cancel => {
-                    cancel.store(true, Ordering::Relaxed);
+                    if let Ok(g) = reader_slot.lock() {
+                        g.cancel.store(true, Ordering::Relaxed);
+                    }
                     continue;
                 }
                 ServeCommand::Inspect { result_ref } => {
+                    let cur_name = reader_slot
+                        .lock()
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|_| "default".to_owned());
                     let obs = JsonlObserver::new(reader_sink.clone(), None);
-                    let res = inspect(&inspect_root, &inspect_name, Some(&result_ref), None);
+                    let res = inspect(&inspect_root, &cur_name, Some(&result_ref), None);
                     obs.emit_inspect_result(&result_ref, res);
                     continue;
                 }
@@ -281,6 +519,17 @@ pub fn serve_stdio(
                     if text.trim().is_empty() {
                         continue;
                     }
+                    let inbox = reader_slot.lock().ok().and_then(|g| g.inbox.clone());
+                    let Some(inbox) = inbox else {
+                        let obs = JsonlObserver::new(reader_sink.clone(), None);
+                        emit_session_action(
+                            &obs,
+                            "prompt",
+                            "error",
+                            json!({"error": "Session is switching; retry."}),
+                        );
+                        continue;
+                    };
                     if let Err(err) = inbox.accept(text, false) {
                         let _ = sender.send(Err(err));
                         break;
@@ -291,6 +540,17 @@ pub fn serve_stdio(
                     if text.trim().is_empty() {
                         continue;
                     }
+                    let inbox = reader_slot.lock().ok().and_then(|g| g.inbox.clone());
+                    let Some(inbox) = inbox else {
+                        let obs = JsonlObserver::new(reader_sink.clone(), None);
+                        emit_session_action(
+                            &obs,
+                            "steer",
+                            "error",
+                            json!({"error": "Session is switching; retry."}),
+                        );
+                        continue;
+                    };
                     if let Err(err) = inbox.accept(text, true) {
                         let _ = sender.send(Err(err));
                         break;
@@ -307,12 +567,53 @@ pub fn serve_stdio(
                     name,
                     lesson,
                     no_restore,
+                    switch,
                 } => LoopSignal::Branch {
                     from_event,
                     name,
                     lesson,
                     restore: !no_restore,
+                    switch,
                 },
+                ServeCommand::ListSessions { include_archived } => {
+                    LoopSignal::ListSessions { include_archived }
+                }
+                ServeCommand::SwitchSession { name, create } => {
+                    LoopSignal::SwitchSession { name, create }
+                }
+                ServeCommand::NewSession {
+                    name,
+                    prefix,
+                    title,
+                } => LoopSignal::NewSession {
+                    name,
+                    prefix,
+                    title,
+                },
+                ServeCommand::RenameSession { old_name, new_name } => {
+                    LoopSignal::RenameSession { old_name, new_name }
+                }
+                ServeCommand::UpdateSession {
+                    name,
+                    title,
+                    pinned,
+                    archived,
+                    switch_away,
+                } => LoopSignal::UpdateSession {
+                    name,
+                    patch: MetaPatch {
+                        title: title.map(|t| {
+                            let tr = t.trim().to_owned();
+                            (!tr.is_empty()).then_some(tr)
+                        }),
+                        pinned,
+                        archived,
+                    },
+                    switch_away,
+                },
+                ServeCommand::DeleteSession { name, force } => {
+                    LoopSignal::DeleteSession { name, force }
+                }
             };
             if sender.send(Ok(signal)).is_err() {
                 break;
@@ -320,92 +621,215 @@ pub fn serve_stdio(
         }
     });
 
-    run_session_loop(&mut session, &client, root, name, cfg, &input, &mut observer)
+    run_session_loop(
+        session,
+        &client,
+        &worker_root,
+        name.to_owned(),
+        commands,
+        cfg,
+        &slot,
+        &input,
+        &mut observer,
+    )
 }
 
+/// Drops the active session and its `ActiveSlot::inbox` clone so every OS file handle
+/// (`events.jsonl`, `inbox.jsonl`, `session.lock`, `workspace.lock`) is released
+/// before opening a different session or mutating the session directory on disk.
+fn release_active_session(session: &mut Option<Session>, slot: &Arc<Mutex<ActiveSlot>>) {
+    if let Ok(mut guard) = slot.lock() {
+        guard.inbox = None;
+    }
+    drop(session.take());
+}
+
+fn install_active_session(
+    session_slot: &mut Option<Session>,
+    slot: &Arc<Mutex<ActiveSlot>>,
+    new_session: Session,
+    new_name: &str,
+) {
+    let inbox = new_session.input_inbox();
+    let cancel = new_session.cancel_handle();
+    if let Ok(mut guard) = slot.lock() {
+        guard.name = new_name.to_owned();
+        guard.inbox = Some(inbox);
+        guard.cancel = cancel;
+    }
+    *session_slot = Some(new_session);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hot_switch_session(
+    session_slot: &mut Option<Session>,
+    current_name: &mut String,
+    target_name: &str,
+    root: &Path,
+    commands: &Commands,
+    cfg: &GatewayConfig,
+    slot: &Arc<Mutex<ActiveSlot>>,
+    observer: &JsonlObserver,
+    include_archived: bool,
+) -> Result<(), String> {
+    validate_session_name(target_name)?;
+    let prev_name = current_name.clone();
+    release_active_session(session_slot, slot);
+    match Session::open(root, target_name, Options { commands: commands.clone() }) {
+        Ok(new_session) => {
+            *current_name = target_name.to_owned();
+            let _ = write_last_session(root, current_name);
+            install_active_session(session_slot, slot, new_session, current_name);
+            if let Some(s) = session_slot.as_ref() {
+                emit_initial_session_state(root, s, current_name, cfg, observer);
+            }
+            emit_session_list(observer, root, current_name, include_archived);
+            Ok(())
+        }
+        Err(err) => {
+            if let Ok(restored) = Session::open(root, &prev_name, Options { commands: commands.clone() }) {
+                install_active_session(session_slot, slot, restored, &prev_name);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_session_loop(
-    session: &mut Session,
+    initial_session: Session,
     client: &ResponsesClient,
     root: &Path,
-    name: &str,
+    initial_name: String,
+    commands: Commands,
     cfg: &GatewayConfig,
+    slot: &Arc<Mutex<ActiveSlot>>,
     input: &mpsc::Receiver<Result<LoopSignal, String>>,
     observer: &mut JsonlObserver,
 ) -> Result<(), String> {
-    if session.is_pending()? && (!session.is_loop_paused()? || session.has_inbox_steering()?) {
-        run_observed_turn(session, client, name, cfg, None, observer);
+    let mut session_slot = Some(initial_session);
+    let mut name = initial_name;
+    let mut last_include_archived = false;
+    let mut paused_on_error = false;
+
+    if let Some(session) = session_slot.as_mut() {
+        if session.is_pending()? && (!session.is_loop_paused()? || session.has_inbox_steering()?) {
+            paused_on_error = !run_observed_turn(session, client, &name, cfg, None, observer);
+        }
     }
 
     loop {
-        if let Some(id) = session.next_inbox_prompt()? {
-            run_observed_turn(session, client, name, cfg, Some(id), observer);
-            continue;
+        if !paused_on_error {
+            if let Some(session) = session_slot.as_mut() {
+                if let Some(id) = session.next_inbox_prompt()? {
+                    if run_observed_turn(session, client, &name, cfg, Some(id), observer) {
+                        continue;
+                    }
+                    // Stop auto-retrying an unconsumed prompt after an error (e.g.
+                    // workspace file-limit exceeded or unreachable gateway) and wait
+                    // for the next explicit user signal.
+                    paused_on_error = true;
+                }
+            }
         }
         let Ok(sig) = input.recv() else { break };
         let signal = sig?;
         match signal {
             LoopSignal::Exit => break,
+            LoopSignal::Prompt => {
+                paused_on_error = false;
+            }
             LoopSignal::Resume => {
-                run_observed_turn(session, client, name, cfg, None, observer);
-            }
-            LoopSignal::Correction if session.has_inbox_steering()? => {
-                run_observed_turn(session, client, name, cfg, None, observer);
-            }
-            LoopSignal::Prompt | LoopSignal::Correction => {}
-            LoopSignal::Handoff(note) => match handoff::perform_manual(session, note.as_deref()) {
-                Ok(info) => {
-                    observer.emit_timeline_action(
-                        "handoff",
-                        "ok",
-                        serde_json::to_value(&info).unwrap_or_else(|_| json!({})),
-                    );
-                }
-                Err(err) => {
-                    observer.emit_timeline_action("handoff", "error", json!({"error": err}));
-                }
-            },
-            LoopSignal::Rollback { to_event, dry_run } => {
-                let run = session.checkpoint().map(|cp| cp.run.max(1)).unwrap_or(1);
-                let op = if dry_run {
-                    format!("{run}.0.rb{to_event}.dry")
-                } else {
-                    format!("{run}.0.rb{to_event}")
-                };
-                let action = if dry_run { "rollback_preview" } else { "rollback" };
-                match rollback::run(
-                    &session.ctx,
-                    &mut session.journal,
-                    run,
-                    &op,
-                    &json!({"to_event": to_event, "dry_run": dry_run}),
-                ) {
-                    Ok(mut res) => {
-                        let status = if res["status"] == "ok" { "ok" } else { "error" };
-                        if !dry_run && status == "ok" {
-                            if let Some(receipt) = session.journal.events.iter().rev().find(|e| {
-                                e.kind == "rollback_receipt"
-                                    && e.data["operation"].as_str() == Some(op.as_str())
-                            }) {
-                                res["receipt_seq"] = json!(receipt.seq);
-                            }
-                        }
-                        observer.emit_timeline_action(action, status, res);
+                paused_on_error = false;
+                if let Some(session) = session_slot.as_mut() {
+                    if !run_observed_turn(session, client, &name, cfg, None, observer) {
+                        paused_on_error = true;
                     }
-                    Err(err) => {
-                        observer.emit_timeline_action(action, "error", json!({"error": err}));
+                }
+            }
+            LoopSignal::Correction => {
+                let has_steer = session_slot
+                    .as_ref()
+                    .map(|s| s.has_inbox_steering())
+                    .transpose()?
+                    .unwrap_or(false);
+                if has_steer {
+                    paused_on_error = false;
+                    if let Some(session) = session_slot.as_mut() {
+                        if !run_observed_turn(session, client, &name, cfg, None, observer) {
+                            paused_on_error = true;
+                        }
+                    }
+                }
+            }
+            LoopSignal::Handoff(note) => {
+                if let Some(session) = session_slot.as_mut() {
+                    match handoff::perform_manual(session, note.as_deref()) {
+                        Ok(info) => {
+                            observer.emit_timeline_action(
+                                "handoff",
+                                "ok",
+                                serde_json::to_value(&info).unwrap_or_else(|_| json!({})),
+                            );
+                        }
+                        Err(err) => {
+                            observer.emit_timeline_action("handoff", "error", json!({"error": err}));
+                        }
+                    }
+                }
+            }
+            LoopSignal::Rollback { to_event, dry_run } => {
+                if let Some(session) = session_slot.as_mut() {
+                    let run = session.checkpoint().map(|cp| cp.run.max(1)).unwrap_or(1);
+                    let op = if dry_run {
+                        format!("{run}.0.rb{to_event}.dry")
+                    } else {
+                        format!("{run}.0.rb{to_event}")
+                    };
+                    let action = if dry_run { "rollback_preview" } else { "rollback" };
+                    match rollback::run(
+                        &session.ctx,
+                        &mut session.journal,
+                        run,
+                        &op,
+                        &json!({"to_event": to_event, "dry_run": dry_run}),
+                    ) {
+                        Ok(mut res) => {
+                            let status = if res["status"] == "ok" { "ok" } else { "error" };
+                            if !dry_run && status == "ok" {
+                                if let Some(receipt) = session.journal.events.iter().rev().find(|e| {
+                                    e.kind == "rollback_receipt"
+                                        && e.data["operation"].as_str() == Some(op.as_str())
+                                }) {
+                                    res["receipt_seq"] = json!(receipt.seq);
+                                }
+                            }
+                            observer.emit_timeline_action(action, status, res);
+                        }
+                        Err(err) => {
+                            observer.emit_timeline_action(action, "error", json!({"error": err}));
+                        }
                     }
                 }
             }
             LoopSignal::Branch {
                 from_event,
-                name: branch_name,
+                name: requested_name,
                 lesson,
                 restore,
+                switch,
             } => {
+                let actual_name = match generate_branch_name(root, &requested_name) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        observer.emit_timeline_action("branch", "error", json!({"error": err}));
+                        continue;
+                    }
+                };
                 match branch_session_with_held_lock(
                     root,
-                    name,
-                    &branch_name,
+                    &name,
+                    &actual_name,
                     from_event,
                     lesson.as_deref(),
                     restore,
@@ -416,9 +840,314 @@ fn run_session_loop(
                             "ok",
                             serde_json::to_value(&info).unwrap_or_else(|_| json!({})),
                         );
+                        if switch {
+                            paused_on_error = false;
+                            match hot_switch_session(
+                                &mut session_slot,
+                                &mut name,
+                                &actual_name,
+                                root,
+                                &commands,
+                                cfg,
+                                slot,
+                                observer,
+                                last_include_archived,
+                            ) {
+                                Ok(()) => emit_session_action(
+                                    observer,
+                                    "switch",
+                                    "ok",
+                                    json!({"session": name, "from_branch": true}),
+                                ),
+                                Err(err) => emit_session_action(
+                                    observer,
+                                    "switch",
+                                    "error",
+                                    json!({"error": err}),
+                                ),
+                            }
+                        } else {
+                            emit_session_list(observer, root, &name, last_include_archived);
+                        }
                     }
                     Err(err) => {
                         observer.emit_timeline_action("branch", "error", json!({"error": err}));
+                    }
+                }
+            }
+            LoopSignal::ListSessions { include_archived } => {
+                last_include_archived = include_archived;
+                emit_session_list(observer, root, &name, include_archived);
+            }
+            LoopSignal::SwitchSession {
+                name: target,
+                create,
+            } => {
+                if target == name {
+                    emit_session_action(
+                        observer,
+                        "switch",
+                        "ok",
+                        json!({"session": name, "unchanged": true}),
+                    );
+                    continue;
+                }
+                if let Err(err) = validate_session_name(&target) {
+                    emit_session_action(observer, "switch", "error", json!({"error": err}));
+                    continue;
+                }
+                let target_dir = root.join(".sourceharness").join("sessions").join(&target);
+                if !target_dir.is_dir() && !create {
+                    emit_session_action(
+                        observer,
+                        "switch",
+                        "error",
+                        json!({"error": format!("Session `{target}` does not exist.")}),
+                    );
+                    continue;
+                }
+                paused_on_error = false;
+                match hot_switch_session(
+                    &mut session_slot,
+                    &mut name,
+                    &target,
+                    root,
+                    &commands,
+                    cfg,
+                    slot,
+                    observer,
+                    last_include_archived,
+                ) {
+                    Ok(()) => emit_session_action(
+                        observer,
+                        "switch",
+                        "ok",
+                        json!({"session": name}),
+                    ),
+                    Err(err) => emit_session_action(
+                        observer,
+                        "switch",
+                        "error",
+                        json!({"error": err}),
+                    ),
+                }
+            }
+            LoopSignal::NewSession {
+                name: req_name,
+                prefix,
+                title,
+            } => {
+                match create_session(
+                    root,
+                    req_name.as_deref(),
+                    prefix.as_deref(),
+                    title.as_deref(),
+                    false,
+                ) {
+                    Ok(summary) => {
+                        paused_on_error = false;
+                        match hot_switch_session(
+                            &mut session_slot,
+                            &mut name,
+                            &summary.name,
+                            root,
+                            &commands,
+                            cfg,
+                            slot,
+                            observer,
+                            last_include_archived,
+                        ) {
+                            Ok(()) => emit_session_action(
+                                observer,
+                                "new",
+                                "ok",
+                                json!({"session": name, "title": summary.title}),
+                            ),
+                            Err(err) => emit_session_action(
+                                observer,
+                                "new",
+                                "error",
+                                json!({"error": err}),
+                            ),
+                        }
+                    }
+                    Err(err) => {
+                        emit_session_action(observer, "new", "error", json!({"error": err}));
+                    }
+                }
+            }
+            LoopSignal::RenameSession { old_name, new_name } => {
+                let target_old = old_name.unwrap_or_else(|| name.clone());
+                if target_old == name {
+                    release_active_session(&mut session_slot, slot);
+                    match rename_session(root, &target_old, &new_name) {
+                        Ok(summary) => {
+                            match Session::open(root, &summary.name, Options { commands: commands.clone() }) {
+                                Ok(reopened) => {
+                                    name = summary.name.clone();
+                                    let _ = write_last_session(root, &name);
+                                    install_active_session(&mut session_slot, slot, reopened, &name);
+                                    if let Some(s) = session_slot.as_ref() {
+                                        emit_session_ready_rich(observer, s, &name, cfg, Some(&target_old));
+                                    }
+                                    emit_session_list(observer, root, &name, last_include_archived);
+                                    emit_session_action(
+                                        observer,
+                                        "rename",
+                                        "ok",
+                                        json!({"old_name": target_old, "new_name": name}),
+                                    );
+                                }
+                                Err(err) => {
+                                    emit_session_action(
+                                        observer,
+                                        "rename",
+                                        "error",
+                                        json!({"error": err}),
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(restored) =
+                                Session::open(root, &target_old, Options { commands: commands.clone() })
+                            {
+                                install_active_session(&mut session_slot, slot, restored, &target_old);
+                            }
+                            emit_session_action(observer, "rename", "error", json!({"error": err}));
+                        }
+                    }
+                } else {
+                    match rename_session(root, &target_old, &new_name) {
+                        Ok(summary) => {
+                            emit_session_list(observer, root, &name, last_include_archived);
+                            emit_session_action(
+                                observer,
+                                "rename",
+                                "ok",
+                                json!({"old_name": target_old, "new_name": summary.name}),
+                            );
+                        }
+                        Err(err) => {
+                            emit_session_action(observer, "rename", "error", json!({"error": err}));
+                        }
+                    }
+                }
+            }
+            LoopSignal::UpdateSession {
+                name: target_opt,
+                patch,
+                switch_away,
+            } => {
+                let target = target_opt.unwrap_or_else(|| name.clone());
+                let archiving_active = switch_away && target == name && patch.archived == Some(true);
+                match update_session_meta(root, &target, patch) {
+                    Ok(summary) => {
+                        if archiving_active {
+                            let next = list_sessions(root, false)
+                                .ok()
+                                .and_then(|v| v.into_iter().find(|s| s.name != target))
+                                .map(|s| s.name)
+                                .unwrap_or_else(|| "default".to_owned());
+                            let next = if next == target {
+                                manage::generate_session_name(root, None).unwrap_or_else(|_| "default".to_owned())
+                            } else {
+                                next
+                            };
+                            paused_on_error = false;
+                            let _ = hot_switch_session(
+                                &mut session_slot,
+                                &mut name,
+                                &next,
+                                root,
+                                &commands,
+                                cfg,
+                                slot,
+                                observer,
+                                last_include_archived,
+                            );
+                        } else {
+                            if target == name {
+                                if let Some(s) = session_slot.as_ref() {
+                                    emit_session_ready_rich(observer, s, &name, cfg, None);
+                                }
+                            }
+                            emit_session_list(observer, root, &name, last_include_archived);
+                        }
+                        emit_session_action(
+                            observer,
+                            "update",
+                            "ok",
+                            serde_json::to_value(&summary).unwrap_or_else(|_| json!({})),
+                        );
+                    }
+                    Err(err) => {
+                        emit_session_action(observer, "update", "error", json!({"error": err}));
+                    }
+                }
+            }
+            LoopSignal::DeleteSession {
+                name: target,
+                force,
+            } => {
+                if target == name {
+                    release_active_session(&mut session_slot, slot);
+                    match delete_session(root, &target, force) {
+                        Ok(report) => {
+                            let fallback = report
+                                .next_session
+                                .clone()
+                                .unwrap_or_else(|| "default".to_owned());
+                            paused_on_error = false;
+                            match Session::open(root, &fallback, Options { commands: commands.clone() }) {
+                                Ok(new_session) => {
+                                    name = fallback;
+                                    let _ = write_last_session(root, &name);
+                                    install_active_session(&mut session_slot, slot, new_session, &name);
+                                    if let Some(s) = session_slot.as_ref() {
+                                        emit_initial_session_state(root, s, &name, cfg, observer);
+                                    }
+                                    emit_session_list(observer, root, &name, last_include_archived);
+                                    emit_session_action(
+                                        observer,
+                                        "delete",
+                                        "ok",
+                                        serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
+                                    );
+                                }
+                                Err(err) => {
+                                    emit_session_action(
+                                        observer,
+                                        "delete",
+                                        "error",
+                                        json!({"error": err}),
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(restored) =
+                                Session::open(root, &target, Options { commands: commands.clone() })
+                            {
+                                install_active_session(&mut session_slot, slot, restored, &target);
+                            }
+                            emit_session_action(observer, "delete", "error", json!({"error": err}));
+                        }
+                    }
+                } else {
+                    match delete_session(root, &target, force) {
+                        Ok(report) => {
+                            emit_session_list(observer, root, &name, last_include_archived);
+                            emit_session_action(
+                                observer,
+                                "delete",
+                                "ok",
+                                serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
+                            );
+                        }
+                        Err(err) => {
+                            emit_session_action(observer, "delete", "error", json!({"error": err}));
+                        }
                     }
                 }
             }
@@ -469,9 +1198,11 @@ fn project_conversation_replay(session: &Session) -> Vec<Value> {
 }
 
 /// Projects durable causal checkpoints from `session.journal.events` into a TUI-ready
-/// epoch tree so cold starts hydrate the full timeline from disk.
-fn project_timeline_epochs(session: &Session) -> Value {
-    project_timeline_from_events(&session.journal.events)
+/// epoch tree so cold starts hydrate the full timeline from disk (including sibling
+/// child branch badges).
+fn project_timeline_epochs(root: &Path, name: &str, session: &Session) -> Value {
+    let branches = child_branches_by_event(root, name);
+    project_timeline_from_events(&session.journal.events, &branches)
 }
 
 /// Reads a finished session's journal straight off disk and projects the same epoch
@@ -480,10 +1211,14 @@ pub fn project_timeline_on_disk(root: &Path, name: &str) -> Result<Value, String
     let ctx = crate::workspace::WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(root))?;
     let dir = super::session_path(ctx.root(), name)?;
     let (events, _) = journal::read_events(&dir)?;
-    Ok(project_timeline_from_events(&events))
+    let branches = child_branches_by_event(ctx.root(), name);
+    Ok(project_timeline_from_events(&events, &branches))
 }
 
-fn project_timeline_from_events(events: &[Event]) -> Value {
+fn project_timeline_from_events(
+    events: &[Event],
+    child_branches: &BTreeMap<usize, Vec<String>>,
+) -> Value {
     struct EpProj {
         epoch: usize,
         icon: &'static str,
@@ -493,6 +1228,10 @@ fn project_timeline_from_events(events: &[Event]) -> Value {
         active: bool,
         children: Vec<Value>,
     }
+
+    let branches_for = |seq: usize| -> Vec<String> {
+        child_branches.get(&seq).cloned().unwrap_or_default()
+    };
 
     let mut epochs = vec![EpProj {
         epoch: 0,
@@ -554,6 +1293,7 @@ fn project_timeline_from_events(events: &[Event]) -> Value {
                         "seq": e.seq,
                         "target_seq": null,
                         "detail": format!("Run #{run_idx} start checkpoint (#{})", e.seq),
+                        "branches": branches_for(e.seq),
                     }));
                 }
             }
@@ -566,6 +1306,7 @@ fn project_timeline_from_events(events: &[Event]) -> Value {
                         "seq": e.seq,
                         "target_seq": null,
                         "detail": format!("Edit {path} (#{})", e.seq),
+                        "branches": branches_for(e.seq),
                     }));
                 }
             }
@@ -593,6 +1334,7 @@ fn project_timeline_from_events(events: &[Event]) -> Value {
                         "seq": e.seq,
                         "target_seq": null,
                         "detail": detail,
+                        "branches": branches_for(e.seq),
                     }));
                 }
             }
@@ -629,6 +1371,7 @@ fn project_timeline_from_events(events: &[Event]) -> Value {
                             if changed { " [changed files]" } else { "" },
                             e.seq
                         ),
+                        "branches": branches_for(e.seq),
                     }));
                 }
             }
@@ -642,6 +1385,7 @@ fn project_timeline_from_events(events: &[Event]) -> Value {
                         "seq": e.seq,
                         "target_seq": null,
                         "detail": format!("validate {check} {} (#{})", if passed { "PASS" } else { "FAIL" }, e.seq),
+                        "branches": branches_for(e.seq),
                     }));
                 }
             }
@@ -654,6 +1398,7 @@ fn project_timeline_from_events(events: &[Event]) -> Value {
                         "seq": e.seq,
                         "target_seq": target,
                         "detail": format!("Restored workspace to #{} (#{})", target.unwrap_or(0), e.seq),
+                        "branches": branches_for(e.seq),
                     }));
                 }
             }
@@ -706,7 +1451,7 @@ fn run_observed_turn(
     cfg: &GatewayConfig,
     prompt_id: Option<usize>,
     observer: &mut JsonlObserver,
-) {
+) -> bool {
     let started = Instant::now();
     observer.emit_run_start(name, &cfg.model, cfg.context_window);
     let res = match prompt_id {
@@ -715,14 +1460,51 @@ fn run_observed_turn(
     };
     let wall_ms = started.elapsed().as_millis();
     match res {
-        Ok(_) => observer.emit_run_end("ok", None, wall_ms),
-        Err(err) => observer.emit_run_end("error", Some(&err), wall_ms),
+        Ok(_) => {
+            observer.emit_run_end("ok", None, wall_ms);
+            true
+        }
+        Err(err) => {
+            observer.emit_run_end("error", Some(&err), wall_ms);
+            false
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::time::Duration;
+
+    struct VecSink(Arc<Mutex<Vec<u8>>>);
+    impl Write for VecSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn parse_events(raw: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
+        let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+
+    fn wait_for_event(raw: &Arc<Mutex<Vec<u8>>>, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
+        for _ in 0..100 {
+            let evs = parse_events(raw);
+            if evs.iter().any(&pred) {
+                return evs;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        parse_events(raw)
+    }
 
     #[test]
     fn projects_conversation_replay_from_journal_events() {
@@ -739,15 +1521,21 @@ mod tests {
         assert_eq!(replay[2], json!({"role": "assistant", "text": "done!"}));
     }
 
-    /// A cold start with no live session must still project the timeline from disk:
-    /// that is what replaces the deleted in-memory replay ring.
+    /// A cold start with no live session must still project the timeline from disk
+    /// including sibling child branch badges.
     #[test]
-    fn projects_timeline_from_a_finished_journal_on_disk() {
+    fn projects_timeline_from_a_finished_journal_on_disk_with_branches() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.txt"), "hello\n").unwrap();
         {
             let mut session = Session::open(dir.path(), "cold", Options::default()).unwrap();
-            session.journal.append(1, "user", json!({"text": "do the thing"})).unwrap();
+            let ws_rev = super::super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
+            session
+                .journal
+                .append(1, "user", json!({"text": "do the thing", "workspace_revision_at_start": ws_rev}))
+                .unwrap();
         }
+        super::super::branch_session(dir.path(), "cold", "cold-branch", 1, None, false).unwrap();
 
         let epochs = project_timeline_on_disk(dir.path(), "cold").unwrap();
         let epochs = epochs.as_array().expect("epoch array");
@@ -755,11 +1543,56 @@ mod tests {
         let children = epochs[0]["children"].as_array().expect("children");
         assert_eq!(children[0]["kind"], json!("run_start"));
         assert_eq!(children[0]["seq"], json!(1));
+        assert_eq!(children[0]["branches"], json!(["cold-branch"]));
     }
 
     #[test]
     fn timeline_on_disk_surfaces_missing_sessions_as_errors() {
         let dir = tempfile::tempdir().unwrap();
         assert!(project_timeline_on_disk(dir.path(), "never-existed").is_err());
+    }
+
+    #[test]
+    fn in_process_hot_switch_rename_and_delete_active_session_releases_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = Arc::new(Mutex::new(Vec::new()));
+        let sink = EventSink::writer(VecSink(raw.clone()));
+        let cfg = GatewayConfig::default();
+
+        let handle = spawn_in_process(
+            dir.path().to_path_buf(),
+            "alpha".to_owned(),
+            Commands::default(),
+            cfg,
+            sink,
+        )
+        .unwrap();
+
+        // Create and hot-switch into beta
+        handle.send_new_session(Some("beta"), None, Some("Beta work")).unwrap();
+        let evs = wait_for_event(&raw, |e| {
+            e["event"] == "session_action" && e["action"] == "new" && e["status"] == "ok"
+        });
+        assert!(evs.iter().any(|e| e["event"] == "session_ready" && e["session"] == "beta"));
+        assert_eq!(manage::read_last_session(dir.path()).as_deref(), Some("beta"));
+
+        // Rename active session beta -> gamma (requires Windows handle drop!)
+        handle.send_rename_session(None, "gamma").unwrap();
+        let evs = wait_for_event(&raw, |e| {
+            e["event"] == "session_action" && e["action"] == "rename" && e["status"] == "ok"
+        });
+        assert!(evs.iter().any(|e| e["event"] == "session_ready" && e["session"] == "gamma"));
+        assert!(!dir.path().join(".sourceharness/sessions/beta").exists());
+        assert!(dir.path().join(".sourceharness/sessions/gamma").is_dir());
+
+        // Delete active session gamma -> automatically switches back to alpha
+        handle.send_delete_session("gamma", true).unwrap();
+        let evs = wait_for_event(&raw, |e| {
+            e["event"] == "session_action" && e["action"] == "delete" && e["status"] == "ok"
+        });
+        assert!(!dir.path().join(".sourceharness/sessions/gamma").exists());
+        assert!(evs.iter().rev().any(|e| e["event"] == "session_ready" && e["session"] == "alpha"));
+
+        handle.shutdown();
     }
 }

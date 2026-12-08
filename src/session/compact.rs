@@ -341,6 +341,15 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
             }
             text
         }
+        (_, "ok") if result["content"].is_string() => {
+            let mut text = result["content"].as_str().unwrap_or("").to_owned();
+            if result["delivery"] == "folded" {
+                if let Some(r) = result["result_ref"].as_str() {
+                    let _ = write!(text, "\nMore output: read(result_ref={r:?}).");
+                }
+            }
+            text
+        }
         _ => {
             let code = result["code"].as_str().unwrap_or("TOOL_ERROR");
             let mut reason = result["reason"].as_str().unwrap_or("Inspect the workspace.");

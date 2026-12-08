@@ -933,14 +933,24 @@ fn phase2_intra_turn_parallel_validation_and_phase3_prefix_preserving_branch() {
     fs::write(root.join("note.txt"), "init\n").unwrap();
     let ext = tempfile::tempdir().unwrap();
     let checks = ext.path().join("checks.json");
+    let ready_a = ext.path().join("val_a.ready");
+    let ready_b = ext.path().join("val_b.ready");
     #[cfg(windows)]
     {
-        let make_slow = |name: &str| {
+        let make_barrier = |name: &str, own: &std::path::Path, peer: &std::path::Path| {
             let p = ext.path().join(format!("{name}.cmd"));
-            fs::write(&p, "@echo off\r\nping -n 2 127.0.0.1 > nul\r\nfindstr /C:\"good\" note.txt > nul\r\n").unwrap();
+            let script = format!(
+                "@echo off\r\necho ok > \"{}\"\r\nset /a n=0\r\n:wait\r\nif exist \"{}\" goto ready\r\nset /a n+=1\r\nif %n% GEQ 15 exit /b 1\r\nping -n 2 127.0.0.1 > nul\r\ngoto wait\r\n:ready\r\nfindstr /C:\"good\" note.txt > nul\r\n",
+                own.display(),
+                peer.display(),
+            );
+            fs::write(&p, script).unwrap();
             p
         };
-        let (sa, sb) = (make_slow("slow_a"), make_slow("slow_b"));
+        let (sa, sb) = (
+            make_barrier("slow_a", &ready_a, &ready_b),
+            make_barrier("slow_b", &ready_b, &ready_a),
+        );
         let cmd_exe = std::env::var("COMSPEC").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_owned());
         fs::write(&checks, serde_json::to_vec(&json!({
             "slow_a": {"program": cmd_exe, "args": ["/C", sa.to_str().unwrap()], "description": "Slow check A"},
@@ -950,13 +960,21 @@ fn phase2_intra_turn_parallel_validation_and_phase3_prefix_preserving_branch() {
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        let make_slow = |name: &str| {
+        let make_barrier = |name: &str, own: &std::path::Path, peer: &std::path::Path| {
             let p = ext.path().join(format!("{name}.sh"));
-            fs::write(&p, "#!/bin/sh\nsleep 0.5\ngrep -q good note.txt\n").unwrap();
+            let script = format!(
+                "#!/bin/sh\n: > \"{}\"\ni=0\nwhile [ ! -f \"{}\" ]; do\n  i=$((i + 1))\n  [ \"$i\" -ge 150 ] && exit 1\n  sleep 0.1\ndone\ngrep -q good note.txt\n",
+                own.display(),
+                peer.display(),
+            );
+            fs::write(&p, script).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let (sa, sb) = (make_slow("slow_a"), make_slow("slow_b"));
+        let (sa, sb) = (
+            make_barrier("slow_a", &ready_a, &ready_b),
+            make_barrier("slow_b", &ready_b, &ready_a),
+        );
         fs::write(&checks, serde_json::to_vec(&json!({
             "slow_a": {"program": sa.to_str().unwrap(), "args": [], "description": "Slow check A"},
             "slow_b": {"program": sb.to_str().unwrap(), "args": [], "description": "Slow check B"}
@@ -977,27 +995,21 @@ fn phase2_intra_turn_parallel_validation_and_phase3_prefix_preserving_branch() {
         let (stream, _) = compact_round(&listener, &mut prior);
         respond(stream, call("e_good", "edit", json!({"path":"note.txt","changes":[{"old_text":"init","new_text":"good"}]})));
         let (stream, _) = compact_round(&listener, &mut prior);
-        let t0 = std::time::Instant::now();
         respond_many(stream, vec![
             call("val_a", "validate", json!({"check":"slow_a"})),
             call("val_b", "validate", json!({"check":"slow_b"})),
         ]);
         let (stream, req) = compact_round(&listener, &mut prior);
-        let wall_ms = t0.elapsed().as_millis();
         let items = req["input"].as_array().unwrap();
         let out_a = &items[items.len() - 2];
         let out_b = &items[items.len() - 1];
         assert_eq!(out_a["call_id"], "val_a");
         assert_eq!(out_b["call_id"], "val_b");
+        // Both checks block on each other's .ready file, so PASS on both proves
+        // true concurrent execution independent of CI CPU/scheduling jitter.
         assert!(out_a["output"].as_str().unwrap().starts_with("PASS slow_a"));
         assert!(out_b["output"].as_str().unwrap().starts_with("PASS slow_b"));
         let evs = session_events(&root_for_server);
-        let elapsed_sum: u128 = evs.iter()
-            .filter(|e| e["kind"] == "tool_result" && (e["data"]["call_id"] == "val_a" || e["data"]["call_id"] == "val_b"))
-            .filter_map(|e| e["data"]["elapsed_ms"].as_u64())
-            .map(u128::from)
-            .sum();
-        assert!(wall_ms < elapsed_sum, "expected parallel wall_ms ({wall_ms}) < sum ({elapsed_sum})");
         *saved_prefix_srv.lock().unwrap() = items.clone();
         *good_seq_srv.lock().unwrap() = evs.last().unwrap()["seq"].as_u64().unwrap() as usize;
 

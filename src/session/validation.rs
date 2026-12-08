@@ -105,7 +105,7 @@ impl Commands {
 fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool) -> Result<String, String> {
     let ignore = super::ignore::Ignore::read(ctx.root());
     let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
-    if !all { return Err("Workspace exceeds validation manifest file limit".to_owned()); }
+    if !all { return Err(format!("Workspace exceeds validation manifest file limit ({} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)", ctx.config().max_list_entries, ctx.root().display())); }
     let mut entries = BTreeMap::new();
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
@@ -233,7 +233,7 @@ fn snapshot_dir_name(check: &str) -> String {
 fn snapshot_manifest(ctx: &WorkspaceContext, journal: &Journal) -> Result<BTreeMap<String, String>, String> {
     let ignore = super::ignore::Ignore::read(ctx.root());
     let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
-    if !all { return Err("Workspace exceeds validation manifest file limit".to_owned()); }
+    if !all { return Err(format!("Workspace exceeds validation manifest file limit ({} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)", ctx.config().max_list_entries, ctx.root().display())); }
     let mut entries = BTreeMap::new();
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;

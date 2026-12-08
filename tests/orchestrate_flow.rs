@@ -177,7 +177,7 @@ fn orchestrate_merges_three_disjoint_workers_and_emits_jsonl_events() {
     let parsed: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert!(!parsed.is_empty());
     assert!(parsed.iter().all(|v| v["schema"] == "sh.event.v1"));
-    assert_eq!(parsed.iter().filter(|v| v["event"] == "worker_merge").count(), 3);
+    assert_eq!(parsed.iter().filter(|v| v["event"] == "worker_merge" && v["status"] == "ok").count(), 3);
 }
 
 #[test]
@@ -224,4 +224,49 @@ fn orchestrate_isolates_same_line_conflict_and_preserves_worker_dir() {
     assert!(conflicted[0].worker_dir.as_ref().is_some_and(|d| d.exists()));
     let final_cfg = fs::read_to_string(root.path().join("cfg.txt")).unwrap();
     assert!(final_cfg == "port=8001\n" || final_cfg == "port=8002\n");
+}
+
+#[test]
+fn orchestrate_same_batch_workers_share_initial_base_even_when_serialized() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("cfg.txt"), "port=8000\n").unwrap();
+
+    let (url, server) = spawn_mock_gateway(
+        4,
+        vec![
+            ("TASK_1".to_owned(), "cfg.txt".to_owned(), "port=8001\n".to_owned()),
+            ("TASK_2".to_owned(), "cfg.txt".to_owned(), "port=8002\n".to_owned()),
+        ],
+    );
+
+    // max_parallel = 1 forces w1 to finish and merge completely before w2 even runs.
+    // Both workers must still share the batch's initial base_revision (port=8000)
+    // so w2 deterministically reports a conflict instead of silently overwriting w1.
+    let plan = OrchestratePlan {
+        workers: vec![
+            WorkerTask { name: "w1".to_owned(), prompt: "TASK_1".to_owned() },
+            WorkerTask { name: "w2".to_owned(), prompt: "TASK_2".to_owned() },
+        ],
+        max_parallel: 1,
+        max_repair_rounds: 1,
+        max_stale_retries: 2,
+        cleanup_merged: true,
+    };
+
+    let report = orchestrate(
+        root.path(),
+        &plan,
+        &Commands::default(),
+        None,
+        &gateway_cfg(url),
+        None,
+    )
+    .unwrap();
+    server.join().unwrap();
+
+    assert_eq!(report.status, "partial");
+    assert_eq!(report.merge_order, vec!["w1".to_owned()]);
+    assert_eq!(report.workers[0].status, "merged");
+    assert_eq!(report.workers[1].status, "conflict");
+    assert_eq!(fs::read_to_string(root.path().join("cfg.txt")).unwrap(), "port=8001\n");
 }
