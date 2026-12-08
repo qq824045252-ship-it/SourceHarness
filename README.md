@@ -19,7 +19,19 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
 - **Responses Transport (`src/transport/`)**:
   - Stateless SSE client over the OpenAI Responses API with `reasoning`, `function_call`, and `function_call_output` replay and incremental terminal streaming.
 
-## Gateway Configuration
+## Global & Workspace Configuration (`~/.sourceharness`)
+
+Run `source_harness init` once to create `~/.sourceharness/` (overridable via `SOURCE_HARNESS_HOME`):
+
+```text
+~/.sourceharness/
+├── config.json   # Global runtime limits (overridden field-by-field by <workspace>/.sourceharness/config.json)
+├── model.json    # Global model profiles & gateway config (overridden by <workspace>/.sourceharness/model.json)
+├── mcp.json      # Global MCP servers (stdio or Streamable HTTP; merged with <workspace>/.sourceharness/mcp.json)
+└── skills/       # Auto-discovered Agent Skills (<skill-name>/SKILL.md; workspace skills override global)
+```
+
+Environment variables and CLI flags still override both workspace and global files:
 
 ```powershell
 $env:OPENAI_BASE_URL = "http://127.0.0.1:3425/v1"

@@ -144,7 +144,15 @@ def run_task(task, exe, out_dir, verify_timeline):
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(script, capture))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     gateway = f"http://127.0.0.1:{server.server_address[1]}/v1"
-    env = dict(os.environ, OPENAI_BASE_URL=gateway, OPENAI_API_KEY="corpus", OPENAI_MODEL="mock")
+    isolated_home = out_dir / ".empty-home"
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    env = dict(
+        os.environ,
+        OPENAI_BASE_URL=gateway,
+        OPENAI_API_KEY="corpus",
+        OPENAI_MODEL="mock",
+        SOURCE_HARNESS_HOME=str(isolated_home),
+    )
 
     log = out_dir / "logs" / f"{tid}.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
