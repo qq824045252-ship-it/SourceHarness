@@ -3,8 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::mpsc;
 
-use source_harness::config::load_gateway_config_with_profile;
-use source_harness::session::{self, Commands, EventSink, JsonlObserver, Options, OrchestratePlan, Session};
+use source_harness::config::{init_config_dir, init_global_config, load_gateway_config_with_profile};
+use source_harness::session::{
+    self, Commands, EventSink, ExportFormat, JsonlObserver, MetaPatch, Options, OrchestratePlan,
+    PruneOptions, Session, SessionSummary,
+};
 use source_harness::transport::{GatewayConfig, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 
 fn main() {
@@ -14,18 +17,28 @@ fn main() {
     }
 }
 
-fn open_session(args: &[String], require_session: bool) -> Result<(PathBuf, String, Session), String> {
+fn parse_new_flag(args: &[String]) -> Option<Option<String>> {
+    let pos = args.iter().position(|a| a == "--new")?;
+    let next = args.get(pos + 1).filter(|a| !a.starts_with('-')).cloned();
+    Some(next)
+}
+
+fn open_session(args: &[String]) -> Result<(PathBuf, String, Session), String> {
     let root = PathBuf::from(parse_flag(args, "--root")?.unwrap_or_else(|| ".".to_owned()));
-    let name = match (parse_flag(args, "--session")?, require_session) {
-        (Some(n), _) => n,
-        (None, true) => return Err("Missing --session <name>".to_owned()),
-        (None, false) => "default".to_owned(),
-    };
+    let explicit = parse_flag(args, "--session")?;
+    let create_new = parse_new_flag(args);
+    let name = session::resolve_session_target(
+        &root,
+        explicit.as_deref(),
+        create_new.as_ref().map(|o| o.as_deref()),
+        false,
+    )?;
     let commands = match parse_flag(args, "--checks")? {
         Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
         None => Commands::default(),
     };
     let session = Session::open(&root, &name, Options { commands })?;
+    let _ = session::write_last_session(&root, &name);
     Ok((root, name, session))
 }
 
@@ -37,7 +50,7 @@ fn run_cli() -> Result<(), String> {
     };
     match cmd {
         "agent" => {
-            let (root, name, mut session) = open_session(&args[1..], false)?;
+            let (root, name, mut session) = open_session(&args[1..])?;
             let cfg = load_cli_gateway_config(&root, &args[1..])?;
             let prompt = parse_flag(&args[1..], "--prompt")?;
             let resume = args[1..].iter().any(|a| a == "--resume");
@@ -71,16 +84,23 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         "chat" => {
-            let (root, _, session) = open_session(&args[1..], false)?;
+            let (root, _, session) = open_session(&args[1..])?;
             let cfg = load_cli_gateway_config(&root, &args[1..])?;
             run_session_chat(session, ResponsesClient::new(cfg))
         }
         "serve" => {
             if !args[1..].iter().any(|a| a == "--stdio") {
-                return Err("Use `source_harness serve --stdio --root <dir> [--session <name>] ...` for headless JSONL piping, or launch `source_harness-tui` directly.".to_owned());
+                return Err("Use `source_harness serve --stdio --root <dir> [--session <name> | --new [<prefix>]] ...` for headless JSONL piping, or launch `source_harness-tui` directly.".to_owned());
             }
             let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let name = parse_flag(&args[1..], "--session")?.unwrap_or_else(|| "default".to_owned());
+            let explicit = parse_flag(&args[1..], "--session")?;
+            let create_new = parse_new_flag(&args[1..]);
+            let name = session::resolve_session_target(
+                &root,
+                explicit.as_deref(),
+                create_new.as_ref().map(|o| o.as_deref()),
+                false,
+            )?;
             let commands = match parse_flag(&args[1..], "--checks")? {
                 Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
                 None => Commands::default(),
@@ -88,9 +108,11 @@ fn run_cli() -> Result<(), String> {
             let cfg = load_cli_gateway_config(&root, &args[1..])?;
             session::serve_stdio(&root, &name, commands, &cfg)
         }
+        "session" => run_session_subcommand(&args[1..]),
         "history" => {
             let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let name = parse_flag(&args[1..], "--session")?.ok_or("Missing --session <name>")?;
+            let explicit = parse_flag(&args[1..], "--session")?;
+            let name = session::resolve_session_target(&root, explicit.as_deref(), None, true)?;
             if args[1..].iter().any(|a| a == "--timeline") {
                 let epochs = session::project_timeline_on_disk(&root, &name)?;
                 println!("{}", serde_json::to_string_pretty(&epochs).map_err(|e| e.to_string())?);
@@ -103,7 +125,8 @@ fn run_cli() -> Result<(), String> {
         }
         "fork" => {
             let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let name = parse_flag(&args[1..], "--session")?.ok_or("Missing --session <name>")?;
+            let explicit = parse_flag(&args[1..], "--session")?;
+            let name = session::resolve_session_target(&root, explicit.as_deref(), None, true)?;
             let manifest = parse_flag(&args[1..], "--revision")?.ok_or("Missing --revision <workspace_revision>")?;
             let dest = parse_flag(&args[1..], "--to")?.ok_or("Missing --to <new-directory>")?;
             session::fork_snapshot(&root, &name, &manifest, &PathBuf::from(&dest))?;
@@ -112,7 +135,8 @@ fn run_cli() -> Result<(), String> {
         }
         "branch" => {
             let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let from = parse_flag(&args[1..], "--from")?.ok_or("Missing --from <session>")?;
+            let explicit_from = parse_flag(&args[1..], "--from")?;
+            let from = session::resolve_session_target(&root, explicit_from.as_deref(), None, true)?;
             let to = parse_flag(&args[1..], "--to")?.ok_or("Missing --to <new-session>")?;
             let event: usize = parse_flag(&args[1..], "--event")?
                 .ok_or("Missing --event <seq>")?
@@ -126,7 +150,8 @@ fn run_cli() -> Result<(), String> {
         }
         "handoff" => {
             let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let name = parse_flag(&args[1..], "--session")?.ok_or("Missing --session <name>")?;
+            let explicit = parse_flag(&args[1..], "--session")?;
+            let name = session::resolve_session_target(&root, explicit.as_deref(), None, true)?;
             let note = parse_flag(&args[1..], "--note")?;
             let info = session::handoff_session(&root, &name, note.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
@@ -196,6 +221,14 @@ fn run_cli() -> Result<(), String> {
             }
             _ => Err("Use `source_harness worker spawn ...`, `source_harness worker rebase ...`, or `source_harness worker merge ...`.".to_owned()),
         },
+        "init" => {
+            let report = match parse_flag(&args[1..], "--root")? {
+                Some(root) => init_config_dir(&PathBuf::from(root).join(".sourceharness"))?,
+                None => init_global_config()?,
+            };
+            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -379,19 +412,393 @@ impl RunObserver for StreamingTerminalObserver {
     }
 }
 
+fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1}M", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1}K", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_age(updated_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let secs = now.saturating_sub(updated_ms) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn print_session_row(prefix: &str, s: &SessionSummary) {
+    let cur = if s.is_current { "*" } else { " " };
+    let pin = if s.pinned { "★" } else { " " };
+    let arch = if s.archived { " [archived]" } else { "" };
+    let model = s.last_model.as_deref().unwrap_or("-");
+    println!(
+        "{cur}{pin} {prefix}{:<22} {:<11} E{}·R{:<2} {:>6} {:>5}  {}{arch}  ({model})",
+        s.name,
+        s.status.as_str(),
+        s.epoch_count,
+        s.run_count,
+        format_bytes(s.disk_bytes),
+        format_age(s.updated_ms),
+        s.display_title,
+    );
+}
+
+fn run_session_subcommand(args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "Use `source_harness session <list|new|show|switch|rename|title|pin|unpin|archive|unarchive|delete|prune|export> ...`."
+                .to_owned(),
+        );
+    };
+    let rest = &args[1..];
+    let root = PathBuf::from(parse_flag(rest, "--root")?.unwrap_or_else(|| ".".to_owned()));
+    let json_out = rest.iter().any(|a| a == "--json");
+
+    match sub {
+        "list" | "ls" => {
+            let include_archived = rest.iter().any(|a| a == "--all");
+            let tree = rest.iter().any(|a| a == "--tree");
+            let sessions = session::list_sessions(&root, include_archived)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&sessions).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            if sessions.is_empty() {
+                println!("No sessions found.");
+                return Ok(());
+            }
+            if tree {
+                for row in session::order_session_tree(sessions) {
+                    let prefix = if row.depth == 0 {
+                        String::new()
+                    } else {
+                        let indent = "  ".repeat(row.depth.saturating_sub(1));
+                        let branch = if row.is_last_sibling { "└─ ⎇ " } else { "├─ ⎇ " };
+                        format!("{indent}{branch}")
+                    };
+                    print_session_row(&prefix, &row.summary);
+                }
+            } else {
+                for s in &sessions {
+                    print_session_row("", s);
+                }
+            }
+            Ok(())
+        }
+        "new" => {
+            let name = parse_flag(rest, "--name")?;
+            let prefix = parse_flag(rest, "--prefix")?;
+            if name.is_some() && prefix.is_some() {
+                return Err("Cannot specify both --name and --prefix.".to_owned());
+            }
+            let title = parse_flag(rest, "--title")?;
+            let no_switch = rest.iter().any(|a| a == "--no-switch");
+            let summary = session::create_session(
+                &root,
+                name.as_deref(),
+                prefix.as_deref(),
+                title.as_deref(),
+                !no_switch,
+            )?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Created session `{}`{}",
+                    summary.name,
+                    if no_switch { "" } else { " (active)" }
+                );
+            }
+            Ok(())
+        }
+        "show" => {
+            let pos = positional_args(rest, &["--root"]);
+            let name = session::resolve_session_target(
+                &root,
+                pos.first().map(String::as_str),
+                None,
+                true,
+            )?;
+            let detail = session::show_session(&root, &name)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            let s = &detail.summary;
+            println!("Session:  {} ({})", s.name, s.display_title);
+            println!(
+                "Status:   {}{}{}",
+                s.status.as_str(),
+                if s.is_current { " [active]" } else { "" },
+                if s.pinned { " [pinned]" } else { "" }
+            );
+            if let Some(reason) = &s.pause_reason {
+                println!("Paused:   {reason}");
+            }
+            if let Some(model) = &s.last_model {
+                println!("Model:    {model}");
+            }
+            println!(
+                "Activity: {} runs · {} epochs · {} events · {} ({} blobs / {})",
+                s.run_count,
+                s.epoch_count,
+                s.event_count,
+                format_bytes(s.disk_bytes),
+                detail.blob_count,
+                format_bytes(detail.blob_bytes),
+            );
+            if let Some(branch) = &s.branch {
+                println!(
+                    "Parent:   {} @ event #{}",
+                    branch.parent_session, branch.fork_event
+                );
+            }
+            if !s.children.is_empty() {
+                println!("Branches: {}", s.children.join(", "));
+            }
+            for ep in &detail.epochs {
+                let trig = ep.trigger.as_deref().unwrap_or("initial");
+                println!("  E{}: {}T · {}S ({trig})", ep.epoch, ep.turns, ep.steps);
+            }
+            Ok(())
+        }
+        "switch" => {
+            let pos = positional_args(rest, &["--root"]);
+            let name = pos
+                .first()
+                .ok_or("Usage: source_harness session switch <name> [--root <dir>] [--create]")?;
+            let create = rest.iter().any(|a| a == "--create");
+            session::validate_session_name(name)?;
+            let exists = session::show_session(&root, name).is_ok();
+            if !exists {
+                if create {
+                    session::create_session(&root, Some(name), None, None, true)?;
+                } else {
+                    return Err(format!(
+                        "Session `{name}` does not exist. Pass --create to create it."
+                    ));
+                }
+            } else {
+                session::write_last_session(&root, name)?;
+            }
+            println!("Active session set to `{name}`.");
+            Ok(())
+        }
+        "rename" => {
+            let pos = positional_args(rest, &["--root"]);
+            let (old, new) = match pos.as_slice() {
+                [new_name] => (
+                    session::resolve_session_target(&root, None, None, true)?,
+                    new_name.clone(),
+                ),
+                [old_name, new_name] => (old_name.clone(), new_name.clone()),
+                _ => {
+                    return Err(
+                        "Usage: source_harness session rename [<old>] <new> [--root <dir>]"
+                            .to_owned(),
+                    )
+                }
+            };
+            let summary = session::rename_session(&root, &old, &new)?;
+            println!("Renamed session `{old}` -> `{}`.", summary.name);
+            Ok(())
+        }
+        "title" => {
+            let pos = positional_args(rest, &["--root"]);
+            let (name, title) = match pos.as_slice() {
+                [t] => (
+                    session::resolve_session_target(&root, None, None, true)?,
+                    t.clone(),
+                ),
+                [n, rest_title @ ..] if !rest_title.is_empty() => {
+                    (n.clone(), rest_title.join(" "))
+                }
+                _ => {
+                    return Err(
+                        "Usage: source_harness session title [<name>] <title> [--root <dir>]"
+                            .to_owned(),
+                    )
+                }
+            };
+            let summary = session::update_session_meta(
+                &root,
+                &name,
+                MetaPatch {
+                    title: Some(Some(title)),
+                    ..Default::default()
+                },
+            )?;
+            println!(
+                "Updated title for `{}`: {}",
+                summary.name, summary.display_title
+            );
+            Ok(())
+        }
+        "pin" | "unpin" | "archive" | "unarchive" => {
+            let pos = positional_args(rest, &["--root"]);
+            let name = session::resolve_session_target(
+                &root,
+                pos.first().map(String::as_str),
+                None,
+                true,
+            )?;
+            let patch = match sub {
+                "pin" => MetaPatch {
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+                "unpin" => MetaPatch {
+                    pinned: Some(false),
+                    ..Default::default()
+                },
+                "archive" => MetaPatch {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+                _ => MetaPatch {
+                    archived: Some(false),
+                    ..Default::default()
+                },
+            };
+            let summary = session::update_session_meta(&root, &name, patch)?;
+            println!("Updated `{}` ({sub}).", summary.name);
+            Ok(())
+        }
+        "delete" | "rm" => {
+            let pos = positional_args(rest, &["--root"]);
+            let name = pos
+                .first()
+                .ok_or("Usage: source_harness session delete <name> [--root <dir>] [--force]")?;
+            let force = rest.iter().any(|a| a == "--force");
+            let report = session::delete_session(&root, name, force)?;
+            println!(
+                "Deleted session `{}` (freed {}).{}",
+                report.deleted,
+                format_bytes(report.freed_bytes),
+                report
+                    .next_session
+                    .as_deref()
+                    .map(|n| format!(" Active session: `{n}`."))
+                    .unwrap_or_default()
+            );
+            Ok(())
+        }
+        "prune" => {
+            let older_than_days = parse_flag(rest, "--days")?
+                .map(|v| v.parse::<u64>().map_err(|_| format!("Invalid --days `{v}`")))
+                .transpose()?;
+            let keep_recent = parse_flag(rest, "--keep")?
+                .map(|v| v.parse::<usize>().map_err(|_| format!("Invalid --keep `{v}`")))
+                .transpose()?;
+            let opts = PruneOptions {
+                older_than_days,
+                keep_recent,
+                empty_only: rest.iter().any(|a| a == "--empty"),
+                archived_only: rest.iter().any(|a| a == "--archived-only"),
+                gc_shared_blobs: rest.iter().any(|a| a == "--gc-blobs"),
+                dry_run: rest.iter().any(|a| a == "--dry-run"),
+            };
+            let report = session::prune_sessions(&root, opts)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                let verb = if report.dry_run { "Would prune" } else { "Pruned" };
+                println!(
+                    "{verb} {} session(s) ({}) and {} shared blob(s) ({}).",
+                    report.deleted_sessions.len(),
+                    format_bytes(report.freed_session_bytes),
+                    report.pruned_shared_blobs,
+                    format_bytes(report.freed_shared_blob_bytes),
+                );
+            }
+            Ok(())
+        }
+        "export" => {
+            let pos = positional_args(rest, &["--root", "--format", "--out"]);
+            let name = session::resolve_session_target(
+                &root,
+                pos.first().map(String::as_str),
+                None,
+                true,
+            )?;
+            let format = match parse_flag(rest, "--format")?.as_deref().unwrap_or("md") {
+                "md" | "markdown" => ExportFormat::Markdown,
+                "json" => ExportFormat::Json,
+                other => return Err(format!("Unsupported --format `{other}`. Use `md` or `json`.")),
+            };
+            let rendered = session::export_session(&root, &name, format)?;
+            if let Some(out_path) = parse_flag(rest, "--out")? {
+                std::fs::write(&out_path, rendered)
+                    .map_err(|e| format!("Failed to write `{out_path}`: {e}"))?;
+                println!("Exported session `{name}` to `{out_path}`.");
+            } else {
+                print!("{rendered}");
+            }
+            Ok(())
+        }
+        other => Err(format!("Unknown session subcommand: `{other}`")),
+    }
+}
+
 fn print_usage() {
     println!(
         "Usage:\n  \
-         source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness agent --root <dir> [--session <name> | --new [<prefix>]] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness chat --root <dir> [--session <name>] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq> | --timeline]\n  \
-         source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>\n  \
-         source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \
-         source_harness handoff --root <dir> --session <name> [--note <text>]\n  \
+         source_harness chat --root <dir> [--session <name> | --new [<prefix>]] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness serve --stdio --root <dir> [--session <name> | --new [<prefix>]] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness session <list|new|show|switch|rename|title|pin|unpin|archive|unarchive|delete|prune|export> [args...]\n  \
+         source_harness history --root <dir> [--session <name>] [--ref <result_ref> | --event <seq> | --timeline]\n  \
+         source_harness fork --root <dir> [--session <name>] --revision <workspace_revision> --to <new-directory>\n  \
+         source_harness branch --root <dir> [--from <session>] --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \
+         source_harness handoff --root <dir> [--session <name>] [--note <text>]\n  \
          source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>\n  \
          source_harness worker rebase --root <main-dir> --worker <worker-dir>\n  \
-         source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]"
+         source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]\n  \
+         source_harness init [--root <dir>]"
     );
 }

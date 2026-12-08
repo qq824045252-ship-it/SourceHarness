@@ -1,12 +1,14 @@
 //! Unified runtime limits and model configuration loaded with strict precedence:
-//! - Limits (`config.json`): CLI flags > env vars > `model.json` (window/timeout) > `<workspace>/.sourceharness/config.json` > built-in defaults.
+//! - Limits (`config.json`): CLI flags > env vars > `model.json` (window/timeout) > `<workspace>/.sourceharness/config.json` > `~/.sourceharness/config.json` > built-in defaults.
 //! - Model (`model.json`): CLI flags > env vars > `<workspace>/.sourceharness/model.json` > `~/.sourceharness/model.json` > built-in defaults.
+//! - Global config root defaults to `~/.sourceharness` (overridable via `SOURCE_HARNESS_HOME`), also hosting `skills/` and `mcp.json`.
 //!
 //! Setting `0` for `max_turns`, `max_handoffs_per_run`, `context_window` (auto-handoff),
 //! or `max_replay_turns` disables that ceiling.
 
 use crate::transport::GatewayConfig;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -118,24 +120,67 @@ impl ModelFile {
     }
 }
 
+fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid `{}`: {e}", path.display()))?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(format!("Invalid `{}`: expected a JSON object", path.display())),
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 impl RuntimeLimits {
-    /// Loads limits from `<root>/.sourceharness/config.json` (if present) without applying env vars yet.
-    fn load_file_only(root: &Path) -> Result<Self, String> {
-        let mut limits = Self::default();
-        let cfg_path = root.join(".sourceharness").join("config.json");
-        if cfg_path.is_file() {
-            let raw = fs::read_to_string(&cfg_path)
-                .map_err(|e| format!("Failed to read `{}`: {e}", cfg_path.display()))?;
-            limits = serde_json::from_str(&raw)
-                .map_err(|e| format!("Invalid `{}`: {e}", cfg_path.display()))?;
+    /// Loads limits from `~/.sourceharness/config.json` and `<root>/.sourceharness/config.json`
+    /// (workspace fields override global fields) without applying env vars yet.
+    fn load_file_only_with_global(root: &Path, global_dir: Option<&Path>) -> Result<Self, String> {
+        let mut merged = Map::new();
+        let global_cfg = global_dir.map(|d| d.join("config.json"));
+        let ws_cfg = root.join(".sourceharness").join("config.json");
+
+        if let Some(ref gpath) = global_cfg {
+            if gpath.is_file() {
+                let obj = read_json_object(gpath)?;
+                let _: Self = serde_json::from_value(Value::Object(obj.clone()))
+                    .map_err(|e| format!("Invalid `{}`: {e}", gpath.display()))?;
+                merged.extend(obj);
+            }
         }
-        Ok(limits)
+        if ws_cfg.is_file() && global_cfg.as_deref().is_none_or(|g| !same_path(g, &ws_cfg)) {
+            let obj = read_json_object(&ws_cfg)?;
+            let _: Self = serde_json::from_value(Value::Object(obj.clone()))
+                .map_err(|e| format!("Invalid `{}`: {e}", ws_cfg.display()))?;
+            merged.extend(obj);
+        }
+        if merged.is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_value(Value::Object(merged))
+            .map_err(|e| format!("Invalid merged `config.json`: {e}"))
     }
 
-    /// Loads limits from `<root>/.sourceharness/config.json` (if present) and overlays
-    /// environment variables so env vars always override the workspace file.
+    /// Loads limits from `~/.sourceharness/config.json` and `<root>/.sourceharness/config.json`
+    /// and overlays environment variables so env vars always override config files.
     pub fn load_for_workspace(root: &Path) -> Result<Self, String> {
-        let mut limits = Self::load_file_only(root)?;
+        Self::load_for_workspace_with_global(root, global_config_dir().as_deref())
+    }
+
+    fn load_for_workspace_with_global(
+        root: &Path,
+        global_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut limits = Self::load_file_only_with_global(root, global_dir)?;
         limits.apply_env();
         limits.normalize();
         Ok(limits)
@@ -220,22 +265,22 @@ pub fn load_gateway_config_with_profile(
     root: &Path,
     profile_override: Option<&str>,
 ) -> Result<GatewayConfig, String> {
-    let global_model = user_home_dir().map(|h| h.join(".sourceharness").join("model.json"));
+    let global_dir = global_config_dir();
     let env_profile = non_empty_env("SOURCE_HARNESS_MODEL_PROFILE");
     let effective_profile = profile_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or(env_profile.as_deref());
-    load_gateway_config_inner(root, global_model.as_deref(), effective_profile, true)
+    load_gateway_config_inner(root, global_dir.as_deref(), effective_profile, true)
 }
 
 fn load_gateway_config_inner(
     root: &Path,
-    global_model_path: Option<&Path>,
+    global_dir: Option<&Path>,
     profile: Option<&str>,
     apply_env_overrides: bool,
 ) -> Result<GatewayConfig, String> {
-    let mut limits = RuntimeLimits::load_file_only(root)?;
+    let mut limits = RuntimeLimits::load_file_only_with_global(root, global_dir)?;
     let mut cfg = GatewayConfig {
         base_url: "http://127.0.0.1:3425/v1".to_owned(),
         api_key: "magpie".to_owned(),
@@ -251,10 +296,11 @@ fn load_gateway_config_inner(
     };
 
     let ws_model_path = root.join(".sourceharness").join("model.json");
+    let global_model_path = global_dir.map(|d| d.join("model.json"));
     let chosen_model_path = if ws_model_path.is_file() {
         Some(ws_model_path.clone())
     } else {
-        global_model_path.filter(|p| p.is_file()).map(Path::to_path_buf)
+        global_model_path.filter(|p| p.is_file())
     };
 
     let has_env_api_key = apply_env_overrides && non_empty_env("OPENAI_API_KEY").is_some();
@@ -343,6 +389,107 @@ fn normalize_reasoning_effort(raw: &str) -> Option<String> {
     }
 }
 
+/// Returns the global SourceHarness configuration directory:
+/// `$SOURCE_HARNESS_HOME` when set, otherwise `~/.sourceharness`.
+pub fn global_config_dir() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("SOURCE_HARNESS_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(custom));
+    }
+    user_home_dir().map(|h| h.join(".sourceharness"))
+}
+
+/// Result of initializing a `.sourceharness` configuration directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InitReport {
+    pub root: PathBuf,
+    pub created: Vec<PathBuf>,
+    pub existing: Vec<PathBuf>,
+}
+
+/// Non-destructively initializes `~/.sourceharness` (or `$SOURCE_HARNESS_HOME`)
+/// with `config.json`, `model.json`, `mcp.json`, and `skills/`.
+pub fn init_global_config() -> Result<InitReport, String> {
+    let dir = global_config_dir()
+        .ok_or_else(|| "Unable to resolve user home directory (`HOME` / `USERPROFILE`).".to_owned())?;
+    init_config_dir(&dir)
+}
+
+/// Non-destructively initializes a `.sourceharness` directory with default
+/// `config.json`, `model.json`, `mcp.json`, and `skills/` without overwriting existing files.
+pub fn init_config_dir(dir: &Path) -> Result<InitReport, String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create `{}`: {e}", dir.display()))?;
+    let mut created = Vec::new();
+    let mut existing = Vec::new();
+
+    let skills_dir = dir.join("skills");
+    if skills_dir.exists() {
+        existing.push(skills_dir);
+    } else {
+        fs::create_dir_all(&skills_dir)
+            .map_err(|e| format!("Failed to create `{}`: {e}", skills_dir.display()))?;
+        created.push(skills_dir);
+    }
+
+    let config_path = dir.join("config.json");
+    let default_config = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&RuntimeLimits::default()).map_err(|e| e.to_string())?
+    );
+    write_if_missing(&config_path, &default_config, &mut created, &mut existing)?;
+
+    let model_path = dir.join("model.json");
+    let mut models = BTreeMap::new();
+    models.insert(
+        "default".to_owned(),
+        ModelEntry {
+            base_url: Some("http://127.0.0.1:3425/v1".to_owned()),
+            api_key: Some("magpie".to_owned()),
+            api_key_env: None,
+            model: Some("openkodo/deepseek-v4.1-flash-1017".to_owned()),
+            reasoning_effort: Some("low".to_owned()),
+            context_window: Some(128_000),
+            timeout_secs: Some(120),
+        },
+    );
+    let default_model = ModelFile {
+        default: Some("default".to_owned()),
+        models,
+        single: ModelEntry::default(),
+    };
+    let model_json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&default_model).map_err(|e| e.to_string())?
+    );
+    write_if_missing(&model_path, &model_json, &mut created, &mut existing)?;
+
+    let mcp_path = dir.join("mcp.json");
+    let default_mcp = "{\n  \"mcpServers\": {}\n}\n";
+    write_if_missing(&mcp_path, default_mcp, &mut created, &mut existing)?;
+
+    Ok(InitReport {
+        root: dir.to_path_buf(),
+        created,
+        existing,
+    })
+}
+
+fn write_if_missing(
+    path: &Path,
+    content: &str,
+    created: &mut Vec<PathBuf>,
+    existing: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if path.exists() {
+        existing.push(path.to_path_buf());
+        return Ok(());
+    }
+    fs::write(path, content)
+        .map_err(|e| format!("Failed to write `{}`: {e}", path.display()))?;
+    created.push(path.to_path_buf());
+    Ok(())
+}
+
 fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -386,7 +533,7 @@ mod tests {
         )
         .unwrap();
 
-        let limits = RuntimeLimits::load_for_workspace(dir.path()).unwrap();
+        let limits = RuntimeLimits::load_for_workspace_with_global(dir.path(), None).unwrap();
         assert_eq!(limits.max_turns, 0);
         assert_eq!(limits.max_handoffs_per_run, 0);
         assert_eq!(limits.context_window, 256_000);
@@ -401,12 +548,65 @@ mod tests {
     }
 
     #[test]
+    fn merges_global_and_workspace_config_json_field_by_field() {
+        let global_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            global_dir.path().join("config.json"),
+            r#"{"max_turns": 0, "timeout_secs": 300, "context_window": 512000, "max_replay_turns": 150}"#,
+        )
+        .unwrap();
+
+        let ws = tempfile::tempdir().unwrap();
+        let ws_cfg = ws.path().join(".sourceharness");
+        fs::create_dir_all(&ws_cfg).unwrap();
+        fs::write(
+            ws_cfg.join("config.json"),
+            r#"{"context_window": 200000}"#,
+        )
+        .unwrap();
+
+        let limits =
+            RuntimeLimits::load_for_workspace_with_global(ws.path(), Some(global_dir.path()))
+                .unwrap();
+        // Workspace overrides context_window, while global settings survive for other fields.
+        assert_eq!(limits.context_window, 200_000);
+        assert_eq!(limits.max_turns, 0);
+        assert_eq!(limits.timeout_secs, 300);
+        assert_eq!(limits.max_replay_turns, 150);
+        // Unspecified in both keeps built-in default.
+        assert_eq!(limits.handoff_soft_pct, 65);
+    }
+
+    #[test]
+    fn init_config_dir_creates_layout_without_overwriting_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".sourceharness");
+        let first = init_config_dir(&root).unwrap();
+        assert_eq!(first.created.len(), 4);
+        assert!(first.existing.is_empty());
+        assert!(root.join("skills").is_dir());
+        assert!(root.join("config.json").is_file());
+        assert!(root.join("model.json").is_file());
+        assert!(root.join("mcp.json").is_file());
+
+        // Customize config.json and ensure a second init preserves it.
+        fs::write(root.join("config.json"), r#"{"max_turns": 77}"#).unwrap();
+        let second = init_config_dir(&root).unwrap();
+        assert!(second.created.is_empty());
+        assert_eq!(second.existing.len(), 4);
+        assert_eq!(
+            fs::read_to_string(root.join("config.json")).unwrap(),
+            r#"{"max_turns": 77}"#
+        );
+    }
+
+    #[test]
     fn rejects_invalid_config_json_with_clear_error() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_dir = dir.path().join(".sourceharness");
         fs::create_dir_all(&cfg_dir).unwrap();
         fs::write(cfg_dir.join("config.json"), "{not-valid-json").unwrap();
-        let err = RuntimeLimits::load_for_workspace(dir.path()).unwrap_err();
+        let err = RuntimeLimits::load_for_workspace_with_global(dir.path(), None).unwrap_err();
         assert!(err.contains("Invalid"), "{err}");
     }
 
@@ -473,14 +673,19 @@ mod tests {
         .unwrap();
 
         // Falls back to global model.json default profile.
-        let cfg = load_gateway_config_inner(ws.path(), Some(&global_model), None, false).unwrap();
+        let cfg =
+            load_gateway_config_inner(ws.path(), Some(global_dir.path()), None, false).unwrap();
         assert_eq!(cfg.api_key, "global-key");
         assert_eq!(cfg.model, "openkodo/deepseek-v4.1-flash-1017");
 
         // Selects named profile "local" and maps reasoning_effort "none" -> None.
-        let local =
-            load_gateway_config_inner(ws.path(), Some(&global_model), Some("local"), false)
-                .unwrap();
+        let local = load_gateway_config_inner(
+            ws.path(),
+            Some(global_dir.path()),
+            Some("local"),
+            false,
+        )
+        .unwrap();
         assert_eq!(local.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(local.model, "qwen2.5-coder:32b");
         assert_eq!(local.reasoning_effort, None);
@@ -488,8 +693,13 @@ mod tests {
         assert_eq!(local.timeout_secs, 300);
 
         // Unknown profile produces a clear error listing available profiles.
-        let err = load_gateway_config_inner(ws.path(), Some(&global_model), Some("missing"), false)
-            .unwrap_err();
+        let err = load_gateway_config_inner(
+            ws.path(),
+            Some(global_dir.path()),
+            Some("missing"),
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("missing") && err.contains("deepseek") && err.contains("local"), "{err}");
 
         // Workspace model.json takes precedence over global model.json.
@@ -501,7 +711,7 @@ mod tests {
         )
         .unwrap();
         let overridden =
-            load_gateway_config_inner(ws.path(), Some(&global_model), None, false).unwrap();
+            load_gateway_config_inner(ws.path(), Some(global_dir.path()), None, false).unwrap();
         assert_eq!(overridden.model, "ws-override-model");
         assert_eq!(overridden.api_key, "ws-key");
     }

@@ -8,6 +8,7 @@ mod ignore;
 mod inbox;
 mod journal;
 mod lock;
+mod manage;
 mod merge;
 #[cfg(any(windows, test))]
 mod mini_shell;
@@ -24,6 +25,15 @@ mod validation;
 pub use branch::{branch_session, read_branch_info, BranchInfo};
 pub use events_out::{EventSink, JsonlObserver};
 pub use handoff::{handoff_session, HandoffInfo};
+pub use manage::{
+    child_branches_by_event, clear_last_session, create_session, delete_session, export_session,
+    generate_branch_name, generate_session_name, list_sessions, order_session_tree,
+    probe_session_locked, prune_sessions, read_last_session, read_meta_file, rename_session,
+    resolve_session_target, show_session, update_session_meta, validate_session_name,
+    write_last_session, CachedJournalSummary, DeleteReport, EpochBreakdown, ExportFormat,
+    MetaPatch, PruneOptions, PruneReport, SessionDetail, SessionMetaFile, SessionStatus,
+    SessionSummary, SessionTreeRow,
+};
 pub use orchestrate::{orchestrate, OrchestratePlan, OrchestrateReport, WorkerOutcome, WorkerTask};
 pub use serve::{project_timeline_on_disk, serve_stdio, spawn_in_process, InProcessHandle};
 pub use inbox::InputInbox;
@@ -32,6 +42,8 @@ pub use validation::Commands;
 
 use crate::budget::{json_byte_len, truncate_utf8_bytes};
 use crate::config::RuntimeLimits;
+use crate::mcp::McpManager;
+use crate::skills::SkillRegistry;
 use crate::transport::sse::ParsedResponse;
 use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, RunObserver, ToolCallTrace, TransportError, TurnMetrics};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
@@ -53,6 +65,8 @@ pub struct Session {
     inbox: InputInbox,
     options: Options,
     limits: RuntimeLimits,
+    skills: SkillRegistry,
+    mcp: McpManager,
     cancel: Arc<AtomicBool>,
     _workspace_lock: File,
 }
@@ -121,9 +135,7 @@ pub struct SteeringInput { pub text: String, pub received_ms: u64 }
 enum Start<'a> { Prompt(&'a str), InboxPrompt(usize), Resume, Continue(Option<&'a str>) }
 
 fn session_path(root: &Path, name: &str) -> Result<PathBuf, String> {
-    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
-        return Err("Session name must contain 1–64 letters, digits, underscores, or hyphens.".to_owned());
-    }
+    manage::validate_session_name(name)?;
     Ok(root.join(".sourceharness").join("sessions").join(name))
 }
 
@@ -149,11 +161,30 @@ impl Session {
         let lock = lock::acquire(&ctx.root().join(".sourceharness/workspace.lock"), lock::SESSION_WAIT)
             .map_err(|e| format!("Workspace already has an open SourceHarness session: {}", e.describe()))?;
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
-        let mut session = Self { ctx, journal, inbox, options, limits, cancel: Arc::new(AtomicBool::new(false)), _workspace_lock: lock };
+        let skills = SkillRegistry::load_for_workspace(ctx.root());
+        let mcp = McpManager::connect_for_workspace(ctx.root())?;
+        let mut session = Self { ctx, journal, inbox, options, limits, skills, mcp, cancel: Arc::new(AtomicBool::new(false)), _workspace_lock: lock };
         tools::resume_changesets(&session.ctx, &mut session.journal)?;
         let cp = session.checkpoint()?;
         if cp.run > 0 && cp.final_text.is_none() { session.inbox.lock()?.active_run = Some(cp.run); }
         Ok(session)
+    }
+
+    pub fn skills(&self) -> &SkillRegistry { &self.skills }
+
+    pub fn mcp(&self) -> &McpManager { &self.mcp }
+
+    pub(super) fn tool_definitions(&self) -> Vec<Value> {
+        let mut defs = compact::definitions(!self.options.commands.0.is_empty());
+        if !self.skills.is_empty() {
+            defs.push(SkillRegistry::tool_definition());
+        }
+        defs.extend(self.mcp.tool_definitions());
+        defs
+    }
+
+    pub(super) fn instructions(&self) -> String {
+        self.skills.format_instructions(compact::INSTRUCTIONS)
     }
 
     pub fn is_pending(&self) -> Result<bool, String> {
@@ -209,7 +240,8 @@ impl Session {
         poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
     ) -> Result<String, String> {
         self.cancel.store(false, Ordering::Relaxed);
-        let definitions = compact::definitions(!self.options.commands.0.is_empty());
+        let definitions = self.tool_definitions();
+        let instructions = self.instructions();
         let mut profile = json!({
             "model": client.config().model, "effort": client.config().reasoning_effort,
             "gateway": client.config().base_url,
@@ -220,6 +252,7 @@ impl Session {
         });
         let validation_inputs = self.options.commands.input_revision_profile();
         if !validation_inputs.is_empty() { profile["validation_inputs"] = json!(validation_inputs); }
+        if !self.skills.is_empty() { profile["skills_revision"] = json!(self.skills.revision()); }
 
         let mut cp = self.checkpoint()?;
         let continuation = match start {
@@ -327,7 +360,7 @@ impl Session {
             let round = cp.round + 1;
             let turn_start = Instant::now();
             observer.on_turn_start(round);
-            let body = client.request_body(&cp.input, Some(compact::INSTRUCTIONS), &definitions);
+            let body = client.request_body(&cp.input, Some(&instructions), &definitions);
             let exchange = self.request(client, &cp, &body, observer);
             if exchange.is_err() { self.collect_steering(&mut cp, poll_steering)?; }
             let (request, response, elapsed_ms) = exchange?;
@@ -693,9 +726,77 @@ impl Session {
             ("rollback", Ok(args)) => rollback::run(&self.ctx, &mut self.journal, run, &call.operation, args)?,
             ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
             ("validate", Ok(args)) => compact::validate(&self.ctx, &mut self.journal, run, &call.operation, &self.options.commands, args)?,
+            ("skill", Ok(args)) if !self.skills.is_empty() => self.execute_skill(run, &call.operation, args)?,
+            (name, Ok(args)) if self.mcp.has_tool(name) => self.execute_mcp(run, &call.operation, name, args)?,
             _ => json!({"status":"error","code":"UNKNOWN_TOOL","reason":"Use an available tool."}),
         };
         self.record_tool_result(run, round, call, attempt, action_args, result, started.elapsed().as_millis(), observer)
+    }
+
+    fn fold_text_output(&mut self, run: usize, source: Value, text: String) -> Result<Value, String> {
+        const INLINE_LIMIT: usize = 6144;
+        let total_bytes = text.len();
+        let total_lines = text.lines().count();
+        if total_bytes > INLINE_LIMIT {
+            let artifact = self.journal.artifact(run, source.clone(), text.as_bytes())?;
+            let (preview, _) = truncate_utf8_bytes(&text, INLINE_LIMIT);
+            Ok(json!({
+                "status": "ok",
+                "source": source,
+                "content": preview,
+                "delivery": "folded",
+                "result_ref": artifact.result_ref,
+                "total_bytes": total_bytes,
+                "total_lines": total_lines
+            }))
+        } else {
+            Ok(json!({
+                "status": "ok",
+                "source": source,
+                "content": text,
+                "delivery": "inline",
+                "total_bytes": total_bytes,
+                "total_lines": total_lines
+            }))
+        }
+    }
+
+    fn execute_skill(&mut self, run: usize, operation: &str, args: &Value) -> Result<Value, String> {
+        match self.skills.read_skill(args, self.limits.max_file_bytes) {
+            Ok(read) => {
+                let text = format!(
+                    "# Skill: {} ({})\nSkill dir: {}\n\n{}",
+                    read.skill, read.relative_path, read.skill_dir, read.content
+                );
+                let source = json!({
+                    "kind": "skill",
+                    "skill": read.skill,
+                    "path": read.relative_path,
+                    "operation": operation
+                });
+                self.fold_text_output(run, source, text)
+            }
+            Err(err_val) => Ok(err_val),
+        }
+    }
+
+    fn execute_mcp(&mut self, run: usize, operation: &str, name: &str, args: &Value) -> Result<Value, String> {
+        match self.mcp.call_tool(name, args) {
+            Ok(out) if !out.is_error => {
+                let source = json!({"kind": "mcp", "tool": name, "operation": operation});
+                self.fold_text_output(run, source, out.content)
+            }
+            Ok(out) => Ok(json!({
+                "status": "error",
+                "code": "MCP_TOOL_ERROR",
+                "reason": out.content
+            })),
+            Err(err) => Ok(json!({
+                "status": "error",
+                "code": "MCP_ERROR",
+                "reason": err
+            })),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
