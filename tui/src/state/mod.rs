@@ -1,3 +1,4 @@
+mod conversation;
 mod format;
 mod input;
 mod timeline;
@@ -234,14 +235,14 @@ impl AppState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSelection {
-    /// Coordinates relative to `convo_area` as `(col, row)`.
-    pub anchor: (u16, u16),
-    pub cursor: (u16, u16),
+    /// Document-space coordinates as `(display_col, visual_line_idx)`.
+    pub anchor: (u16, usize),
+    pub cursor: (u16, usize),
     pub dragging: bool,
 }
 
 impl TextSelection {
-    pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+    pub fn normalized(&self) -> ((u16, usize), (u16, usize)) {
         if (self.anchor.1, self.anchor.0) <= (self.cursor.1, self.cursor.0) {
             (self.anchor, self.cursor)
         } else {
@@ -336,7 +337,12 @@ pub struct AppState {
     pub sidebar_pane_area: PaneRect,
     pub sidebar_area: PaneRect,
     pub convo_hits: Vec<Option<HitTarget>>,
-    pub convo_visible_lines: Vec<String>,
+    /// Plain text of every wrapped conversation line, used to copy across screenfuls.
+    pub convo_lines: Vec<String>,
+    /// Absolute visual-line index of the first line in the current viewport.
+    pub convo_scroll_start: usize,
+    /// Largest scroll offset from the bottom the current conversation allows.
+    pub convo_max_scroll: usize,
     pub sidebar_hits: Vec<Option<HitTarget>>,
     pub timeline_scroll_from_bottom: u16,
     pub timeline_max_scroll: u16,
@@ -402,7 +408,9 @@ impl AppState {
             sidebar_pane_area: PaneRect::default(),
             sidebar_area: PaneRect::default(),
             convo_hits: Vec::new(),
-            convo_visible_lines: Vec::new(),
+            convo_lines: Vec::new(),
+            convo_scroll_start: 0,
+            convo_max_scroll: 0,
             sidebar_hits: Vec::new(),
             timeline_scroll_from_bottom: 0,
             timeline_max_scroll: 0,
@@ -441,6 +449,9 @@ impl AppState {
         self.running_tool_label.clear();
         self.running_tool_progress = None;
         self.scroll_from_bottom = 0;
+        self.convo_lines.clear();
+        self.convo_scroll_start = 0;
+        self.convo_max_scroll = 0;
         self.selected_timeline_idx = 0;
         self.timeline_scroll_from_bottom = 0;
         self.timeline_follow_selection = false;
@@ -614,6 +625,9 @@ impl AppState {
     }
 
     pub fn toggle_latest_tool_group(&mut self) {
+        // Expanding or collapsing reflows the visual lines, so any absolute-index
+        // selection would point at the wrong rows afterwards.
+        self.selection = None;
         if let Some(ConversationEntry::ToolGroup { expanded, .. }) = self
             .entries
             .iter_mut()
@@ -625,6 +639,7 @@ impl AppState {
     }
 
     pub fn toggle_tool_group_at(&mut self, entry_idx: usize) {
+        self.selection = None;
         if let Some(ConversationEntry::ToolGroup { expanded, .. }) = self.entries.get_mut(entry_idx)
         {
             *expanded = !*expanded;
@@ -632,6 +647,7 @@ impl AppState {
     }
 
     pub fn toggle_latest_thinking(&mut self) {
+        self.selection = None;
         if let Some(ConversationEntry::Thinking { collapsed, .. }) = self
             .entries
             .iter_mut()
@@ -643,6 +659,7 @@ impl AppState {
     }
 
     pub fn toggle_thinking_at(&mut self, entry_idx: usize) {
+        self.selection = None;
         if let Some(ConversationEntry::Thinking { collapsed, .. }) = self.entries.get_mut(entry_idx)
         {
             *collapsed = !*collapsed;
@@ -652,6 +669,7 @@ impl AppState {
     /// Selects and toggles detail expansion on a specific tool inside a specific tool group,
     /// returning `Some(result_ref)` if an on-demand `inspect` request should be sent.
     pub fn toggle_tool_detail_at(&mut self, entry_idx: usize, tool_idx: usize) -> Option<String> {
+        self.selection = None;
         let ConversationEntry::ToolGroup {
             tools,
             expanded,
@@ -702,20 +720,16 @@ impl AppState {
     /// Extracts plain text covered by the active conversation selection using display columns.
     pub fn extract_selection_text(&self) -> Option<String> {
         let sel = self.selection?;
-        if sel.is_empty() || self.convo_visible_lines.is_empty() {
+        if sel.is_empty() || self.convo_lines.is_empty() {
             return None;
         }
         let ((c0, r0), (c1, r1)) = sel.normalized();
-        let last_row = self.convo_visible_lines.len().saturating_sub(1);
-        let start_row = (r0 as usize).min(last_row);
-        let mut end_row = (r1 as usize).min(last_row);
+        let last_row = self.convo_lines.len().saturating_sub(1);
+        let start_row = r0.min(last_row);
+        let mut end_row = r1.min(last_row);
         // Columns are exclusive; a release below the last rendered row covers that row whole,
         // instead of cutting it at a column that belongs to some other row.
-        let end_col = if (r1 as usize) > last_row {
-            usize::MAX
-        } else {
-            c1 as usize
-        };
+        let end_col = if r1 > last_row { usize::MAX } else { c1 as usize };
         // Releasing at column 0 of the next row selects up to the end of the previous one;
         // dropping that empty trailing slice keeps a stray newline out of the copied text.
         let mut end_row_is_full = false;
@@ -725,7 +739,7 @@ impl AppState {
         }
         let mut out_lines = Vec::with_capacity(end_row - start_row + 1);
         let selected = self
-            .convo_visible_lines
+            .convo_lines
             .iter()
             .enumerate()
             .take(end_row + 1)
@@ -750,6 +764,7 @@ impl AppState {
     /// Toggles detail expansion on the selected tool of the latest expanded tool group,
     /// returning `Some(result_ref)` if an on-demand `inspect` request should be sent.
     pub fn toggle_selected_tool_detail(&mut self) -> Option<String> {
+        self.selection = None;
         let group = self
             .entries
             .iter_mut()

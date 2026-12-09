@@ -235,18 +235,28 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     let start = max_scroll.saturating_sub(offset_from_bottom);
     let end = (start + visible_height).min(total_lines);
 
+    // A width change rewraps every line, so absolute visual indices shift and the
+    // highlight would land on unrelated rows.
+    if state.convo_area.width != 0 && state.convo_area.width != chunks[0].width {
+        state.selection = None;
+    }
+    state.convo_max_scroll = max_scroll;
+    state.convo_scroll_start = start;
     state.convo_area = to_pane_rect(chunks[0]);
     state.convo_hits.clear();
-    state.convo_visible_lines.clear();
+    state.convo_lines.clear();
+    state.convo_lines.reserve(total_lines);
+    for (line, _) in &visual_tagged {
+        state.convo_lines.push(line_plain_text(line));
+    }
     let mut page: Vec<Line<'static>> = Vec::with_capacity(end - start);
     for (line, hit) in &visual_tagged[start..end] {
         state.convo_hits.push(*hit);
-        state.convo_visible_lines.push(line_plain_text(line));
         page.push(line.clone());
     }
     if let Some(sel) = state.selection {
         if !sel.is_empty() {
-            apply_selection_highlight(&mut page, sel);
+            apply_selection_highlight(&mut page, sel, start);
         }
     }
 

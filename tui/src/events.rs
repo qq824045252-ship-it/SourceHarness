@@ -78,11 +78,11 @@ pub(crate) fn handle_key(
         return KeyOutcome::Continue;
     }
     if key.code == KeyCode::PageUp {
-        state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(10);
+        state.scroll_convo(10);
         return KeyOutcome::Continue;
     }
     if key.code == KeyCode::PageDown {
-        state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(10);
+        state.scroll_convo(-10);
         return KeyOutcome::Continue;
     }
     if key.code == KeyCode::Tab && !ctrl && !alt {
@@ -348,16 +348,29 @@ pub(crate) fn handle_mouse(
             PointerPane::Sidebar => state.scroll_timeline(3),
             PointerPane::Input => state.scroll_input(-2),
             _ => {
-                state.selection = None;
-                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+                state.scroll_convo(3);
+                // A held drag keeps extending the selection into the newly revealed rows.
+                if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
+                    if let Some(sel) = &mut state.selection {
+                        if sel.dragging {
+                            sel.cursor = pos;
+                        }
+                    }
+                }
             }
         },
         MouseEventKind::ScrollDown => match state.pointer_pane(m.column, m.row) {
             PointerPane::Sidebar => state.scroll_timeline(-3),
             PointerPane::Input => state.scroll_input(2),
             _ => {
-                state.selection = None;
-                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+                state.scroll_convo(-3);
+                if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
+                    if let Some(sel) = &mut state.selection {
+                        if sel.dragging {
+                            sel.cursor = pos;
+                        }
+                    }
+                }
             }
         },
         MouseEventKind::Down(MouseButton::Left) => {
@@ -395,12 +408,13 @@ pub(crate) fn handle_mouse(
                 PointerPane::Conversation => {
                     state.focus = FocusPane::Input;
                     state.pending_rollback = None;
-                    let rel = (m.column - state.convo_area.x, m.row - state.convo_area.y);
-                    state.selection = Some(TextSelection {
-                        anchor: rel,
-                        cursor: rel,
-                        dragging: true,
-                    });
+                    if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
+                        state.selection = Some(TextSelection {
+                            anchor: pos,
+                            cursor: pos,
+                            dragging: true,
+                        });
+                    }
                 }
                 PointerPane::Input => {
                     state.selection = None;
@@ -429,17 +443,21 @@ pub(crate) fn handle_mouse(
                 state.cursor_byte = state.input_byte_at(m.column, m.row);
                 return;
             }
-            if let Some(sel) = &mut state.selection {
-                if sel.dragging && state.convo_area.width > 0 && state.convo_area.height > 0 {
-                    let clamped_col = m.column.clamp(
-                        state.convo_area.x,
-                        state.convo_area.x.saturating_add(state.convo_area.width),
-                    ) - state.convo_area.x;
-                    let clamped_row = m.row.clamp(
-                        state.convo_area.y,
-                        state.convo_area.y.saturating_add(state.convo_area.height.saturating_sub(1)),
-                    ) - state.convo_area.y;
-                    sel.cursor = (clamped_col, clamped_row);
+            if state.selection.is_some_and(|s| s.dragging)
+                && state.convo_area.width > 0
+                && state.convo_area.height > 0
+            {
+                // Dragging past the top or bottom edge auto-scrolls, so a plain drag
+                // without the wheel can select across screenfuls.
+                if m.row < state.convo_area.y {
+                    state.scroll_convo(1);
+                } else if m.row >= state.convo_area.y.saturating_add(state.convo_area.height) {
+                    state.scroll_convo(-1);
+                }
+                if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
+                    if let Some(sel) = &mut state.selection {
+                        sel.cursor = pos;
+                    }
                 }
             }
         }
@@ -460,7 +478,8 @@ pub(crate) fn handle_mouse(
             sel.dragging = false;
             if sel.is_empty() {
                 state.selection = None;
-                let rel_row = sel.anchor.1 as usize;
+                // Hit maps cover the viewport only, so the document row has to be mapped back.
+                let rel_row = sel.anchor.1.saturating_sub(state.convo_scroll_start);
                 match state.convo_hits.get(rel_row).copied().flatten() {
                     Some(HitTarget::ThinkingHeader(entry_idx)) => {
                         state.toggle_thinking_at(entry_idx);

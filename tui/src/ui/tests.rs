@@ -278,10 +278,10 @@ fn mouse_hit_maps_cover_tool_groups_timeline_nodes_and_selection_copy() {
 
     // Selection over a rendered conversation line must extract exact text.
     let answer_row = state
-        .convo_visible_lines
+        .convo_lines
         .iter()
         .position(|l| l.contains("Answer with"))
-        .expect("answer row visible") as u16;
+        .expect("answer row visible");
     state.selection = Some(TextSelection {
         anchor: (1, answer_row),
         cursor: (12, answer_row),
@@ -300,7 +300,7 @@ fn cjk_cursor_uses_display_width() {
 #[test]
 fn selection_ending_at_the_next_rows_start_drops_the_empty_tail() {
     let mut state = sample_state();
-    state.convo_visible_lines = vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()];
+    state.convo_lines = vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()];
 
     // Released at column 0 of the row after the selection: no trailing newline.
     state.selection = Some(TextSelection {
@@ -437,4 +437,47 @@ fn renders_session_picker_modal_and_top_bar_session_pill() {
     };
     let confirm_screen = render_at(120, 36, &mut state);
     assert!(confirm_screen.contains("Delete `main`?"));
+}
+
+#[test]
+fn selection_persists_across_scroll_and_extracts_offscreen_lines() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    state.entries.push(ConversationEntry::Assistant {
+        text: (1..=40)
+            .map(|i| format!("line-{i:02} payload"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        streaming: false,
+    });
+    let _ = render_at(100, 20, &mut state);
+    assert!(state.convo_max_scroll > 5, "fixture must overflow the viewport");
+
+    let bottom_row = state.convo_lines.len() - 1;
+    state.selection = Some(TextSelection {
+        anchor: (20, bottom_row),
+        cursor: (20, bottom_row),
+        dragging: true,
+    });
+
+    // Scroll up while dragging: the anchor row leaves the viewport, the cursor follows the pointer.
+    state.scroll_convo(12);
+    let top_in_view = state.convo_scroll_start;
+    if let Some(sel) = &mut state.selection {
+        sel.cursor = (0, top_in_view);
+        sel.dragging = false;
+    }
+
+    let _ = render_at(100, 20, &mut state);
+    assert!(state.selection.is_some(), "scrolling must not clear the selection");
+    let copied = state.extract_selection_text().expect("cross-page text");
+    assert!(
+        copied.contains("line-40 payload"),
+        "must include the off-screen anchor row"
+    );
+    assert!(
+        copied.lines().count() > state.convo_area.height as usize,
+        "selection must span more lines than a single viewport"
+    );
 }

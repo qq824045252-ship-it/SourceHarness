@@ -217,3 +217,26 @@ fn timeline_snapshot_hydrates_child_branches() {
     assert_eq!(state.branch_name_at(0, 0).as_deref(), Some("exp-from-1"));
     assert_eq!(state.branch_name_at(0, 1).as_deref(), Some("exp-from-1-2"));
 }
+
+#[test]
+fn scroll_convo_clamps_to_the_measured_max_and_keeps_viewport_start_in_sync() {
+    let mut state = AppState::new();
+    state.convo_max_scroll = 20;
+
+    state.scroll_convo(10);
+    assert_eq!(state.scroll_from_bottom, 10);
+    assert_eq!(state.convo_scroll_start, 10);
+
+    // Overshooting the head must not bank an invisible backlog: one tick back moves one line.
+    state.scroll_convo(100);
+    assert_eq!(state.scroll_from_bottom, 20);
+    assert_eq!(state.convo_scroll_start, 0);
+    state.scroll_convo(-1);
+    assert_eq!(state.scroll_from_bottom, 19);
+    assert_eq!(state.convo_scroll_start, 1);
+
+    // Past the tail stays pinned at the tail.
+    state.scroll_convo(-100);
+    assert_eq!(state.scroll_from_bottom, 0);
+    assert_eq!(state.convo_scroll_start, 20);
+}

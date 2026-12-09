@@ -163,19 +163,29 @@ pub(super) fn line_plain_text(line: &Line<'_>) -> String {
     out
 }
 
-pub(super) fn apply_selection_highlight(page: &mut [Line<'static>], sel: TextSelection) {
+/// Projects a document-space selection onto the visible page that starts at `view_start`.
+/// Rows outside the viewport are simply skipped, so the selection survives scrolling.
+pub(super) fn apply_selection_highlight(
+    page: &mut [Line<'static>],
+    sel: TextSelection,
+    view_start: usize,
+) {
     if page.is_empty() {
         return;
     }
     let ((c0, r0), (c1, r1)) = sel.normalized();
-    let last_row = page.len().saturating_sub(1);
-    let start_row = (r0 as usize).min(last_row);
-    let end_row = (r1 as usize).min(last_row);
+    let view_end = view_start + page.len() - 1;
+    if r1 < view_start || r0 > view_end {
+        return;
+    }
+    let first_doc = r0.max(view_start);
+    let last_doc = r1.min(view_end);
     let sel_style = Style::default().bg(BG_SELECT).fg(FG_SELECT);
 
-    for (row_idx, line) in page.iter_mut().enumerate().take(end_row + 1).skip(start_row) {
-        let col_start = if row_idx == start_row { c0 as usize } else { 0 };
-        let col_end = if row_idx == end_row { c1 as usize } else { usize::MAX };
+    for doc_row in first_doc..=last_doc {
+        let line = &mut page[doc_row - view_start];
+        let col_start = if doc_row == r0 { c0 as usize } else { 0 };
+        let col_end = if doc_row == r1 { c1 as usize } else { usize::MAX };
         if col_start >= col_end {
             continue;
         }
