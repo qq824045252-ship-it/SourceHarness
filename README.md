@@ -7,7 +7,7 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
 - **Compact Tool Kernel (`src/session/`)**:
   - `read`: Read numbered UTF-8 text (6 KiB pages with line/byte/EOL/`rN` ref headers), list directories (`path="."`), search text/regex (`pattern`, `regex=true`) across files/directories/`result_ref`, batch up to 8 live files (`paths`), page stored outputs (`result_ref`, `start_line`/`end_line`/`line_count`/`start_byte`/`end_byte`), or inspect the causal session timeline (`history=true`, or `history=true` + `path` incl. run-start snapshots), automatically folding large responses over 8 KiB via `src/budget.rs`.
   - `edit` & `write`: Workspace-contained mutations supporting single-file edits and atomic multi-file changesets (`files=[{path, changes|content}]` with all-or-nothing preflight), implicit optimistic revision locking (`observed_revision`), auto-CRLF preservation, trailing-newline drop warnings, `REVISION_CONFLICT` unified diffs (`diffy`), `TEXT_NOT_FOUND` anchor diagnostics, and `NO_OP_EDIT` protection.
-  - `exec`: Cross-platform shell execution in the workspace (`/bin/sh -c` on Unix, `cmd.exe /D /S /C` on Windows) with 32 KiB command limit, optional `stdin` up to 64 KiB (avoiding temporary helper scripts), 1–300s timeout (default 60s) with full process-tree cleanup on timeout, 512 KiB stream capture, >2 KiB output folding, and `before_workspace_revision`/`workspace_revision` tracking.
+  - `exec`: Cross-platform shell execution in the workspace (`/bin/sh -c` on Unix, built-in `mini_shell` -> Git Bash -> `cmd.exe` on Windows) with 32 KiB command limit, optional `stdin` up to 64 KiB (avoiding temporary helper scripts), configurable timeout (default 60s, max 300s) with full process-tree cleanup on timeout, 512 KiB stream capture, >2 KiB output folding, and `before_workspace_revision`/`workspace_revision` tracking.
   - `validate`: Runs external configured checkers (`--checks <file>`) against captured workspace snapshots with process-group cleanup on timeout and intra-turn parallel execution (`std::thread::scope`) while preserving deterministic call-order journaling.
   - `rollback`: Reverts files touched by `edit`, `write`, or `exec` back to the latest passing `validate` snapshot, run start, or any state event (`user`, `edit_receipt`, `changeset_receipt`, `exec_receipt`, `validation_receipt`, `rollback_receipt`) via `to_event`, with optional `paths` scoping and `dry_run=true` diff preview.
 - **Timeline Branching & Multi-Worker Merge Gate (`branch.rs`, `merge.rs`)**:
@@ -89,13 +89,12 @@ while a local toolchain still passes.
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 python -B scripts/eval_tool_event_tree.py --exe <source_harness_exe> --out <dir> --workers 4
-python -B scripts/check_kernel_budget.py --verbose          # AGENTS.md rule 7
-cd scripts; python -B -m unittest discover -p "test_*.py"   # script unit tests
+python -B scripts/check_kernel_budget.py --verbose
+python -B scripts/check_repo_invariants.py
+cd scripts; python -B -m unittest discover -p "test_*.py"
 ```
 
-A third CI job greps the tree for the daemon/socket/tray constructs banned by
-AGENTS.md rule 6. `cargo fmt --check` is intentionally not a gate; see the comment
-in the workflow.
+`scripts/check_repo_invariants.py` enforces no OS-specific sandboxes, no dual-profile mode flags, permissive model-facing tool inputs, and single-process/no-daemon invariants locally and in CI. `cargo fmt --check` is intentionally not a gate; see the comment in the workflow.
 
 ### Concurrency
 

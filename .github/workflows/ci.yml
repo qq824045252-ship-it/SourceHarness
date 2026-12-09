@@ -113,7 +113,7 @@ jobs:
 
   # Fast, platform-independent gates that do not need a full build.
   lint-scripts:
-    name: python unit tests + kernel budget
+    name: python unit tests + kernel budget + repo invariants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -127,46 +127,11 @@ jobs:
         working-directory: scripts
         run: python -B -m unittest discover -p "test_*.py" -v
 
-      # Enforces AGENTS.md rule 7. A count that nothing checks is not a rule.
+      # Enforces kernel size budget.
       - name: Kernel size budget
         run: python -B scripts/check_kernel_budget.py --verbose
 
-  # `cargo fmt --check` is deliberately not a gate: the codebase is written in a
-  # hand-compacted style that rustfmt would rewrite wholesale (~850 hunks). Adding
-  # the gate today would mean either a giant formatting commit or a permanently
-  # red build. Revisit as a standalone commit if the style ever changes.
-  no-daemon-guard:
-    name: rule 6 guard (no daemon regressions)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      # AGENTS.md rule 6 bans reintroducing a resident host, loopback socket,
-      # pid/token record, replay ring, or tray shim. Grep is enough because the
-      # banned constructs have unambiguous names. `tests/` is excluded on purpose:
-      # the integration tests stand up an in-process mock gateway with a loopback
-      # listener inside the test binary itself, which is a fixture, not a daemon.
-      - name: No daemon/tray/socket regressions
-        run: |
-          set -eu
-          pattern='TcpListener|TcpStream|server\.json|EventHub|ReplayRing|source_harness-tray|serve_daemon'
-          status=0
-          if grep -rnE "$pattern" --include='*.rs' --include='*.toml' src tui Cargo.toml tui/Cargo.toml; then
-            echo "::error::AGENTS.md rule 6 bans a resident daemon, loopback socket, or tray host. Found the above."
-            status=1
-          fi
-
-          # A reintroduced tray/daemon/server crate shows up as an extra workspace
-          # member long before it acquires any of the identifiers above.
-          for banned in tray daemon server host; do
-            if grep -qE "\"$banned\"" Cargo.toml; then
-              echo "::error::AGENTS.md rule 6 bans a '$banned' workspace member."
-              status=1
-            fi
-            if [ -d "$banned" ]; then
-              echo "::error::AGENTS.md rule 6 bans a '$banned' crate directory."
-              status=1
-            fi
-          done
-
-          exit $status
+      # Enforces structural invariants: no OS sandboxes, no dual-profile flags,
+      # permissive model-facing tool inputs, and single-process (no daemon/socket/tray).
+      - name: Repository invariants
+        run: python -B scripts/check_repo_invariants.py

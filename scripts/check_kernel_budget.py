@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce the kernel size budget from AGENTS.md rule 7.
+"""Enforce the kernel size budget (<3,800 non-test lines of Rust).
 
 The budget covers the model-facing tool kernel and its primitives only. Test
 modules and everything outside this list are not counted, so a large but
