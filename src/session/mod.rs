@@ -486,11 +486,11 @@ impl Session {
                 "model_request" => {
                     cp.guard_pause = None;
                     cp.attach_steering();
+                    // Positions are diagnostics of the original send, not an invariant replay
+                    // can re-derive: the projection changes (reasoning items are dropped) and
+                    // shifts every index, while attach_steering still appends at the end.
                     if !cp.attached_steering.is_empty() && event.data["steer_events"] != json!(cp.steer_events()) {
                         return Err("Model request does not match the recorded corrections".to_owned());
-                    }
-                    if event.data.get("steer_input_indices").is_some() && event.data["steer_input_indices"] != json!(cp.steer_input_indices()) {
-                        return Err("Model request positions do not match the recorded corrections".to_owned());
                     }
                 }
                 "model_response" => {

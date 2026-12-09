@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn request(stream: &mut TcpStream) -> Value {
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -77,6 +77,21 @@ fn await_log(logs: &mpsc::Receiver<String>, match_text: &str) {
 fn session_events(root: &Path) -> Vec<Value> {
     let raw = fs::read_to_string(root.join(".sourceharness/sessions/acceptance/events.jsonl")).unwrap();
     raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn await_final_response(root: &Path, text: &str) {
+    let path = root.join(".sourceharness/sessions/acceptance/events.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let recorded = fs::read_to_string(&path).ok().is_some_and(|raw| {
+            raw.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|event| event["kind"] == "model_response" && event["data"]["final_text"] == text)
+        });
+        if recorded { return; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the session never recorded the final response `{text}`");
 }
 
 fn user_texts(input: &Value) -> Vec<&str> {
@@ -314,6 +329,62 @@ fn continuation_preserves_sent_and_queued_steer_positions() {
     let reloaded = invoke(root.path(), &gateway, false, &["agent", "--resume"]);
     assert!(reloaded.status.success(), "{}", String::from_utf8_lossy(&reloaded.stderr));
     assert_eq!(String::from_utf8_lossy(&reloaded.stdout).trim(), "Continued.");
+}
+
+// A journal written before the reasoning filter recorded steer positions from the unfiltered
+// input. Replay now projects fewer items, so the absolute indices no longer line up; they are
+// diagnostics of the original send, not an invariant the session must be able to re-derive.
+#[test]
+fn a_journal_written_before_the_reasoning_filter_still_replays_its_steering() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (upstream, started) = mpsc::channel();
+    let (release, first_accepted) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut initial, _) = listener.accept().unwrap();
+        assert_eq!(user_texts(&request(&mut initial)["input"]), ["Task A"]);
+        upstream.send(1).unwrap();
+        first_accepted.recv_timeout(Duration::from_secs(10)).unwrap();
+        respond(initial, answer("Interim response"));
+
+        let (mut second, _) = listener.accept().unwrap();
+        assert_eq!(user_texts(&request(&mut second)["input"]), ["Task A", "Keep the prefix"]);
+        respond(second, answer("Done."));
+    });
+    let mut child = start_chat(root.path(), &gateway);
+    let logs = chat_logs(&mut child);
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "Task A").unwrap();
+    assert_eq!(started.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+    writeln!(stdin, ":steer Keep the prefix").unwrap();
+    await_log(&logs, "Correction received.");
+    release.send(()).unwrap();
+    server.join().unwrap();
+    await_final_response(root.path(), "Done.");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(stdin);
+
+    let path = root.path().join(".sourceharness/sessions/acceptance/events.jsonl");
+    let raw = fs::read_to_string(&path).unwrap();
+    let mut rewritten = String::new();
+    let mut steered = 0;
+    for line in raw.lines() {
+        let mut event: Value = serde_json::from_str(line).unwrap();
+        if event["kind"] == "model_request" && event["data"]["steer_input_indices"].is_array() {
+            event["data"]["steer_input_indices"] = json!([211]);
+            steered += 1;
+        }
+        rewritten.push_str(&serde_json::to_string(&event).unwrap());
+        rewritten.push('\n');
+    }
+    assert_eq!(steered, 1, "the fixture must record exactly one steered request");
+    fs::write(&path, rewritten).unwrap();
+
+    let resumed = invoke(root.path(), &gateway, false, &["agent", "--resume"]);
+    assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
+    assert_eq!(String::from_utf8_lossy(&resumed.stdout).trim(), "Done.");
 }
 
 #[test]
