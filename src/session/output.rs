@@ -75,9 +75,10 @@ pub(super) fn detect_tool_from_program(program: &Path, args: &[String]) -> ToolF
 }
 
 pub(super) fn detect_tool_from_command(command: &str) -> ToolFamily {
-    // Inspect the last non-empty command segment after `&&`, `||`, `;`, or `|`.
+    // Inspect command segments using the shared quote-aware shell splitter so
+    // quoted separators (e.g. `echo "a; cargo"`) never spoof a tool family.
     let mut best = ToolFamily::Generic;
-    for segment in command.split([';', '|', '&', '\n']) {
+    for segment in super::exec::split_shell_segments(command) {
         let mut tokens = segment
             .split_ascii_whitespace()
             .skip_while(|t| {

@@ -7,6 +7,16 @@ use std::fmt;
 use std::io::BufReader;
 use std::time::Duration;
 
+pub const MAX_REQUEST_ATTEMPTS: usize = 4;
+const RETRY_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
+const RETRYABLE_HTTP_PREFIXES: [&str; 5] = [
+    "HTTP 429:",
+    "HTTP 500:",
+    "HTTP 502:",
+    "HTTP 503:",
+    "HTTP 504:",
+];
+
 #[derive(Debug)]
 pub enum TransportError {
     Io(std::io::Error),
@@ -14,6 +24,41 @@ pub enum TransportError {
     Upstream(String),
     Protocol(String),
     MaxTurnsExceeded(usize),
+}
+
+impl TransportError {
+    /// Returns true for transient upstream or transport errors safe to retry
+    /// with the exact same idempotent request payload.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Http(detail) => RETRYABLE_HTTP_PREFIXES
+                .iter()
+                .any(|prefix| detail.starts_with(prefix)),
+            Self::Io(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+            ),
+            Self::Upstream(_) | Self::Protocol(_) | Self::MaxTurnsExceeded(_) => false,
+        }
+    }
+
+    /// Backoff delay after a failed 1-based `attempt`, or `None` if retries are
+    /// exhausted or the error is permanent.
+    pub fn retry_delay(&self, attempt: usize) -> Option<Duration> {
+        if !self.is_transient() || attempt == 0 {
+            return None;
+        }
+        RETRY_BACKOFF_MS
+            .get(attempt - 1)
+            .copied()
+            .map(Duration::from_millis)
+    }
 }
 
 impl fmt::Display for TransportError {
@@ -54,9 +99,9 @@ impl GatewayConfig {
             std::env::var(name).ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| default.to_owned())
         };
         Self {
-            base_url: env_or("OPENAI_BASE_URL", "http://127.0.0.1:3425/v1"),
-            api_key: env_or("OPENAI_API_KEY", "magpie"),
-            model: env_or("OPENAI_MODEL", "openkodo/deepseek-v4.1-flash-1017"),
+            base_url: env_or("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            api_key: env_or("OPENAI_API_KEY", ""),
+            model: env_or("OPENAI_MODEL", "gpt-4.1"),
             reasoning_effort: Some(env_or("OPENAI_REASONING_EFFORT", "low")),
             max_turns: std::env::var("SOURCE_HARNESS_MAX_TURNS").ok()
                 .and_then(|value| value.trim().parse().ok()).unwrap_or(50),
@@ -167,10 +212,21 @@ impl ResponsesClient {
             .send_string(&body.to_string())
             .map_err(|err| match err {
                 ureq::Error::Status(code, r) => TransportError::Http(format!("HTTP {code}: {}", r.into_string().unwrap_or_default())),
-                ureq::Error::Transport(t) => TransportError::Http(t.to_string()),
+                ureq::Error::Transport(t) => classify_ureq_transport(t),
             })?;
         parse_sse_stream_with_observer(BufReader::new(resp.into_reader()), &mut ObserverSseAdapter { inner: observer })
     }
+}
+
+fn classify_ureq_transport(err: ureq::Transport) -> TransportError {
+    let msg = err.to_string();
+    if let Some(io_err) = std::error::Error::source(&err).and_then(|s| s.downcast_ref::<std::io::Error>()) {
+        return TransportError::Io(std::io::Error::new(io_err.kind(), msg));
+    }
+    if err.kind() == ureq::ErrorKind::Io && !msg.to_ascii_lowercase().contains("refused") {
+        return TransportError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, msg));
+    }
+    TransportError::Http(msg)
 }
 
 pub(crate) fn extract_final_text(items: &[Value]) -> String {
@@ -182,4 +238,32 @@ pub(crate) fn extract_final_text(items: &[Value]) -> String {
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_policy_retries_transient_http_and_io_with_exponential_backoff() {
+        for status in ["HTTP 429: rate", "HTTP 500: err", "HTTP 502: gw", "HTTP 503: unavail", "HTTP 504: timeout"] {
+            let err = TransportError::Http(status.to_owned());
+            assert_eq!(err.retry_delay(1), Some(Duration::from_millis(500)));
+            assert_eq!(err.retry_delay(2), Some(Duration::from_millis(1000)));
+            assert_eq!(err.retry_delay(3), Some(Duration::from_millis(2000)));
+            assert_eq!(err.retry_delay(4), None);
+        }
+        let reset = TransportError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
+        assert_eq!(reset.retry_delay(1), Some(Duration::from_millis(500)));
+        assert_eq!(reset.retry_delay(3), Some(Duration::from_millis(2000)));
+        assert_eq!(reset.retry_delay(4), None);
+
+        // Permanent errors must fail immediately without wasting retry budget.
+        let refused = TransportError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));
+        assert_eq!(refused.retry_delay(1), None);
+        let bad_req = TransportError::Http("HTTP 400: bad request".to_owned());
+        assert_eq!(bad_req.retry_delay(1), None);
+        let proto = TransportError::Protocol("malformed sse".to_owned());
+        assert_eq!(proto.retry_delay(1), None);
+    }
 }

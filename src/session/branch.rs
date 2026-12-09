@@ -114,7 +114,8 @@ fn branch_session_locked(
     }
 
     if restore_workspace {
-        let (files, all) = tools::walk(ctx.root(), ctx.config().max_list_entries)?;
+        let ignore = super::ignore::Ignore::read(ctx.root());
+        let (files, all) = tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
         if !all { return Err("Workspace exceeds snapshot file limit".to_owned()); }
         let mut live = BTreeSet::new();
         for path in files {

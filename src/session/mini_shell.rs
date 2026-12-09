@@ -571,7 +571,36 @@ fn parse_script(input: &str) -> Result<Script, Fallback> {
                         }
                         if matches!(
                             lit,
-                            "if" | "for" | "while" | "until" | "case" | "function"
+                            "if" | "for"
+                                | "while"
+                                | "until"
+                                | "case"
+                                | "function"
+                                | "time"
+                                | "!"
+                                | "["
+                                | "[["
+                                | "test"
+                                | "source"
+                                | "."
+                                | "eval"
+                                | "exec"
+                                | "local"
+                                | "readonly"
+                                | "trap"
+                                | "wait"
+                                | "read"
+                                | "printf"
+                                | "alias"
+                                | "command"
+                                | "builtin"
+                                | "shopt"
+                                | "ulimit"
+                                | "umask"
+                                | "hash"
+                                | "shift"
+                                | "return"
+                                | "exit"
                         ) {
                             return Err(Fallback::Posix);
                         }
@@ -1139,6 +1168,15 @@ fn arg_triggers_msys_quote_bug(arg: &str) -> bool {
     arg.contains('"') || arg.ends_with('\\')
 }
 
+/// Quoted wildcard patterns (`"*.md"`, `'*.rs'`, `"[a-z]*"`) lose their outer
+/// shell quotes once `mini_shell` builds a plain `argv` slice. When spawned via
+/// Win32 `CreateProcessW`, MSYS2's `globify` runtime sees an unquoted wildcard
+/// on the command line from a non-MSYS parent and expands it against the
+/// working directory — breaking commands like `find . -name "*.md"`.
+fn word_triggers_msys_glob_bug(word: &Word, expanded: &str) -> bool {
+    word.was_quoted && expanded.contains(['*', '?', '['])
+}
+
 fn is_msys_binary(program: &Path) -> bool {
     program.parent().is_some_and(|dir| {
         dir.join("msys-2.0.dll").is_file() || dir.join("cygwin1.dll").is_file()
@@ -1153,11 +1191,12 @@ fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Pre-flight check before any side effects: on Windows, passing arguments containing
-/// literal `"` or trailing `\` from a native Win32 process (MSVC `CreateProcessW`
-/// quoting) to an MSYS2/Cygwin binary (`msys-2.0.dll`, e.g. Git's `/usr/bin/grep`)
-/// causes MSYS2 `build_argv` to misparse quote boundaries and swallow subsequent
-/// flags/paths. Routing such commands to `Fallback::Posix` (`git_bash`) lets MSYS2
-/// pass native shared-memory `argv` directly between parent and child.
+/// literal `"`, trailing `\`, or quoted glob metacharacters (`*`, `?`, `[`) from a
+/// native Win32 process (MSVC `CreateProcessW` quoting) to an MSYS2/Cygwin binary
+/// (`msys-2.0.dll`, e.g. Git's `/usr/bin/grep` or `/usr/bin/find`) causes MSYS2
+/// `build_argv`/`globify` to misparse quote boundaries or expand quoted patterns.
+/// Routing such commands to `Fallback::Posix` (`git_bash`) lets MSYS2 pass native
+/// shared-memory `argv` directly between parent and child.
 fn script_needs_msys_posix_fallback(
     script: &Script,
     cwd: &Path,
@@ -1175,17 +1214,27 @@ fn script_needs_msys_posix_fallback(
                 let expanded = v.expand(&stage_env);
                 set_env(&mut stage_env, k.clone(), expanded);
             }
-            let argv = expand_argv(&stage.argv, cwd, &stage_env);
-            let Some(prog) = argv.first() else {
-                continue;
-            };
-            if is_builtin_name(prog) {
+            let prog_expanded = stage.argv[0].expand(&stage_env);
+            if is_builtin_name(&prog_expanded) {
                 continue;
             }
-            if !argv[1..].iter().any(|a| arg_triggers_msys_quote_bug(a)) {
+            let has_risky_arg = stage.argv[1..].iter().any(|word| {
+                let expanded = word.expand(&stage_env);
+                if word_triggers_msys_glob_bug(word, &expanded) {
+                    return true;
+                }
+                if word.has_unquoted_glob() {
+                    expand_glob(cwd, &expanded)
+                        .iter()
+                        .any(|a| arg_triggers_msys_quote_bug(a))
+                } else {
+                    arg_triggers_msys_quote_bug(&expanded)
+                }
+            });
+            if !has_risky_arg {
                 continue;
             }
-            let prog_str = normalize_path_str(prog);
+            let prog_str = normalize_path_str(&prog_expanded);
             let resolved = resolve_program_in_env(
                 &prog_str,
                 cwd,
@@ -1732,6 +1781,45 @@ mod tests {
         ))
         .unwrap();
         assert!(!script_needs_msys_posix_fallback(&safe, dir.path(), &env));
+
+        // Quoted wildcard passed to MSYS2 binary must fall back to git_bash so
+        // MSYS2 runtime globify does not expand `"*.md"` against cwd.
+        let fake_find = if cfg!(windows) {
+            msys_bin.join("find.exe")
+        } else {
+            msys_bin.join("find")
+        };
+        std::fs::write(&fake_find, b"").unwrap();
+        let find_rel = if cfg!(windows) {
+            "usr/bin/find.exe"
+        } else {
+            "usr/bin/find"
+        };
+        let quoted_glob = parse_script(&format!(
+            "{find_rel} . -maxdepth 2 -name \"*.md\" -not -path \"./.git/*\""
+        ))
+        .unwrap();
+        assert!(script_needs_msys_posix_fallback(&quoted_glob, dir.path(), &env));
+    }
+
+    #[test]
+    fn falls_back_to_posix_for_shell_keywords_and_builtins_like_time() {
+        for cmd in [
+            "time echo hi",
+            "cd . ; time cargo --version",
+            "printf '%s\\n' ok",
+            "test -f Cargo.toml && echo yes",
+            "[ -f Cargo.toml ] && echo yes",
+            "[[ -f Cargo.toml ]] && echo yes",
+            "command -v python",
+            "builtin echo ok",
+        ] {
+            assert_eq!(
+                parse_script(cmd).unwrap_err(),
+                Fallback::Posix,
+                "expected POSIX fallback for `{cmd}`"
+            );
+        }
     }
 
     #[test]

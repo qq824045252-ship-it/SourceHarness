@@ -14,13 +14,16 @@ use std::time::Duration;
 pub(super) const MAX_COMMAND_BYTES: usize = 32768;
 pub(super) const MAX_STDIN_BYTES: usize = 65536;
 
-fn last_shell_segment(command: &str) -> &str {
+/// Quote-aware splitter for POSIX shell command chains (`;`, `\n`, `|`, `||`, `&`, `&&`).
+/// Shared by `exec` (search-command detection) and `output` (tool-family detection) so
+/// both agree on quoted metacharacters and redirections like `2>&1`.
+pub(super) fn split_shell_segments(command: &str) -> Vec<&str> {
     let bytes = command.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut start = 0usize;
-    let mut last_non_empty = "";
+    let mut segments = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -54,14 +57,14 @@ fn last_shell_segment(command: &str) -> &str {
             b';' | b'\n' => {
                 let seg = command[start..i].trim();
                 if !seg.is_empty() {
-                    last_non_empty = seg;
+                    segments.push(seg);
                 }
                 start = i + 1;
             }
             b'|' => {
                 let seg = command[start..i].trim();
                 if !seg.is_empty() {
-                    last_non_empty = seg;
+                    segments.push(seg);
                 }
                 if bytes.get(i + 1) == Some(&b'|') {
                     i += 1;
@@ -76,7 +79,7 @@ fn last_shell_segment(command: &str) -> &str {
                 if !is_redir {
                     let seg = command[start..i].trim();
                     if !seg.is_empty() {
-                        last_non_empty = seg;
+                        segments.push(seg);
                     }
                     if is_and {
                         i += 1;
@@ -90,10 +93,13 @@ fn last_shell_segment(command: &str) -> &str {
     }
     let tail = command[start..].trim();
     if !tail.is_empty() {
-        tail
-    } else {
-        last_non_empty
+        segments.push(tail);
     }
+    segments
+}
+
+fn last_shell_segment(command: &str) -> &str {
+    split_shell_segments(command).last().copied().unwrap_or("")
 }
 
 fn normalize_prog_stem(raw: &str) -> String {
@@ -311,5 +317,18 @@ mod tests {
             &["-c".to_owned(), "grep -E 'a|b' file.rs".to_owned()]
         ));
         assert!(!is_search_argv(Path::new("cargo"), &["test".to_owned()]));
+    }
+
+    #[test]
+    fn shared_shell_splitter_keeps_exec_and_output_aligned_on_quotes() {
+        assert_eq!(
+            split_shell_segments(r#"echo "a; cargo test" | grep -n 'x|y' 2>&1"#),
+            vec![r#"echo "a; cargo test""#, r#"grep -n 'x|y' 2>&1"#]
+        );
+        assert!(is_search_command(r#"echo "a; cargo test" | grep -n 'x|y' 2>&1"#));
+        assert_eq!(
+            output::detect_tool_from_command(r#"echo "a; cargo test" | grep -n 'x|y'"#),
+            output::ToolFamily::Generic
+        );
     }
 }

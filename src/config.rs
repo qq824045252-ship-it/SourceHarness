@@ -282,9 +282,9 @@ fn load_gateway_config_inner(
 ) -> Result<GatewayConfig, String> {
     let mut limits = RuntimeLimits::load_file_only_with_global(root, global_dir)?;
     let mut cfg = GatewayConfig {
-        base_url: "http://127.0.0.1:3425/v1".to_owned(),
-        api_key: "magpie".to_owned(),
-        model: "openkodo/deepseek-v4.1-flash-1017".to_owned(),
+        base_url: "https://api.openai.com/v1".to_owned(),
+        api_key: String::new(),
+        model: "gpt-4.1".to_owned(),
         reasoning_effort: Some("low".to_owned()),
         max_turns: limits.max_turns,
         timeout_secs: limits.timeout_secs,
@@ -443,10 +443,15 @@ pub fn init_config_dir(dir: &Path) -> Result<InitReport, String> {
     models.insert(
         "default".to_owned(),
         ModelEntry {
-            base_url: Some("http://127.0.0.1:3425/v1".to_owned()),
-            api_key: Some("magpie".to_owned()),
-            api_key_env: None,
-            model: Some("openkodo/deepseek-v4.1-flash-1017".to_owned()),
+            base_url: Some(
+                non_empty_env("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
+            ),
+            api_key: None,
+            api_key_env: Some("OPENAI_API_KEY".to_owned()),
+            model: Some(
+                non_empty_env("OPENAI_MODEL").unwrap_or_else(|| "gpt-4.1".to_owned()),
+            ),
             reasoning_effort: Some("low".to_owned()),
             context_window: Some(128_000),
             timeout_secs: Some(120),

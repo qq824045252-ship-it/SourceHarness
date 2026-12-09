@@ -40,9 +40,9 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                 "argv":{"type":"array","items":text,"minItems":1},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
-        definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\"), search text with pattern (optional regex=true) in a file, directory, or result_ref, batch up to 8 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",
+        definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 8 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
-                "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"history":{"type":"boolean"},"start_line":line,"end_line":line,"start_byte":byte,"end_byte":byte}), &[]),
+                "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"glob":text,"history":{"type":"boolean"},"start_line":line,"end_line":line,"line_count":line,"start_byte":byte,"end_byte":byte}), &[]),
         definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
             json!({"path":text,
                 "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
@@ -80,7 +80,7 @@ pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ar
         }
         return read_one(ctx, journal, run, args);
     }
-    if ["path", "result_ref", "pattern", "regex", "history", "start_line", "end_line", "line_count", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
+    if ["path", "result_ref", "pattern", "regex", "glob", "history", "start_line", "end_line", "line_count", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
         return Ok(rejected("INVALID_ARGUMENT", "Use paths alone. Range bounds apply to a single path or result_ref."));
     }
     let batch: ReadPaths = match parse(args) { Ok(b) => b, Err(e) => return Ok(e) };
@@ -175,7 +175,7 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
                 _ => return Ok(rejected("INVALID_ARGUMENT", "Each file entry in files must specify exactly one of changes or content.")),
             };
             let (target, rel) = match tools::workspace_path(ctx, &entry.path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
-            let expected = observed_revision(journal, &rel).map(|rev| rev.map(str::to_owned));
+            let expected = observed_revision(journal, &rel);
             items.push(ChangesetItem { target, path: rel, expected, edit });
         }
         let mut result = tools::apply_changeset(ctx, journal, run, operation, items)?;
@@ -192,7 +192,7 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
         (a.path, Edit::Write(a.content))
     };
     let target = match tools::workspace_path(ctx, &path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
-    let expected = observed_revision(journal, &target.1).map(|rev| rev.map(str::to_owned));
+    let expected = observed_revision(journal, &target.1);
     let mut result = tools::apply_edit(ctx, journal, run, operation, target, expected, edit)?;
     if result["code"] == "REVISION_CONFLICT" && result["planned_to_current"].is_null() {
         tools::add_conflict_diff(journal, run, &mut result)?;
@@ -200,19 +200,31 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
     Ok(result)
 }
 
-pub(super) fn observed_revision<'a>(journal: &'a Journal, path: &str) -> Option<Option<&'a str>> {
+pub(super) fn observed_revision(journal: &Journal, path: &str) -> Option<Option<String>> {
     for event in journal.events.iter().rev() {
         if event.kind == "handoff" { break; }
         if event.kind == "rollback_receipt" && event.data["paths"].as_array().is_some_and(|p| p.iter().any(|s| s == path)) {
             break;
         }
+        if event.kind == "exec_receipt"
+            && event.data["changed"].as_array().is_some_and(|p| p.iter().any(|s| s == path))
+        {
+            if let Some(ws) = event.data["workspace_revision"].as_str() {
+                if let Ok(bytes) = journal.get(ws) {
+                    if let Ok(map) = serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes) {
+                        return Some(map.get(path).cloned());
+                    }
+                }
+            }
+            break;
+        }
         if event.kind != "tool_result" { continue; }
         if let Some(obs) = event.data["live_observations"].as_array().and_then(|f| f.iter().rev().find(|x| x["path"] == path)) {
-            return Some(obs["revision"].as_str());
+            return Some(obs["revision"].as_str().map(str::to_owned));
         }
         if event.data["observed_absent"] == path { return Some(None); }
         if event.data["live_observation"] == true && event.data["source"]["path"] == path {
-            return event.data["revision"].as_str().map(Some);
+            return event.data["revision"].as_str().map(|s| Some(s.to_owned()));
         }
     }
     None
@@ -451,4 +463,85 @@ fn numbered_text(result: &Value, budget: usize) -> String {
         text.push_str(&outline_block);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::WorkspaceConfig;
+    use std::fs;
+
+    fn test_ctx_and_journal() -> (tempfile::TempDir, WorkspaceContext, Journal) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(dir.path())).unwrap();
+        let journal = Journal::open(&dir.path().join(".sourceharness/sessions/t")).unwrap();
+        (dir, ctx, journal)
+    }
+
+    #[test]
+    fn observed_revision_tracks_exec_deletion_so_write_recreates_cleanly() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        let write1 = modify(
+            &ctx, &mut journal, 1, "1.1.1", "write",
+            &json!({"path": "scratch.py", "content": "print(1)\n"}),
+        ).unwrap();
+        assert_eq!(write1["status"], "ok");
+        journal.append(1, "tool_result", json!({
+            "operation": "1.1.1", "name": "write", "status": "ok",
+            "source": write1["source"], "revision": write1["revision"],
+            "live_observation": true,
+        })).unwrap();
+
+        // Simulate exec deleting scratch.py and recording workspace_revision + changed.
+        fs::remove_file(dir.path().join("scratch.py")).unwrap();
+        let after_ws = super::super::validation::save_workspace(&ctx, &journal).unwrap();
+        journal.append(1, "exec_receipt", json!({
+            "status": "ok", "operation": "1.2.1",
+            "workspace_revision": after_ws,
+            "changed": ["scratch.py"],
+        })).unwrap();
+
+        assert_eq!(observed_revision(&journal, "scratch.py"), Some(None));
+        let write2 = modify(
+            &ctx, &mut journal, 1, "1.3.1", "write",
+            &json!({"path": "scratch.py", "content": "print(2)\n"}),
+        ).unwrap();
+        assert_eq!(write2["status"], "ok", "write after exec rm must succeed: {write2}");
+        assert_eq!(fs::read_to_string(dir.path().join("scratch.py")).unwrap(), "print(2)\n");
+    }
+
+    #[test]
+    fn read_respects_gitignore_and_glob_filter_in_directory_search() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::write(dir.path().join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+        fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("ignored_dir/noise.rs"), "needle here\n").unwrap();
+        fs::write(dir.path().join("debug.log"), "needle here\n").unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "fn needle() {}\n").unwrap();
+        fs::write(dir.path().join("src/notes.md"), "needle in docs\n").unwrap();
+
+        let listed = read(&ctx, &mut journal, 1, &json!({"path": "."})).unwrap();
+        let list_text = listed["content"].as_str().unwrap();
+        assert!(list_text.contains("src/lib.rs"), "{list_text}");
+        assert!(!list_text.contains("ignored_dir"), "{list_text}");
+        assert!(!list_text.contains("debug.log"), "{list_text}");
+
+        let searched = read(&ctx, &mut journal, 1, &json!({"path": ".", "pattern": "needle"})).unwrap();
+        assert_eq!(searched["total_matches"], 2, "{searched}");
+        assert!(!searched["content"].as_str().unwrap().contains("ignored_dir"));
+
+        let filtered = read(&ctx, &mut journal, 1, &json!({"path": ".", "pattern": "needle", "glob": "*.rs"})).unwrap();
+        assert_eq!(filtered["total_matches"], 1, "{filtered}");
+        assert!(filtered["content"].as_str().unwrap().contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn definitions_include_line_count_and_glob_on_read() {
+        let defs = definitions(false, &RuntimeLimits::default());
+        let read_def = defs.iter().find(|d| d["name"] == "read").unwrap();
+        let props = &read_def["parameters"]["properties"];
+        assert!(props.get("line_count").is_some());
+        assert!(props.get("glob").is_some());
+    }
 }

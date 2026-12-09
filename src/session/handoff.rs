@@ -1362,7 +1362,7 @@ mod tests {
             "operation":"1.1.1","name":"read","round":1,"output":payload,"model_output":payload,
             "live_observation":true,"source":{"path":"a.txt"},"revision":revision,
         })).unwrap();
-        assert_eq!(compact::observed_revision(&session.journal, "a.txt"), Some(revision.as_str()));
+        assert_eq!(compact::observed_revision(&session.journal, "a.txt"), Some(revision.as_str().map(str::to_owned)));
 
         perform(&mut session, None).unwrap();
         assert_eq!(compact::observed_revision(&session.journal, "a.txt"), None);

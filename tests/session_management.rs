@@ -173,3 +173,54 @@ fn serve_stdio_hot_switches_branches_renames_and_deletes_active_session() {
     assert!(!dir.path().join(".sourceharness/sessions/feature-v2").exists());
     assert_eq!(session::read_last_session(dir.path()).as_deref(), Some("main"));
 }
+
+#[test]
+fn cli_version_strict_flags_order_independence_and_default_prune_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+
+    // --version and -V report package version
+    let (ok, stdout, stderr) = run_sh(&["--version"]);
+    assert!(ok, "--version failed: {stderr}");
+    assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "{stdout}");
+    let (ok, stdout, _) = run_sh(&["-V"]);
+    assert!(ok);
+    assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "{stdout}");
+
+    // Unknown flags fail with usage exit code 2 instead of being silently ignored
+    let out = Command::new(sh_bin())
+        .args(["session", "list", "--root", root, "--bogus"])
+        .output()
+        .expect("spawn source_harness");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown flag: --bogus"));
+
+    let out = Command::new(sh_bin())
+        .args(["agent", "--root", root, "--propmt", "hi"])
+        .output()
+        .expect("spawn source_harness");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown flag: --propmt"));
+
+    // Flag-order independence: `session --root <dir> list` works identically to `session list --root <dir>`
+    let (ok, _, stderr) = run_sh(&["session", "--root", root, "new", "--name", "demo"]);
+    assert!(ok, "flag-before-subcommand new failed: {stderr}");
+    let (ok, stdout, stderr) = run_sh(&["session", "--root", root, "list", "--json"]);
+    assert!(ok, "flag-before-subcommand list failed: {stderr}");
+    let list: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["name"], "demo");
+
+    // `session show --session <name>` works as well as positional `<name>`
+    let (ok, stdout, stderr) = run_sh(&["session", "show", "--root", root, "--session", "demo", "--json"]);
+    assert!(ok, "session show --session failed: {stderr}");
+    let detail: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(detail["name"], "demo");
+
+    // `session prune --dry-run` with no explicit criteria uses default policy cleanly
+    let (ok, stdout, stderr) = run_sh(&["session", "prune", "--root", root, "--dry-run", "--json"]);
+    assert!(ok, "default prune policy failed: {stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["dry_run"], true);
+    assert!(report.get("pruned_request_blobs").is_some());
+}

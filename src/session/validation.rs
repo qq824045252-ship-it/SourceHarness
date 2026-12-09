@@ -107,13 +107,25 @@ fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, reta
     let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
     if !all { return Err(format!("Workspace exceeds validation manifest file limit ({} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)", ctx.config().max_list_entries, ctx.root().display())); }
     let mut entries = BTreeMap::new();
+    let mut verified_dirs = std::collections::HashSet::new();
+    verified_dirs.insert(ctx.root().to_path_buf());
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
-        if crate::workspace::canonicalize_clean(&path).map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
+        if !super::tools::permitted(rel) {
             return Err("Workspace snapshot path changed or is unavailable".to_owned());
         }
-        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
-        if !meta.is_file() { return Err("Workspace snapshot requires regular files".to_owned()); }
+        if let Some(parent) = path.parent() {
+            if !verified_dirs.contains(parent) {
+                if crate::workspace::canonicalize_clean(parent).map_err(|e| e.to_string())? != parent {
+                    return Err("Workspace snapshot path changed or is unavailable".to_owned());
+                }
+                verified_dirs.insert(parent.to_path_buf());
+            }
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.file_type().is_file() {
+            return Err("Workspace snapshot requires regular files".to_owned());
+        }
         let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
         let hash = if let Some(copy) = copy {
             let bytes = fs::read(&path).map_err(|e| e.to_string())?;
@@ -235,13 +247,25 @@ fn snapshot_manifest(ctx: &WorkspaceContext, journal: &Journal) -> Result<BTreeM
     let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
     if !all { return Err(format!("Workspace exceeds validation manifest file limit ({} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)", ctx.config().max_list_entries, ctx.root().display())); }
     let mut entries = BTreeMap::new();
+    let mut verified_dirs = std::collections::HashSet::new();
+    verified_dirs.insert(ctx.root().to_path_buf());
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
-        if crate::workspace::canonicalize_clean(&path).map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
+        if !super::tools::permitted(rel) {
             return Err("Workspace snapshot path changed or is unavailable".to_owned());
         }
-        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
-        if !meta.is_file() { return Err("Workspace snapshot requires regular files".to_owned()); }
+        if let Some(parent) = path.parent() {
+            if !verified_dirs.contains(parent) {
+                if crate::workspace::canonicalize_clean(parent).map_err(|e| e.to_string())? != parent {
+                    return Err("Workspace snapshot path changed or is unavailable".to_owned());
+                }
+                verified_dirs.insert(parent.to_path_buf());
+            }
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.file_type().is_file() {
+            return Err("Workspace snapshot requires regular files".to_owned());
+        }
         let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
         entries.insert(name, journal.hash_cached_file(&path, &meta, true)?);
     }

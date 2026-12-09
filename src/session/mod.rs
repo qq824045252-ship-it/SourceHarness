@@ -29,10 +29,10 @@ pub use manage::{
     child_branches_by_event, clear_last_session, create_session, delete_session, export_session,
     generate_branch_name, generate_session_name, list_sessions, order_session_tree,
     probe_session_locked, prune_sessions, read_last_session, read_meta_file, rename_session,
-    resolve_session_target, show_session, update_session_meta, validate_session_name,
-    write_last_session, CachedJournalSummary, DeleteReport, EpochBreakdown, ExportFormat,
-    MetaPatch, PruneOptions, PruneReport, SessionDetail, SessionMetaFile, SessionStatus,
-    SessionSummary, SessionTreeRow,
+    resolve_session_target, show_session, storage_bytes, update_session_meta,
+    validate_session_name, write_last_session, CachedJournalSummary, DeleteReport, EpochBreakdown,
+    ExportFormat, MetaPatch, PruneOptions, PruneReport, SessionDetail, SessionMetaFile,
+    SessionStatus, SessionSummary, SessionTreeRow,
 };
 pub use orchestrate::{orchestrate, OrchestratePlan, OrchestrateReport, WorkerOutcome, WorkerTask};
 pub use serve::{project_timeline_on_disk, serve_stdio, spawn_in_process, InProcessHandle};
@@ -45,7 +45,7 @@ use crate::config::RuntimeLimits;
 use crate::mcp::McpManager;
 use crate::skills::SkillRegistry;
 use crate::transport::sse::ParsedResponse;
-use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, RunObserver, ToolCallTrace, TransportError, TurnMetrics};
+use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use journal::{get_blob, read_events, revision, Journal};
 use serde_json::{json, Value};
@@ -54,7 +54,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options { pub commands: Commands }
@@ -420,7 +420,7 @@ impl Session {
     fn request(&mut self, client: &ResponsesClient, cp: &Checkpoint, body: &Value, observer: &mut dyn RunObserver) -> Result<(usize, ParsedResponse, u128), String> {
         let payload = self.journal.store_json(body)?;
         let (run, round) = (cp.run, cp.round + 1);
-        for attempt in 1..=2 {
+        for attempt in 1..=crate::transport::MAX_REQUEST_ATTEMPTS {
             let mut data = json!({
                 "round": round, "attempt": attempt, "input": payload, "model": client.config().model,
                 "tools_revision": cp.profile["tools_revision"], "effort": client.config().reasoning_effort,
@@ -438,9 +438,11 @@ impl Session {
                     self.journal.append(run, "model_error", json!({
                         "request":request,"round":round,"error":error.to_string(),"usage":null,"elapsed_ms":started.elapsed().as_millis()
                     }))?;
-                    let temporary = matches!(&error, TransportError::Http(d) if ["HTTP 429:","HTTP 502:","HTTP 503:","HTTP 504:"].iter().any(|p| d.starts_with(p)));
-                    if attempt == 1 && temporary { std::thread::sleep(Duration::from_millis(500)); }
-                    else { return Err(format!("{error}. The run can be resumed.")); }
+                    if let Some(delay) = error.retry_delay(attempt) {
+                        std::thread::sleep(delay);
+                    } else {
+                        return Err(format!("{error}. The run can be resumed."));
+                    }
                 }
             }
         }

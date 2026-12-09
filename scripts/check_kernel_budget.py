@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 
 # Model-facing tool kernel + the primitives it is built from.
+# Peripheral presentation/telemetry modules (`serve.rs`, `events_out.rs`,
+# `handoff.rs`, `manage.rs`, `mini_shell.rs`) stay outside this list.
 KERNEL = [
     "src/lib.rs",
     "src/budget.rs",
@@ -26,7 +28,6 @@ KERNEL = [
     "src/session/output.rs",
     "src/session/inbox.rs",
     "src/session/ignore.rs",
-    "src/session/events_out.rs",
     "src/session/rollback.rs",
     "src/session/guard.rs",
 ]

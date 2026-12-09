@@ -276,3 +276,45 @@ fn conflict(path: Option<&str>) -> Value {
     result["path"] = json!(path);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::WorkspaceConfig;
+    use std::fs;
+
+    #[test]
+    fn dry_run_and_path_scoped_rollback_restore_only_selected_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "orig-a\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "orig-b\n").unwrap();
+        let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(dir.path())).unwrap();
+        let mut journal = Journal::open(&dir.path().join(".sourceharness/sessions/rb")).unwrap();
+        let start_ws = super::super::validation::save_workspace(&ctx, &journal).unwrap();
+        journal.append(1, "user", json!({"text": "edit both", "workspace_revision_at_start": start_ws})).unwrap();
+
+        let e1 = super::super::compact::modify(
+            &ctx, &mut journal, 1, "1.1.1", "write",
+            &json!({"path": "a.txt", "content": "new-a\n"}),
+        ).unwrap();
+        assert_eq!(e1["status"], "ok");
+        let e2 = super::super::compact::modify(
+            &ctx, &mut journal, 1, "1.1.2", "write",
+            &json!({"path": "b.txt", "content": "new-b\n"}),
+        ).unwrap();
+        assert_eq!(e2["status"], "ok");
+
+        let preview = run(&ctx, &mut journal, 1, "1.2.1", &json!({"dry_run": true, "paths": ["a.txt"]})).unwrap();
+        assert_eq!(preview["status"], "ok");
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["paths"], json!(["a.txt"]));
+        assert!(preview["preview"].as_str().unwrap().contains("-new-a"));
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new-a\n");
+
+        let applied = run(&ctx, &mut journal, 1, "1.3.1", &json!({"paths": ["a.txt"]})).unwrap();
+        assert_eq!(applied["status"], "ok");
+        assert_eq!(applied["paths"], json!(["a.txt"]));
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "orig-a\n");
+        assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "new-b\n");
+    }
+}

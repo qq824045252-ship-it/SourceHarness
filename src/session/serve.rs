@@ -1595,4 +1595,49 @@ mod tests {
 
         handle.shutdown();
     }
+
+    #[test]
+    fn projects_timeline_with_edit_and_exec_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.txt"), "v1\n").unwrap();
+        {
+            let mut session = Session::open(dir.path(), "steps", Options::default()).unwrap();
+            let start_ws = super::super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
+            session
+                .journal
+                .append(1, "user", json!({"text": "check steps", "workspace_revision_at_start": start_ws}))
+                .unwrap();
+            let edit = super::super::compact::modify(
+                &session.ctx,
+                &mut session.journal,
+                1,
+                "1.1.1",
+                "write",
+                &json!({"path": "app.txt", "content": "v2\n"}),
+            )
+            .unwrap();
+            assert_eq!(edit["status"], "ok");
+            let after_ws = super::super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
+            session
+                .journal
+                .append(
+                    1,
+                    "exec_receipt",
+                    json!({
+                        "status": "ok",
+                        "operation": "1.2.1",
+                        "exit_code": 0,
+                        "before_workspace_revision": start_ws,
+                        "workspace_revision": after_ws,
+                        "changed": ["app.txt"],
+                    }),
+                )
+                .unwrap();
+        }
+        let epochs = project_timeline_on_disk(dir.path(), "steps").unwrap();
+        let children = epochs[0]["children"].as_array().expect("timeline children");
+        assert!(children.iter().any(|c| c["kind"] == "run_start"), "{children:?}");
+        assert!(children.iter().any(|c| c["kind"] == "edit"), "{children:?}");
+        assert!(children.iter().any(|c| c["kind"] == "exec_changed"), "{children:?}");
+    }
 }

@@ -1143,3 +1143,29 @@ fn refuses_to_finish_a_changeset_whose_file_moved_meanwhile() {
     assert_eq!(recovered[0]["data"]["path"], "b.txt");
     assert_eq!(events.iter().filter(|e| e["kind"] == "changeset_receipt").count(), 0);
 }
+
+#[test]
+fn retries_transient_500_and_503_before_succeeding() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for status in ["HTTP/1.1 500 Internal Server Error", "HTTP/1.1 503 Service Unavailable"] {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = request(&mut s);
+            write!(s, "{status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+        let (mut ok_stream, _) = listener.accept().unwrap();
+        let _ = request(&mut ok_stream);
+        respond(ok_stream, answer("Recovered after retries."));
+    });
+
+    let done = invoke(root.path(), &gateway, false, &["agent", "--prompt", "Say hello."]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "Recovered after retries.");
+    server.join().unwrap();
+
+    let events = session_events(root.path());
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_error").count(), 2);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_request").count(), 3);
+}

@@ -5,9 +5,10 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
 ## Architecture
 
 - **Compact Tool Kernel (`src/session/`)**:
-  - `read`: Read numbered UTF-8 text (6 KiB pages with line/byte/EOL/`rN` ref headers), list directories (`path="."`), search text/regex (`pattern`, `regex=true`) across files/directories/`result_ref`, batch up to 8 live files (`paths`), page stored outputs (`result_ref`, `start_line`/`end_line`/`line_count`/`start_byte`/`end_byte`), or inspect the causal session timeline (`history=true`, or `history=true` + `path` incl. run-start snapshots), automatically folding large responses over 8 KiB via `src/budget.rs`.
-  - `edit` & `write`: Workspace-contained mutations supporting single-file edits and atomic multi-file changesets (`files=[{path, changes|content}]` with all-or-nothing preflight), implicit optimistic revision locking (`observed_revision`), auto-CRLF preservation, trailing-newline drop warnings, `REVISION_CONFLICT` unified diffs (`diffy`), `TEXT_NOT_FOUND` anchor diagnostics, and `NO_OP_EDIT` protection.
-  - `exec`: Cross-platform shell execution in the workspace (`/bin/sh -c` on Unix, built-in `mini_shell` -> Git Bash -> `cmd.exe` on Windows) with 32 KiB command limit, optional `stdin` up to 64 KiB (avoiding temporary helper scripts), configurable timeout (default 60s, max 300s) with full process-tree cleanup on timeout, 512 KiB stream capture, >2 KiB output folding, and `before_workspace_revision`/`workspace_revision` tracking.
+  - `read`: Read numbered UTF-8 text (6 KiB pages with line/byte/EOL/`rN` ref headers), list directories (`path="."`, respecting root `.gitignore`), search text/regex (`pattern`, `regex=true`, optional `glob="*.rs"`) across files/directories/`result_ref`, batch up to 8 live files (`paths`), page stored outputs (`result_ref`, `start_line`/`end_line`/`line_count`/`start_byte`/`end_byte`), or inspect the causal session timeline (`history=true`, or `history=true` + `path` incl. run-start snapshots), automatically folding large responses over 8 KiB via `src/budget.rs`.
+  - `edit` & `write`: Workspace-contained mutations supporting single-file edits and atomic multi-file changesets (`files=[{path, changes|content}]` with all-or-nothing preflight), implicit optimistic revision locking (`observed_revision`, synchronized across `exec` workspace mutations), auto-CRLF preservation, trailing-newline drop warnings, `REVISION_CONFLICT` unified diffs (`diffy`), `TEXT_NOT_FOUND` anchor diagnostics, and `NO_OP_EDIT` protection.
+  - `exec`: Cross-platform shell execution anchored with `cwd` at the workspace root (`/bin/sh -c` on Unix, built-in `mini_shell` -> Git Bash -> `cmd.exe` on Windows) with 32 KiB command limit, optional `stdin` up to 64 KiB (avoiding temporary helper scripts), configurable timeout (default 60s, max 300s) with full process-tree cleanup on timeout, 512 KiB stream capture, >2 KiB output folding, and `before_workspace_revision`/`workspace_revision` tracking.
+  - **Workspace Containment & `exec` Boundary**: `read`, `edit`, and `write` strictly enforce relative workspace paths via `permitted()` + canonicalized boundary checks (blocking reserved paths and escaping symlinks). By design, **`exec` is NOT OS-sandboxed**: it runs native toolchain commands under the current user's permissions with `cwd` set to the workspace root (OS-specific sandboxes like `bwrap`/`seccomp`/`landlock` are explicitly disallowed by `scripts/check_repo_invariants.py` so Windows, Linux, and macOS stay uniform). Do not run untrusted prompts on sensitive hosts without external isolation.
   - `validate`: Runs external configured checkers (`--checks <file>`) against captured workspace snapshots with process-group cleanup on timeout and intra-turn parallel execution (`std::thread::scope`) while preserving deterministic call-order journaling.
   - `rollback`: Reverts files touched by `edit`, `write`, or `exec` back to the latest passing `validate` snapshot, run start, or any state event (`user`, `edit_receipt`, `changeset_receipt`, `exec_receipt`, `validation_receipt`, `rollback_receipt`) via `to_event`, with optional `paths` scoping and `dry_run=true` diff preview.
 - **Timeline Branching & Multi-Worker Merge Gate (`branch.rs`, `merge.rs`)**:
@@ -34,16 +35,18 @@ Run `source_harness init` once to create `~/.sourceharness/` (overridable via `S
 Environment variables and CLI flags still override both workspace and global files:
 
 ```powershell
-$env:OPENAI_BASE_URL = "http://127.0.0.1:3425/v1"
-$env:OPENAI_API_KEY  = "magpie"
-$env:OPENAI_MODEL    = "openkodo/deepseek-v4.1-flash-1017"
+$env:OPENAI_BASE_URL = "https://api.openai.com/v1"
+$env:OPENAI_API_KEY  = "sk-..."
+$env:OPENAI_MODEL    = "gpt-4.1"
 ```
 
 ## CLI Subcommands
 
 ```powershell
+source_harness --version
 source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
 source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
+source_harness session <list|new|show|switch|rename|title|pin|unpin|archive|unarchive|delete|prune|export> [args...]
 source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq> | --timeline]
 source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>
 source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]
@@ -51,6 +54,9 @@ source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>
 source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]
 ```
 
+- Unknown flags are rejected (exit code `2`), and nested subcommands accept flags in any order (e.g. `session --root <dir> list`).
+- Exit codes: `0` ok, `1` runtime error, `2` CLI usage/argument error, `3` configuration/check error, `4` upstream transport/HTTP error, `5` paused (turn limit, loop guard, or user cancel).
+- Disk retention: `source_harness session prune [--dry-run]` defaults to `--days 14 --keep 10 --gc-blobs --prune-requests` (reclaiming redundant full-prefix `model_request` blobs while preserving checkpoints, artifacts, and replayability).
 - Interactive `chat` accepts `:steer <instruction>` to redirect an active run, `:resume` to resume a paused run, and `:quit`/`:exit` to leave.
 - Pass `--checks <file>` (placed outside the workspace) mapping check names to `{ "program", "args", "description", "artifacts", "inputs", "timeout_seconds" }`.
 

@@ -25,6 +25,7 @@ struct ReadArgs {
     result_ref: Option<String>,
     pattern: Option<String>,
     regex: Option<bool>,
+    glob: Option<String>,
     start_line: Option<usize>,
     end_line: Option<usize>,
     line_count: Option<usize>,
@@ -158,8 +159,12 @@ fn create_parents(ctx: &WorkspaceContext, parent: &Path) -> Result<(), Value> {
 }
 
 pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ignore) -> Result<(Vec<PathBuf>, bool), String> {
-    if root.is_file() { return Ok((vec![root.to_path_buf()], true)); }
-    let (mut files, mut pending) = (Vec::new(), vec![root.to_path_buf()]);
+    walk_in(root, root, limit, ignore)
+}
+
+fn walk_in(base: &Path, start: &Path, limit: usize, ignore: &super::ignore::Ignore) -> Result<(Vec<PathBuf>, bool), String> {
+    if start.is_file() { return Ok((vec![start.to_path_buf()], true)); }
+    let (mut files, mut pending) = (Vec::new(), vec![start.to_path_buf()]);
     while let Some(dir) = pending.pop() {
         let mut children = fs::read_dir(dir).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         children.sort_by_key(|e| e.file_name());
@@ -167,7 +172,7 @@ pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ig
             let name = entry.file_name().to_string_lossy().into_owned();
             if walk_ignored(&name) { continue; }
             let path = entry.path();
-            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            let rel = path.strip_prefix(base).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
             let kind = entry.file_type().map_err(|e| e.to_string())?;
             if kind.is_dir() {
                 if ignore.ignored(&rel, true) { continue; }
@@ -183,24 +188,18 @@ pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ig
     Ok((files, true))
 }
 
-pub(crate) fn walk(root: &Path, limit: usize) -> Result<(Vec<PathBuf>, bool), String> {
-    if root.is_file() { return Ok((vec![root.to_path_buf()], true)); }
-    let (mut files, mut pending) = (Vec::new(), vec![root.to_path_buf()]);
-    while let Some(dir) = pending.pop() {
-        let mut children = fs::read_dir(dir).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-        children.sort_by_key(|e| e.file_name());
-        for entry in children {
-            if walk_ignored(&entry.file_name().to_string_lossy()) { continue; }
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            if kind.is_dir() { pending.push(entry.path()); }
-            else if kind.is_file() {
-                if files.len() >= limit { return Ok((files, false)); }
-                files.push(entry.path());
-            }
-        }
+fn glob_filter_matches(pattern: &str, rel: &str) -> bool {
+    let target = if pattern.contains('/') { rel } else { rel.rsplit('/').next().unwrap_or(rel) };
+    let (pat, txt): (Vec<char>, Vec<char>) = (pattern.chars().collect(), target.chars().collect());
+    let (mut p, mut t, mut star, mut mt) = (0usize, 0usize, None, 0usize);
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) { p += 1; t += 1; }
+        else if p < pat.len() && pat[p] == '*' { star = Some(p); mt = t; p += 1; }
+        else if let Some(s) = star { p = s + 1; mt += 1; t = mt; }
+        else { return false; }
     }
-    files.sort();
-    Ok((files, true))
+    while p < pat.len() && pat[p] == '*' { p += 1; }
+    p == pat.len()
 }
 
 pub(super) fn file_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Value> {
@@ -461,7 +460,8 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
         (Some(path), None) => {
             let (file, path) = match workspace_path(ctx, path, ResolvePath::Existing) { Ok(p) => p, Err(e) => return Ok(e) };
             if file.is_dir() {
-                let (entries, complete) = walk(&file, ctx.config().max_list_entries)?;
+                let ignore = super::ignore::Ignore::read(ctx.root());
+                let (entries, complete) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
                 dir_meta = Some((entries.len(), complete));
                 let mut listing = entries.iter().map(|p| ctx.relative_display(p)).collect::<Vec<_>>().join("\n");
                 if listing.is_empty() { listing.push_str("(empty directory)"); }
@@ -532,11 +532,17 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
         (Some(p), None) => {
             let (file, rel) = match workspace_path(ctx, p, ResolvePath::Existing) { Ok(v) => v, Err(e) => return Ok(e) };
             if file.is_dir() {
-                let (files, _) = walk(&file, ctx.config().max_list_entries)?;
+                let ignore = super::ignore::Ignore::read(ctx.root());
+                let (files, _) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
+                let glob_pat = args.glob.as_deref().map(str::trim).filter(|g| !g.is_empty());
                 for f in files {
+                    let disp = ctx.relative_display(&f);
+                    if let Some(gp) = glob_pat {
+                        if !glob_filter_matches(gp, &disp) { continue; }
+                    }
                     if let Ok(Some(bytes)) = file_bytes(&f, ctx.config().max_file_bytes) {
                         if let Ok(s) = std::str::from_utf8(&bytes) {
-                            scan_text(&ctx.relative_display(&f), s, MAX_HITS_PER_FILE_IN_DIR);
+                            scan_text(&disp, s, MAX_HITS_PER_FILE_IN_DIR);
                         }
                     }
                 }
@@ -600,7 +606,7 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
     };
     let art = journal.artifact(run, json!({"kind": "search", "path": label, "pattern": pat}), body.as_bytes())?;
     let mut res = read_page(body.as_bytes(), &art, &ReadArgs {
-        path: None, result_ref: None, pattern: None, regex: None,
+        path: None, result_ref: None, pattern: None, regex: None, glob: None,
         start_line: None, end_line: None, line_count: None, start_byte: None, end_byte: None,
     })?;
     res["total_matches"] = json!(total);
@@ -710,7 +716,7 @@ fn conflict(journal: &mut Journal, run: usize, path: &str, before: &Option<Strin
         error["preview"] = json!(truncate_utf8_bytes(content, 512).0);
     } else {
         error["current_revision"] = Value::Null;
-        error["reason"] = json!("The file is absent. Use write if the task calls for creating it.");
+        error["reason"] = json!("The live file is absent. Read the path to confirm before recreating it.");
     }
     Ok(error)
 }

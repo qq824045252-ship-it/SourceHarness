@@ -122,7 +122,25 @@ pub struct PruneOptions {
     pub empty_only: bool,
     pub archived_only: bool,
     pub gc_shared_blobs: bool,
+    pub prune_request_blobs: bool,
     pub dry_run: bool,
+}
+
+impl PruneOptions {
+    /// Safe default retention policy: keep pinned sessions and the 10 most recent
+    /// sessions, remove older sessions past 14 days, reclaim redundant full-prefix
+    /// `model_request` input blobs, and GC unreferenced blobs.
+    pub fn default_policy(dry_run: bool) -> Self {
+        Self {
+            older_than_days: Some(14),
+            keep_recent: Some(10),
+            empty_only: false,
+            archived_only: false,
+            gc_shared_blobs: true,
+            prune_request_blobs: true,
+            dry_run,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,6 +150,10 @@ pub struct PruneReport {
     pub freed_session_bytes: u64,
     pub pruned_shared_blobs: usize,
     pub freed_shared_blob_bytes: u64,
+    #[serde(default)]
+    pub pruned_request_blobs: usize,
+    #[serde(default)]
+    pub freed_request_blob_bytes: u64,
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
@@ -1050,14 +1072,23 @@ pub fn delete_session(root: &Path, name: &str, force: bool) -> Result<DeleteRepo
     })
 }
 
+pub fn storage_bytes(root: &Path) -> u64 {
+    let sh_dir = resolved_root(root).join(".sourceharness");
+    if sh_dir.is_dir() {
+        dir_size_bytes(&sh_dir)
+    } else {
+        0
+    }
+}
+
 pub fn prune_sessions(root: &Path, opts: PruneOptions) -> Result<PruneReport, String> {
     let has_session_filter = opts.older_than_days.is_some()
         || opts.keep_recent.is_some()
         || opts.empty_only
         || opts.archived_only;
-    if !has_session_filter && !opts.gc_shared_blobs {
+    if !has_session_filter && !opts.gc_shared_blobs && !opts.prune_request_blobs {
         return Err(
-            "Specify at least one prune criterion (--days, --keep, --empty, --archived-only, or --gc-blobs)."
+            "Specify at least one prune criterion (--days, --keep, --empty, --archived-only, --gc-blobs, or --prune-requests)."
                 .to_owned(),
         );
     }
@@ -1099,14 +1130,23 @@ pub fn prune_sessions(root: &Path, opts: PruneOptions) -> Result<PruneReport, St
         }
     }
 
+    let excluded: HashSet<&str> = if opts.dry_run {
+        deleted_sessions.iter().map(String::as_str).collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut pruned_request_blobs = 0usize;
+    let mut freed_request_blob_bytes = 0u64;
+    if opts.prune_request_blobs {
+        let (count, bytes) = prune_model_request_blobs(root, &excluded, opts.dry_run)?;
+        pruned_request_blobs = count;
+        freed_request_blob_bytes = bytes;
+    }
+
     let mut pruned_shared_blobs = 0usize;
     let mut freed_shared_blob_bytes = 0u64;
     if opts.gc_shared_blobs {
-        let excluded: HashSet<&str> = if opts.dry_run {
-            deleted_sessions.iter().map(String::as_str).collect()
-        } else {
-            HashSet::new()
-        };
         let (count, bytes) = gc_shared_blobs(root, &excluded, opts.dry_run)?;
         pruned_shared_blobs = count;
         freed_shared_blob_bytes = bytes;
@@ -1118,7 +1158,73 @@ pub fn prune_sessions(root: &Path, opts: PruneOptions) -> Result<PruneReport, St
         freed_session_bytes,
         pruned_shared_blobs,
         freed_shared_blob_bytes,
+        pruned_request_blobs,
+        freed_request_blob_bytes,
     })
+}
+
+/// Removes archived full-prefix `model_request.input` blobs from unlocked sessions
+/// while preserving every blob referenced by checkpoints, artifacts, manifests, or
+/// tool results so replay, resume, branching, and rollback remain intact.
+fn prune_model_request_blobs(
+    root: &Path,
+    excluded_sessions: &HashSet<&str>,
+    dry_run: bool,
+) -> Result<(usize, u64), String> {
+    let base = sessions_root(root);
+    if !base.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut pruned = 0usize;
+    let mut freed = 0u64;
+    for entry in fs::read_dir(&base).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            if excluded_sessions.contains(name) {
+                continue;
+            }
+        }
+        if probe_session_locked(&dir) {
+            continue;
+        }
+        let Ok((events, _)) = read_events(&dir) else {
+            continue;
+        };
+        let mut protected = HashSet::new();
+        let mut req_hashes = HashSet::new();
+        for ev in &events {
+            if ev.kind == "model_request" {
+                if let Some(h) = ev.data.get("input").and_then(Value::as_str) {
+                    if is_sha256_hex(h) {
+                        req_hashes.insert(h.to_owned());
+                    }
+                }
+            } else {
+                collect_hashes_in_value(&ev.data, &mut protected);
+            }
+        }
+        let blobs_dir = dir.join("blobs");
+        for hash in req_hashes {
+            if protected.contains(&hash) {
+                continue;
+            }
+            let path = blobs_dir.join(&hash);
+            if !path.is_file() {
+                continue;
+            }
+            let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if !dry_run {
+                fs::remove_file(&path).map_err(|e| e.to_string())?;
+            }
+            pruned += 1;
+            freed = freed.saturating_add(len);
+        }
+    }
+    Ok((pruned, freed))
 }
 
 fn is_sha256_hex(s: &str) -> bool {
@@ -1547,5 +1653,44 @@ mod tests {
         let ts = generate_session_name(dir.path(), None).unwrap();
         assert!(ts.starts_with("s-"));
         assert!(validate_session_name(&ts).is_ok());
+    }
+
+    #[test]
+    fn prune_request_blobs_reclaims_prefix_snapshots_without_breaking_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_dir = dir.path().join(".sourceharness/sessions/heavy");
+        fs::create_dir_all(sess_dir.join("blobs")).unwrap();
+        let mut journal = crate::session::journal::Journal::open(&sess_dir).unwrap();
+        let req_blob = journal.store_json(&json!({"model": "m", "input": vec!["x"; 500]})).unwrap();
+        let art = journal.artifact(1, json!({"kind": "workspace", "path": "a.txt"}), b"hello").unwrap();
+        journal.append(1, "user", json!({"text": "hi", "profile": {}})).unwrap();
+        journal.append(1, "model_request", json!({"round": 1, "attempt": 1, "input": req_blob})).unwrap();
+        let out_blob = journal.store_json(&json!([{"type": "message", "content": [{"type": "output_text", "text": "done"}]}])).unwrap();
+        let raw_blob = journal.store_json(&json!({"id": "resp-1"})).unwrap();
+        journal.append(1, "model_response", json!({"request": 2, "round": 1, "output": out_blob, "raw_response": raw_blob, "final_text": "done"})).unwrap();
+        drop(journal);
+
+        assert!(sess_dir.join("blobs").join(&req_blob).is_file());
+        let dry = prune_sessions(
+            dir.path(),
+            PruneOptions {
+                prune_request_blobs: true,
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dry.pruned_request_blobs, 1);
+        assert!(dry.freed_request_blob_bytes > 0);
+        assert!(sess_dir.join("blobs").join(&req_blob).is_file());
+
+        let live = prune_sessions(dir.path(), PruneOptions::default_policy(false)).unwrap();
+        assert_eq!(live.pruned_request_blobs, 1);
+        assert!(!sess_dir.join("blobs").join(&req_blob).is_file());
+        // Artifact & response blobs must remain intact and Session must still open/replay cleanly.
+        assert!(sess_dir.join("blobs").join(&art.revision).is_file());
+        assert!(sess_dir.join("blobs").join(&out_blob).is_file());
+        let reopened = crate::session::Session::open(dir.path(), "heavy", crate::session::Options::default()).unwrap();
+        assert!(!reopened.is_pending().unwrap());
     }
 }
