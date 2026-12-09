@@ -42,24 +42,27 @@ pub struct RuntimeLimits {
     pub max_list_entries: usize,
     /// Maximum conversation entries replayed from `events.jsonl` on TUI cold start (`0` = all).
     pub max_replay_turns: usize,
+    /// Consecutive repeated-failure pause threshold for loop guard (`0` = disabled; `exec` stall uses `2x`).
+    pub loop_guard_threshold: usize,
 }
 
 impl Default for RuntimeLimits {
     fn default() -> Self {
         Self {
-            max_turns: 50,
-            timeout_secs: 120,
-            context_window: 128_000,
-            handoff_soft_pct: 65,
-            handoff_hard_pct: 82,
-            max_handoffs_per_run: 12,
+            max_turns: 0,
+            timeout_secs: 600,
+            context_window: 256_000,
+            handoff_soft_pct: 80,
+            handoff_hard_pct: 90,
+            max_handoffs_per_run: 0,
             rot_gc_pct: 0,
-            exec_default_timeout_seconds: 60,
-            exec_max_timeout_seconds: 300,
-            exec_stream_limit_bytes: 512 * 1024,
-            max_file_bytes: 8 * 1024 * 1024,
-            max_list_entries: 20_000,
-            max_replay_turns: 40,
+            exec_default_timeout_seconds: 300,
+            exec_max_timeout_seconds: 1800,
+            exec_stream_limit_bytes: 4 * 1024 * 1024,
+            max_file_bytes: 32 * 1024 * 1024,
+            max_list_entries: 100_000,
+            max_replay_turns: 0,
+            loop_guard_threshold: 10,
         }
     }
 }
@@ -226,6 +229,9 @@ impl RuntimeLimits {
         if let Some(v) = parse_env::<usize>("SOURCE_HARNESS_MAX_REPLAY_TURNS") {
             self.max_replay_turns = v;
         }
+        if let Some(v) = parse_env::<usize>("SOURCE_HARNESS_LOOP_GUARD_THRESHOLD") {
+            self.loop_guard_threshold = v;
+        }
     }
 
     fn normalize(&mut self) {
@@ -285,7 +291,7 @@ fn load_gateway_config_inner(
         base_url: "https://api.openai.com/v1".to_owned(),
         api_key: String::new(),
         model: "gpt-4.1".to_owned(),
-        reasoning_effort: Some("low".to_owned()),
+        reasoning_effort: None,
         max_turns: limits.max_turns,
         timeout_secs: limits.timeout_secs,
         context_window: limits.context_window,
@@ -452,9 +458,9 @@ pub fn init_config_dir(dir: &Path) -> Result<InitReport, String> {
             model: Some(
                 non_empty_env("OPENAI_MODEL").unwrap_or_else(|| "gpt-4.1".to_owned()),
             ),
-            reasoning_effort: Some("low".to_owned()),
-            context_window: Some(128_000),
-            timeout_secs: Some(120),
+            reasoning_effort: None,
+            context_window: Some(256_000),
+            timeout_secs: Some(600),
         },
     );
     let default_model = ModelFile {
@@ -547,9 +553,10 @@ mod tests {
         assert_eq!(limits.exec_max_timeout_seconds, 1800);
         assert_eq!(limits.max_replay_turns, 200);
         // Unspecified fields keep built-in defaults.
-        assert_eq!(limits.handoff_soft_pct, 65);
-        assert_eq!(limits.handoff_hard_pct, 82);
-        assert_eq!(limits.max_file_bytes, 8 * 1024 * 1024);
+        assert_eq!(limits.handoff_soft_pct, 80);
+        assert_eq!(limits.handoff_hard_pct, 90);
+        assert_eq!(limits.max_file_bytes, 32 * 1024 * 1024);
+        assert_eq!(limits.loop_guard_threshold, 10);
     }
 
     #[test]
@@ -579,7 +586,7 @@ mod tests {
         assert_eq!(limits.timeout_secs, 300);
         assert_eq!(limits.max_replay_turns, 150);
         // Unspecified in both keeps built-in default.
-        assert_eq!(limits.handoff_soft_pct, 65);
+        assert_eq!(limits.handoff_soft_pct, 80);
     }
 
     #[test]

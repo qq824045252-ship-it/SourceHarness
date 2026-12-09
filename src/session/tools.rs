@@ -419,9 +419,9 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs) -> Reply {
     let outline_path = is_full_workspace_read
         .then(|| artifact.source["path"].as_str())
         .flatten();
-    let mut content = truncate_utf8_bytes(&text[start..end], 6144).0;
+    let mut content = truncate_utf8_bytes(&text[start..end], 65_536).0;
     if start + content.len() < end && outline_path.is_some() {
-        content = truncate_utf8_bytes(&text[start..end], 5120).0;
+        content = truncate_utf8_bytes(&text[start..end], 61_440).0;
     }
     loop {
         let stop = start + content.len();
@@ -440,7 +440,7 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs) -> Reply {
         if stop < end {
             result["next"] = json!({"result_ref": artifact.result_ref, "start_byte": stop, "end_byte": end});
             if let Some(path) = outline_path {
-                let outline = extract_outline(path, text, end_line, 32, 1024);
+                let outline = extract_outline(path, text, end_line, 128, 4096);
                 if !outline.is_empty() {
                     result["outline"] = json!(outline);
                 }
@@ -492,9 +492,9 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     Ok(res)
 }
 
-const MAX_SEARCH_HITS: usize = 100;
-const MAX_HITS_PER_FILE_IN_DIR: usize = 20;
-const MAX_DISTRIBUTION_FILES: usize = 20;
+const MAX_SEARCH_HITS: usize = 500;
+const MAX_HITS_PER_FILE_IN_DIR: usize = 100;
+const MAX_DISTRIBUTION_FILES: usize = 100;
 
 fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &ReadArgs) -> Reply {
     let pat = args.pattern.as_deref().unwrap_or("");
@@ -713,7 +713,7 @@ fn conflict(journal: &mut Journal, run: usize, path: &str, before: &Option<Strin
         error["revision"] = json!(artifact.revision);
         error["current_revision"] = json!(artifact.revision);
         error["result_ref"] = json!(artifact.result_ref);
-        error["preview"] = json!(truncate_utf8_bytes(content, 512).0);
+        error["preview"] = json!(truncate_utf8_bytes(content, 4096).0);
     } else {
         error["current_revision"] = Value::Null;
         error["reason"] = json!("The live file is absent. Read the path to confirm before recreating it.");
@@ -728,7 +728,7 @@ pub(super) fn add_conflict_diff(journal: &mut Journal, run: usize, result: &mut 
         std::str::from_utf8(&prev).map_err(|e| e.to_string())?,
         std::str::from_utf8(&curr).map_err(|e| e.to_string())?,
     ).to_string();
-    let (preview, clipped) = truncate_utf8_bytes(&diff, 1024);
+    let (preview, clipped) = truncate_utf8_bytes(&diff, 8192);
     let artifact = journal.artifact(run, json!({"kind": "diff", "path": result["path"], "before": before, "after": after}), diff.as_bytes())?;
     result["diff"] = json!(preview);
     if clipped { result["diff_ref"] = json!(artifact.result_ref); }

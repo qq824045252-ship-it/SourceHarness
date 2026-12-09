@@ -41,7 +41,7 @@ pub struct WorkspaceConfig {
 
 impl WorkspaceConfig {
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), max_file_bytes: 8 * 1024 * 1024, max_list_entries: 20_000 }
+        Self { root: root.into(), max_file_bytes: 32 * 1024 * 1024, max_list_entries: 100_000 }
     }
 }
 

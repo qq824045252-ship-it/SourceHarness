@@ -10,9 +10,9 @@ use std::fs;
 use std::path::Path;
 
 /// Hard ceiling for the rendered seed. Deterministic truncation keeps replays byte-identical.
-const MAX_SEED_BYTES: usize = 12 * 1024;
+const MAX_SEED_BYTES: usize = 64 * 1024;
 /// Above this many changed files only the first entries are rendered; the full list becomes an artifact.
-const MAX_TOUCHED_FILES: usize = 40;
+const MAX_TOUCHED_FILES: usize = 150;
 /// Soft handoffs wait this many rounds after the previous handoff; hard handoffs never wait.
 const MIN_ROUNDS_BETWEEN_HANDOFFS: usize = 3;
 /// Minimum input token utilization (%) before timeline-based ContextRotGc can trigger.
@@ -22,22 +22,22 @@ const ROT_GC_MIN_TOOL_BYTES: u64 = 1024;
 /// Single-rollback byte delta that can trigger ContextRotGc directly.
 const ROT_GC_ROLLBACK_BYTES: u64 = 4096;
 /// Maximum rendered UTF-8 bytes for active ledger entries (excluding section headers).
-const MAX_LEDGER_BYTES: usize = 1500;
+const MAX_LEDGER_BYTES: usize = 6 * 1024;
 /// Maximum rendered UTF-8 bytes for L1 working set preloads (excluding section header).
-const MAX_WORKING_SET_BYTES: usize = 4096;
+const MAX_WORKING_SET_BYTES: usize = 32 * 1024;
 /// Maximum bytes per preloaded workspace file snippet in L1.
-const MAX_WORKING_FILE_BYTES: usize = 1500;
+const MAX_WORKING_FILE_BYTES: usize = 6 * 1024;
 /// Maximum workspace files preloaded into L1.
-const MAX_WORKING_FILES: usize = 2;
+const MAX_WORKING_FILES: usize = 8;
 /// Maximum bytes for the latest failed non-stale validation preview in L1.
-const MAX_WORKING_FAILURE_BYTES: usize = 1024;
+const MAX_WORKING_FAILURE_BYTES: usize = 6 * 1024;
 /// The out-of-band turn asks for one compact JSON note and no tool calls.
 const HANDOFF_NOTE_PROMPT: &str = "Checkpoint for the next context window. Do not call tools. Reply with a single JSON object and nothing else: \
 {\"completed\":[\"...\"],\"in_progress\":\"...\",\"remaining\":[\"...\"],\"decisions\":[\"...\"],\"dead_ends\":[\"...\"],\"supersedes\":[\"D1\"],\"next_reads\":[\"...\"]}. \
 Keep every string short and factual. List only NEW decisions/dead_ends from this epoch; use supersedes to retire obsolete D*/X* IDs.";
 /// Bounds applied to model-written note fields so a runaway answer cannot flood the seed.
-const MAX_NOTE_ITEMS: usize = 12;
-const MAX_NOTE_TEXT: usize = 500;
+const MAX_NOTE_ITEMS: usize = 30;
+const MAX_NOTE_TEXT: usize = 1200;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -930,7 +930,7 @@ fn build_working_set(
                 .unwrap_or("")
                 .trim();
             if !raw.is_empty() {
-                let (preview, _) = truncate_head_tail_utf8(raw, MAX_WORKING_FAILURE_BYTES, 256);
+                let (preview, _) = truncate_head_tail_utf8(raw, MAX_WORKING_FAILURE_BYTES, 1536);
                 let candidate = FailedCheckSnippet {
                     check: failed_state.check.clone(),
                     exit_code: event.data["exit_code"].as_i64().map(|c| c as i32),
@@ -1005,7 +1005,7 @@ fn build_working_set(
         if text.trim().is_empty() {
             continue;
         }
-        let (snippet, truncated) = truncate_head_tail_utf8(text, MAX_WORKING_FILE_BYTES, 900);
+        let (snippet, truncated) = truncate_head_tail_utf8(text, MAX_WORKING_FILE_BYTES, 3584);
         let entry = WorkingFileSnippet {
             path,
             total_lines: line_count(&bytes),
@@ -1414,8 +1414,8 @@ mod tests {
             "check":"test","program_revision":"runner","passed":false,"exit_code":1,
             "streams":{"stderr":session.journal.put(b"same diagnostic").unwrap()},
         });
-        for (round, expected) in [(1, "observe"), (2, "warn")] {
-            let signal = guard::compact_signal(&session.journal, 1, round, "validate", &json!({}), &failed, "ws-a");
+        for (round, expected) in [(1, "observe"), (2, "observe"), (3, "observe"), (4, "warn")] {
+            let signal = guard::compact_signal(&session.journal, 1, round, "validate", &json!({}), &failed, "ws-a", 5);
             assert_eq!(signal["state"], expected);
             session.journal.append(1, "tool_result", json!({
                 "name":"validate","round":round,"guard":signal,
@@ -1427,10 +1427,10 @@ mod tests {
             "workspace_revision":base,"packet":"p","seed_input":seed,"seed_bytes":6,
             "pre_handoff_input_tokens":null,
         })).unwrap();
-        let third = guard::compact_signal(&session.journal, 1, 3, "validate", &json!({}), &failed, "ws-a");
-        assert_eq!(third["kind"], "VALIDATION_OSCILLATION");
-        assert_eq!(third["count"], 3);
-        assert_eq!(third["state"], "pause");
+        let fifth = guard::compact_signal(&session.journal, 1, 5, "validate", &json!({}), &failed, "ws-a", 5);
+        assert_eq!(fifth["kind"], "VALIDATION_OSCILLATION");
+        assert_eq!(fifth["count"], 5);
+        assert_eq!(fifth["state"], "pause");
     }
 
     fn gateway_config(context_window: usize) -> GatewayConfig {
@@ -1539,15 +1539,15 @@ mod tests {
     }
 
     #[test]
-    fn ledger_evicts_oldest_entries_above_1500b_after_applying_supersedes() {
+    fn ledger_evicts_oldest_entries_above_budget_after_applying_supersedes() {
         let mut prev = Ledger::default();
         let first_batch = SemanticNote {
-            decisions: (1..=6).map(|i| format!("Decision {i}: {}", "a".repeat(260))).collect(),
+            decisions: (1..=6).map(|i| format!("Decision {i}: {}", "a".repeat(1100))).collect(),
             ..SemanticNote::default()
         };
         prev = merge_ledger(prev, Some(&first_batch), 1);
         assert!(rendered_ledger_bytes(&prev.entries) <= MAX_LEDGER_BYTES);
-        // 6 * ~280B > 1500B, so smallest ID (D1) was evicted while newest (D6) survived.
+        // 6 * ~580B > MAX_LEDGER_BYTES, so smallest ID (D1) was evicted while newest (D6) survived.
         assert!(!prev.entries.iter().any(|e| e.id == "D1"));
         assert!(prev.entries.iter().any(|e| e.id == "D6"));
 
@@ -1610,9 +1610,9 @@ mod tests {
                 original_prompt: "Core task".to_owned(),
                 steering_history: vec!["Core correction".to_owned()],
                 workspace_revision: "rev1".to_owned(),
-                touched_files: (0..40)
+                touched_files: (0..150)
                     .map(|i| TouchedFile {
-                        path: format!("very/long/path/module_{i:02}/{}.rs", "segment_".repeat(30)),
+                        path: format!("very/long/path/module_{i:03}/{}.rs", "segment_".repeat(55)),
                         change: "modified".to_owned(),
                         lines: Some(100),
                         bytes: Some(2000),
@@ -1659,13 +1659,15 @@ mod tests {
     #[test]
     fn working_set_preloads_failed_check_and_active_files_from_current_revision() {
         let root = tempfile::tempdir().unwrap();
+        let names = ["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs", "f6.rs", "f7.rs", "f8.rs"];
         fs::write(root.path().join("alpha.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
-        fs::write(root.path().join("beta.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
-        fs::write(root.path().join("gamma.rs"), "pub fn gamma() -> i32 { 3 }\n").unwrap();
+        for (i, name) in names.iter().enumerate() {
+            fs::write(root.path().join(name), format!("pub fn f{}() -> i32 {{ {} }}\n", i + 1, i + 1)).unwrap();
+        }
         let mut session = open(root.path());
         let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Fix alpha and beta.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Fix alpha and f1.", "profile": {}, "workspace_revision_at_start": base,
         })).unwrap();
         fs::write(root.path().join("alpha.rs"), "pub fn alpha() -> i32 { 42 }\n").unwrap();
         let rev_after = validation::save_workspace(&session.ctx, &session.journal).unwrap();
@@ -1679,8 +1681,10 @@ mod tests {
         })).unwrap();
 
         let cp = session.checkpoint().unwrap();
+        let mut next_reads: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        next_reads.push("missing.rs".to_owned());
         let note = SemanticNote {
-            next_reads: vec!["beta.rs".to_owned(), "missing.rs".to_owned()],
+            next_reads,
             ..SemanticNote::default()
         };
         record(&mut session, &cp, HandoffTrigger::HardBudget, Some(note), false, None, Some(40)).unwrap();
@@ -1688,18 +1692,17 @@ mod tests {
         assert!(seed.contains("# Working Set"), "{seed}");
         assert!(seed.contains("## Failed Check: unit (exit 1) [r9]"), "{seed}");
         assert!(seed.contains("assertion failed: alpha() == 99"), "{seed}");
-        assert!(seed.contains("## beta.rs (1 lines, full)"), "{seed}");
-        assert!(seed.contains("pub fn beta() -> i32 { 2 }"), "{seed}");
-        assert!(seed.contains("## alpha.rs (1 lines, full)"), "{seed}");
-        assert!(seed.contains("pub fn alpha() -> i32 { 42 }"), "{seed}");
-        assert!(!seed.contains("gamma.rs"), "cap of 2 working set files must exclude gamma.rs: {seed}");
+        assert!(seed.contains("## f1.rs (1 lines, full)"), "{seed}");
+        assert!(seed.contains("pub fn f1() -> i32 { 1 }"), "{seed}");
+        assert!(seed.contains("## f8.rs (1 lines, full)"), "{seed}");
+        assert!(!seed.contains("## alpha.rs"), "cap of 8 working set files must exclude 9th candidate alpha.rs: {seed}");
         let packet = stored_packet(&session);
-        assert_eq!(packet["working_set"]["files"].as_array().unwrap().len(), 2);
+        assert_eq!(packet["working_set"]["files"].as_array().unwrap().len(), 8);
         assert_eq!(packet["working_set"]["failed_check"]["check"], "unit");
 
         // Reopen replay stays byte-identical even if disk changes afterward.
         let before = serde_json::to_vec(&session.checkpoint().unwrap().input).unwrap();
-        fs::write(root.path().join("beta.rs"), "changed after handoff\n").unwrap();
+        fs::write(root.path().join("f1.rs"), "changed after handoff\n").unwrap();
         drop(session);
         let reopened = open(root.path());
         assert_eq!(serde_json::to_vec(&reopened.checkpoint().unwrap().input).unwrap(), before);
@@ -1739,9 +1742,9 @@ mod tests {
                 original_prompt: "Core task".to_owned(),
                 steering_history: vec!["Core steer".to_owned()],
                 workspace_revision: "rev1".to_owned(),
-                touched_files: (0..40)
+                touched_files: (0..150)
                     .map(|i| TouchedFile {
-                        path: format!("src/mod_{i:02}/{}.rs", "path_".repeat(42)),
+                        path: format!("src/mod_{i:03}/{}.rs", "path_".repeat(90)),
                         change: "modified".to_owned(),
                         lines: Some(10),
                         bytes: Some(200),

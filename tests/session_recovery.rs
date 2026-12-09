@@ -46,6 +46,7 @@ fn answer(text: &str) -> Value {
 fn start_chat(root: &Path, gateway: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_source_harness"))
         .args(["chat", "--root", root.to_str().unwrap(), "--session", "acceptance"])
+        .env("SOURCE_HARNESS_HOME", root.join(".sourceharness-test-home"))
         .env("OPENAI_BASE_URL", gateway)
         .env("OPENAI_MODEL", "fixture")
         .env_remove("SOURCE_HARNESS_TEST_INTERRUPT")
@@ -97,6 +98,7 @@ fn invoke_with_interruption(root: &Path, gateway: &str, interrupt: Option<&str>,
     command
         .args(args)
         .args(["--root", root.to_str().unwrap(), "--session", "acceptance"])
+        .env("SOURCE_HARNESS_HOME", root.join(".sourceharness-test-home"))
         .env("OPENAI_BASE_URL", gateway)
         .env("OPENAI_MODEL", "fixture")
         .env_remove("SOURCE_HARNESS_TEST_INTERRUPT");
@@ -186,7 +188,7 @@ fn acknowledged_prompt_and_steer_survive_a_stop_during_the_model_request() {
 #[test]
 fn a_followup_waits_until_a_paused_run_resumes_and_finishes() {
     let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("notes.txt"), "0123456789".repeat(8)).unwrap();
+    fs::write(root.path().join("notes.txt"), "0123456789".repeat(25)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
     let (upstream, started) = mpsc::channel();
@@ -197,7 +199,7 @@ fn a_followup_waits_until_a_paused_run_resumes_and_finishes() {
         upstream.send(()).unwrap();
         accepted.recv_timeout(Duration::from_secs(10)).unwrap();
         respond(initial, call("count_1", "read", json!({"path":"notes.txt","start_byte":0,"end_byte":1})));
-        let limit = source_harness::transport::GatewayConfig::default().max_turns;
+        let limit = 10usize;
         for turn in 2..=limit {
             let (mut pending, _) = listener.accept().unwrap();
             let body = request(&mut pending);
@@ -216,7 +218,17 @@ fn a_followup_waits_until_a_paused_run_resumes_and_finishes() {
         respond(followup, answer("B done."));
     });
 
-    let mut child = start_chat(root.path(), &gateway);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["chat", "--root", root.path().to_str().unwrap(), "--session", "acceptance", "--max-turns", "10"])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env_remove("SOURCE_HARNESS_TEST_INTERRUPT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let logs = chat_logs(&mut child);
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, "Task A").unwrap();
@@ -561,7 +573,7 @@ fn compact_resumes_past_the_old_limit_without_turn_reminders() {
     let root = fixture.path().join("workspace");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("short.txt"), "short\n").unwrap();
-    fs::write(root.join("long.txt"), "line\n".repeat(2800)).unwrap();
+    fs::write(root.join("long.txt"), "line\n".repeat(30_000)).unwrap();
     let checks = fixture.path().join("checks.json");
     fs::write(&checks, json!({
         "acceptance":{"program":env!("CARGO_BIN_EXE_source_harness"),"args":["--help"]}
@@ -570,8 +582,8 @@ fn compact_resumes_past_the_old_limit_without_turn_reminders() {
     let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut prior = None;
-        let limit = source_harness::transport::GatewayConfig::default().max_turns;
-        assert_eq!(limit, 50);
+        assert_eq!(source_harness::transport::GatewayConfig::default().max_turns, 0);
+        let limit = 20usize;
         for round in 1..=limit {
             let (stream, req) = compact_round(&listener, &mut prior);
             assert!(!req["input"].to_string().contains("[Budget"));
@@ -587,7 +599,7 @@ fn compact_resumes_past_the_old_limit_without_turn_reminders() {
                 }
                 1 => {
                     assert!(last_output(&req).contains("More: read("));
-                    assert!(last_output(&req).len() <= 8192);
+                    assert!(last_output(&req).len() <= source_harness::budget::MAX_RESPONSE_BYTES);
                     respond(stream, call("validate_late", "validate", json!({"check":null,"limit":1})));
                 }
                 2 => respond(stream, call("last_batch", "read", json!({"paths":["short.txt","long.txt"]}))),
@@ -598,9 +610,9 @@ fn compact_resumes_past_the_old_limit_without_turn_reminders() {
         assert!(!last_output(&req).contains("[Budget"));
         respond(stream, answer("Validated and finished."));
     });
-    let stopped = invoke(&root, &gateway, true, &["agent", "--checks", checks.to_str().unwrap(), "--prompt", "Inspect and verify."]);
+    let stopped = invoke(&root, &gateway, true, &["agent", "--checks", checks.to_str().unwrap(), "--max-turns", "20", "--prompt", "Inspect and verify."]);
     assert_eq!(stopped.status.code(), Some(86), "{}", String::from_utf8_lossy(&stopped.stderr));
-    let args = ["agent", "--checks", checks.to_str().unwrap(), "--resume"];
+    let args = ["agent", "--checks", checks.to_str().unwrap(), "--max-turns", "20", "--resume"];
     let paused = invoke(&root, &gateway, false, &args);
     assert!(!paused.status.success());
     assert!(String::from_utf8_lossy(&paused.stderr).contains("Model turn limit reached"));
@@ -697,14 +709,16 @@ fn compact_guard_pauses_and_chat_accepts_steer() {
         let mut prior = None;
         let (stream, _) = compact_round(&listener, &mut prior);
         respond_many(stream, vec![call("first", "validate", json!({})), call("same_round", "validate", json!({}))]);
-        let (stream, req) = compact_round(&listener, &mut prior);
-        assert!(last_output(&req).starts_with("FAIL acceptance"));
-        assert!(!last_output(&req).contains("VALIDATION_OSCILLATION"));
-        respond(stream, call("second", "validate", json!({})));
+        for round in 2..=9 {
+            let (stream, req) = compact_round(&listener, &mut prior);
+            assert!(last_output(&req).starts_with("FAIL acceptance"));
+            assert!(!last_output(&req).contains("VALIDATION_OSCILLATION"));
+            respond(stream, call(&format!("round_{round}"), "validate", json!({})));
+        }
         let (stream, req) = compact_round(&listener, &mut prior);
         assert!(last_output(&req).contains("VALIDATION_OSCILLATION"));
         respond_many(stream, vec![
-            call("third", "validate", json!({})),
+            call("tenth", "validate", json!({})),
             call("skipped", "write", json!({"path":"unexpected.txt","content":"unwanted"})),
         ]);
         let (stream, req) = compact_round(&listener, &mut prior);
@@ -720,6 +734,7 @@ fn compact_guard_pauses_and_chat_accepts_steer() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("Loop guard paused"));
     let mut chat = Command::new(env!("CARGO_BIN_EXE_source_harness"))
         .args(["chat", "--root", root.to_str().unwrap(), "--session", "acceptance", "--checks", path])
+        .env("SOURCE_HARNESS_HOME", root.join(".sourceharness-test-home"))
         .env("OPENAI_BASE_URL", &gateway)
         .env("OPENAI_MODEL", "fixture")
         .stdin(Stdio::piped())
@@ -750,9 +765,9 @@ fn compact_exec_runs_in_workspace_handles_timeout_and_folds_output() {
     let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
 
     let long_cmd = if cfg!(windows) {
-        "python -c \"print('x' * 2500); print('FOLDED_TAIL')\""
+        "python -c \"print('x' * 35000); print('FOLDED_TAIL')\""
     } else {
-        "python3 -c \"print('x' * 2500); print('FOLDED_TAIL')\""
+        "python3 -c \"print('x' * 35000); print('FOLDED_TAIL')\""
     };
     let sleep_cmd = if cfg!(windows) {
         "python -c \"import time; time.sleep(10)\""
@@ -788,9 +803,9 @@ fn compact_exec_runs_in_workspace_handles_timeout_and_folds_output() {
         assert!(last_output(&req).starts_with("EXEC_TIMEOUT"), "{}", last_output(&req));
 
         respond_many(stream, vec![
-            call("too_long", "exec", json!({"command":"#".repeat(32769)})),
-            call("over_timeout", "exec", json!({"command": ok_cmd, "timeout_seconds": 301})),
-            call("max_timeout", "exec", json!({"command": ok_cmd, "timeout_seconds": 300})),
+            call("too_long", "exec", json!({"command":"#".repeat(131_073)})),
+            call("over_timeout", "exec", json!({"command": ok_cmd, "timeout_seconds": 1801})),
+            call("max_timeout", "exec", json!({"command": ok_cmd, "timeout_seconds": 1800})),
         ]);
         let (stream, req) = compact_round(&listener, &mut prior);
         let items = req["input"].as_array().unwrap();
@@ -807,7 +822,7 @@ fn compact_exec_runs_in_workspace_handles_timeout_and_folds_output() {
     assert!(events.iter().any(|event| event["kind"] == "exec_receipt" && event["data"]["delivery"] == "folded"));
     let timeouts: Vec<_> = events.iter().filter(|event| event["kind"] == "exec_intent")
         .map(|event| event["data"]["timeout_seconds"].as_u64().unwrap()).collect();
-    assert_eq!(timeouts, [60, 1, 300]);
+    assert_eq!(timeouts, [300, 1, 1800]);
 }
 
 #[test]
@@ -1052,10 +1067,10 @@ fn phase2_intra_turn_parallel_validation_and_phase3_prefix_preserving_branch() {
     });
     let res2 = Command::new(env!("CARGO_BIN_EXE_source_harness"))
         .args(["agent", "--root", root.to_str().unwrap(), "--session", "alt", "--checks", checks.to_str().unwrap(), "--resume"])
+        .env("SOURCE_HARNESS_HOME", root.join(".sourceharness-test-home"))
         .env("OPENAI_BASE_URL", &gateway)
         .env("OPENAI_API_KEY", "fixture-key")
         .env("OPENAI_MODEL", "fixture")
-        .env("OPENAI_REASONING_EFFORT", "low")
         .env_remove("SOURCE_HARNESS_TEST_INTERRUPT")
         .output().unwrap();
     assert!(res2.status.success(), "{}", String::from_utf8_lossy(&res2.stderr));

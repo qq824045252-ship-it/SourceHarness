@@ -11,7 +11,7 @@ use std::fmt::Write;
 macro_rules! instructions_with_host {
     ($host:literal) => {
         concat!(
-            "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. For exec, pass command (POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs), or optional argv=[\"program\", ...] for a single non-shell binary when avoiding shell quoting (never wrap bash/sh in argv); pass stdin (e.g. command=\"python -\", stdin=\"...\") instead of creating temporary helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.",
+            "You are a capable coding agent working in the user's workspace. Understand the problem thoroughly, inspect relevant code and context before editing, implement clean solutions, and verify your changes with builds or tests when appropriate. Prefer read over shell grep/cat/sed for exploring code: read(path=\".\") lists workspace files, read(paths=[...]) batches up to 32 files, and read(path=\"...\", pattern=\"...\") searches text or regex with optional glob filters; read headers report line count, bytes, and line endings (lf/crlf). Prefer edit for targeted updates to existing files (including atomic multi-file changesets via files=[...]), and write for creating new files or full rewrites; clean up any temporary files you create. Use exec with command (POSIX shell string via the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or argv=[\"program\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv); pass stdin (e.g. command=\"python -\", stdin=\"...\") for inline scripts. If the user explicitly requests a strict output format (such as raw JSON), match it exactly; otherwise respond clearly and concisely with what you changed and verified.",
             $host
         )
     };
@@ -25,7 +25,7 @@ pub(super) const INSTRUCTIONS: &str = instructions_with_host!(
 pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: macOS.");
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: Linux.");
-const MAX_READ_PATHS: usize = 8;
+const MAX_READ_PATHS: usize = 32;
 
 pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value> {
     let text = json!({"type":"string"});
@@ -40,7 +40,7 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                 "argv":{"type":"array","items":text,"minItems":1},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
-        definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 8 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",
+        definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"glob":text,"history":{"type":"boolean"},"start_line":line,"end_line":line,"line_count":line,"start_byte":byte,"end_byte":byte}), &[]),
         definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
@@ -85,7 +85,7 @@ pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ar
     }
     let batch: ReadPaths = match parse(args) { Ok(b) => b, Err(e) => return Ok(e) };
     if !(1..=MAX_READ_PATHS).contains(&batch.paths.len()) {
-        return Ok(rejected("INVALID_ARGUMENT", "Use paths with 1 to 8 workspace-relative paths."));
+        return Ok(rejected("INVALID_ARGUMENT", &format!("Use paths with 1 to {MAX_READ_PATHS} workspace-relative paths.")));
     }
     let mut files = Vec::with_capacity(batch.paths.len());
     for path in batch.paths { files.push(read_one(ctx, journal, run, &json!({"path":path}))?); }
@@ -426,7 +426,7 @@ fn numbered_text(result: &Value, budget: usize) -> String {
                 let mut block = String::from("\nOutline (remaining symbols):");
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        if block.len() + s.len() + 1 > 1024 { break; }
+                        if block.len() + s.len() + 1 > 4096 { break; }
                         block.push('\n');
                         block.push_str(s);
                     }

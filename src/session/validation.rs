@@ -69,7 +69,7 @@ impl Commands {
                 }
                 if value.contains('\0') { return Err(format!("{name} env values must not contain NUL bytes")); }
             }
-            if !matches!(cmd.timeout_seconds.unwrap_or(120), 1..=900) { return Err(format!("{name} timeout_seconds must be in 1..=900")); }
+            if !matches!(cmd.timeout_seconds.unwrap_or(180), 1..=1800) { return Err(format!("{name} timeout_seconds must be in 1..=1800")); }
         }
         Ok(commands)
     }
@@ -216,10 +216,10 @@ pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool,
     let outcome = super::runner::run(&mut super::runner::RunSpec {
         launch: super::runner::Launch::Direct { program: &config.program, args: &config.args },
         cwd: dir,
-        timeout: Duration::from_secs(config.timeout_seconds.unwrap_or(120)),
+        timeout: Duration::from_secs(config.timeout_seconds.unwrap_or(180)),
         poll_interval: Duration::from_millis(40),
         stdin: None,
-        stream_limit: 64 * 1024,
+        stream_limit: 512 * 1024,
         env_overrides: &env,
         cancel: None,
         on_progress: None,
@@ -419,7 +419,7 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
     let outcome = super::runner::run(&mut super::runner::RunSpec {
         launch: super::runner::Launch::Direct { program: &prep.config.program, args: &prep.config.args },
         cwd: &prep.snapshot,
-        timeout: Duration::from_secs(prep.config.timeout_seconds.unwrap_or(120)),
+        timeout: Duration::from_secs(prep.config.timeout_seconds.unwrap_or(180)),
         poll_interval: Duration::from_millis(40),
         stdin: None,
         stream_limit: 8 * 1024 * 1024,

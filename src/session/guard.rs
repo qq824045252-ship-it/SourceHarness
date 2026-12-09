@@ -4,8 +4,6 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-const PAUSE_THRESHOLD: usize = 3;
-
 pub(super) fn compact_candidate(tool: &str, args: &Value, result: &Value) -> bool {
     if tool == "validate" && result["passed"] == false {
         return result["workspace_changed_during_check"] != true && result["input_revisions_stable"] != false;
@@ -36,11 +34,14 @@ fn empty_lookup(args: &Value, result: &Value) -> bool {
         && !words.any(|w| matches!(w, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-quit"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compact_signal(
     journal: &Journal, run: usize, round: usize, tool: &str, args: &Value, result: &Value, workspace: &str,
+    pause_threshold: usize,
 ) -> Value {
+    let pause_threshold = pause_threshold.max(2);
     if tool == "validate" && result["passed"] == false {
-        return validation_signal(journal, run, round, result, workspace);
+        return validation_signal(journal, run, round, result, workspace, pause_threshold);
     }
     let stall = match tool {
         "exec" if matches!(result["code"].as_str(), Some("EXEC_FAILED" | "EXEC_TIMEOUT")) || empty_lookup(args, result) => {
@@ -72,9 +73,10 @@ pub(super) fn compact_signal(
         if same_stall { stalled.insert(prior); }
         if !same_exact && !same_stall { break; }
     }
-    let (mut kind, mut count, mut state) = ("REPEATED_FAILURE", exact.len(), guard_state(exact.len(), PAUSE_THRESHOLD));
+    let (mut kind, mut count, mut state) = ("REPEATED_FAILURE", exact.len(), guard_state(exact.len(), pause_threshold));
     if let Some(stall) = stall {
-        let stalled_state = guard_state(stalled.len(), if tool == "exec" { 4 } else { PAUSE_THRESHOLD });
+        let exec_threshold = pause_threshold.saturating_mul(2);
+        let stalled_state = guard_state(stalled.len(), if tool == "exec" { exec_threshold } else { pause_threshold });
         if stalled_state > state {
             kind = stall;
             count = stalled.len();
@@ -106,7 +108,7 @@ fn normalized_stream(journal: &Journal, hash: &Value) -> Value {
     static VOLATILE: OnceLock<Regex> = OnceLock::new();
     let Some(bytes) = hash.as_str().and_then(|h| journal.get(h).ok()) else { return hash.clone() };
     let Ok(text) = std::str::from_utf8(&bytes) else { return hash.clone() };
-    if text.len() > 8192 { return hash.clone(); }
+    if text.len() > 65_536 { return hash.clone(); }
     let volatile = VOLATILE.get_or_init(|| Regex::new(concat!(
         r"(?i)\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?",
         r"|(?P<label>\b(?:timestamp|line|column|pid)[ \t:=#]+)\d+\b",
@@ -114,7 +116,7 @@ fn normalized_stream(journal: &Journal, hash: &Value) -> Value {
     json!(revision(volatile.replace_all(text, "$label<volatile>").as_bytes()))
 }
 
-fn validation_signal(journal: &Journal, run: usize, round: usize, result: &Value, workspace: &str) -> Value {
+fn validation_signal(journal: &Journal, run: usize, round: usize, result: &Value, workspace: &str, pause_threshold: usize) -> Value {
     let conditions = validation_conditions(result);
     let failed_revision = revision(format!("{workspace}/{conditions}").as_bytes());
     let detail = json!({"conditions":conditions,"exit":result["exit_code"],"timed_out":result["timed_out"],
@@ -149,7 +151,7 @@ fn validation_signal(journal: &Journal, run: usize, round: usize, result: &Value
         }
     }
     let count = repeated_rev.len().max(consecutive.len());
-    json!({"kind":"VALIDATION_OSCILLATION","state":guard_state(count, PAUSE_THRESHOLD).label(),
+    json!({"kind":"VALIDATION_OSCILLATION","state":guard_state(count, pause_threshold).label(),
         "count":count,"workspace_revision":workspace,"check":result["check"],
         "diagnostic":diagnostic,"failed_revision":failed_revision})
 }
@@ -163,14 +165,20 @@ mod tests {
     fn compact_detects_failed_workspace_oscillation_across_different_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
         let mut journal = Journal::open(dir.path()).unwrap();
-        for (round, ws, expected) in [(1, "a", "observe"), (2, "b", "observe"), (3, "a", "warn"), (4, "b", "warn"), (5, "a", "pause")] {
+        for (round, ws, expected) in [
+            (1, "a", "observe"), (2, "b", "observe"),
+            (3, "a", "observe"), (4, "b", "observe"),
+            (5, "a", "observe"), (6, "b", "observe"),
+            (7, "a", "warn"), (8, "b", "warn"),
+            (9, "a", "pause"),
+        ] {
             let result = json!({"check":"test","program_revision":"runner","passed":false,"exit_code":1,"streams":{"stderr":format!("diagnostic {round}")}});
-            let signal = compact_signal(&journal, 1, round, "validate", &json!({}), &result, ws);
+            let signal = compact_signal(&journal, 1, round, "validate", &json!({}), &result, ws, 5);
             assert_eq!(signal["state"], expected);
             journal.append(1, "tool_result", json!({"name":"validate", "round":round, "guard":signal})).unwrap();
         }
         journal.append(1, "steer", json!({"text":"Try a different approach."})).unwrap();
-        let after = compact_signal(&journal, 1, 6, "validate", &json!({}), &json!({"check":"test","program_revision":"runner","passed":false,"exit_code":1}), "a");
+        let after = compact_signal(&journal, 1, 10, "validate", &json!({}), &json!({"check":"test","program_revision":"runner","passed":false,"exit_code":1}), "a", 5);
         assert_eq!(after["state"], "observe");
     }
 
@@ -180,14 +188,14 @@ mod tests {
         let mut journal = Journal::open(dir.path()).unwrap();
         let args = json!({"path":"a.txt"});
         let err = json!({"status":"error","code":"FILE_NOT_FOUND"});
-        for (round, expected) in [(1, "observe"), (2, "warn"), (3, "pause")] {
-            let signal = compact_signal(&journal, 1, round, "read", &args, &err, "ws-1");
+        for (round, expected) in [(1, "observe"), (2, "observe"), (3, "observe"), (4, "warn"), (5, "pause")] {
+            let signal = compact_signal(&journal, 1, round, "read", &args, &err, "ws-1", 5);
             assert_eq!(signal["kind"], "REPEATED_FAILURE");
             assert_eq!(signal["state"], expected);
             journal.append(1, "tool_result", json!({"name":"read","round":round,"guard":signal})).unwrap();
         }
-        journal.append(1, "edit_receipt", json!({"operation":"1.4.1","status":"ok"})).unwrap();
-        let reset = compact_signal(&journal, 1, 4, "read", &args, &err, "ws-1");
+        journal.append(1, "edit_receipt", json!({"operation":"1.6.1","status":"ok"})).unwrap();
+        let reset = compact_signal(&journal, 1, 6, "read", &args, &err, "ws-1", 5);
         assert_eq!(reset["state"], "observe");
         assert_eq!(reset["count"], 1);
     }
@@ -198,11 +206,13 @@ mod tests {
         let mut journal = Journal::open(dir.path()).unwrap();
         for (round, code, kind, expected) in [
             (1, "TEXT_NOT_FOUND", "REPEATED_FAILURE", "observe"),
-            (2, "INVALID_ARGUMENT", "EDIT_ERROR_STREAK", "warn"),
-            (3, "AMBIGUOUS_MATCH", "EDIT_ERROR_STREAK", "pause"),
+            (2, "INVALID_ARGUMENT", "REPEATED_FAILURE", "observe"),
+            (3, "AMBIGUOUS_MATCH", "REPEATED_FAILURE", "observe"),
+            (4, "NO_OP_EDIT", "EDIT_ERROR_STREAK", "warn"),
+            (5, "TEXT_NOT_FOUND", "EDIT_ERROR_STREAK", "pause"),
         ] {
             let res = json!({"status":"error","code":code});
-            let signal = compact_signal(&journal, 1, round, "edit", &json!({"path":"app.py","round":round}), &res, "ws-1");
+            let signal = compact_signal(&journal, 1, round, "edit", &json!({"path":"app.py","round":round}), &res, "ws-1", 5);
             assert_eq!(signal["kind"], kind);
             assert_eq!(signal["state"], expected);
             journal.append(1, "tool_result", json!({"name":"edit","round":round,"guard":signal})).unwrap();
@@ -215,12 +225,14 @@ mod tests {
         let mut journal = Journal::open(dir.path()).unwrap();
         for (round, noise, expected) in [
             (1, "timestamp=100 line 12: missing", "observe"),
-            (2, "timestamp=200 line 88: missing", "warn"),
-            (3, "timestamp=300 line 99: missing", "pause"),
+            (2, "timestamp=200 line 88: missing", "observe"),
+            (3, "timestamp=300 line 99: missing", "observe"),
+            (4, "timestamp=400 line 101: missing", "warn"),
+            (5, "timestamp=500 line 102: missing", "pause"),
         ] {
             let err_hash = journal.put(noise.as_bytes()).unwrap();
             let res = json!({"check":"ci","program_revision":"p1","passed":false,"exit_code":1,"streams":{"stdout":"","stderr":err_hash}});
-            let signal = compact_signal(&journal, 1, round, "validate", &json!({}), &res, &format!("ws-{round}"));
+            let signal = compact_signal(&journal, 1, round, "validate", &json!({}), &res, &format!("ws-{round}"), 5);
             assert_eq!(signal["kind"], "VALIDATION_OSCILLATION");
             assert_eq!(signal["state"], expected);
             journal.append(1, "tool_result", json!({"name":"validate","round":round,"guard":signal})).unwrap();

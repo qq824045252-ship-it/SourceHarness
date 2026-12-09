@@ -69,7 +69,7 @@ fn overlapping_matches_need_unique_context() {
 fn pages_an_oversized_utf8_line_after_the_live_file_changes() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("output.txt");
-    let long = format!("{}\r\n", "字\"".repeat(3400));
+    let long = format!("{}\r\n", "字\"".repeat(36_000));
     fs::write(&path, format!("start\r\n{long}end\r\n")).unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
@@ -80,7 +80,7 @@ fn pages_an_oversized_utf8_line_after_the_live_file_changes() {
     let mut got = String::new();
     for _ in 0..16 {
         assert_eq!(reply["revision"], rev);
-        assert!(json_byte_len(&reply) <= 8192);
+        assert!(json_byte_len(&reply) <= crate::budget::MAX_RESPONSE_BYTES);
         got.push_str(reply["content"].as_str().unwrap());
         if reply["coverage"]["complete"] == true { break; }
         reply = read(&ctx, &mut journal, 1, &reply["next"]).unwrap();
@@ -536,7 +536,7 @@ fn head_tail_truncation_preserves_head_and_tail_within_budget_and_utf8() {
 fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
     let root = tempfile::tempdir().unwrap();
     let mut src = String::from("pub fn first_fn() {\n");
-    for i in 0..220 {
+    for i in 0..1200 {
         src.push_str(&format!("    let _x_{i} = {i}; // padding comment to force folding across page boundary\n"));
     }
     src.push_str("}\n\npub(crate) struct HiddenState {\n    pub count: usize,\n}\n\nimpl HiddenState {\n    pub fn tail_helper(&self) -> usize { self.count }\n}\n");
@@ -546,7 +546,7 @@ fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
 
     let full = read(&ctx, &mut journal, 1, &json!({"path": "big.rs"})).unwrap();
     assert_eq!(full["delivery"], "folded");
-    assert!(json_byte_len(&full) <= 8192);
+    assert!(json_byte_len(&full) <= crate::budget::MAX_RESPONSE_BYTES);
     let outline = full["outline"].as_array().expect("expected outline array");
     let joined = outline.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
     assert!(joined.contains("pub(crate) struct HiddenState"), "{joined}");
@@ -554,7 +554,7 @@ fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
     assert!(!joined.contains("pub fn first_fn"), "visible head symbol should not be duplicated: {joined}");
 
     let rendered = compact::present("read", &full, None).as_str().unwrap().to_owned();
-    assert!(rendered.len() <= 8192);
+    assert!(rendered.len() <= crate::budget::MAX_RESPONSE_BYTES);
     assert!(rendered.contains("Outline (remaining symbols):"), "{rendered}");
     assert!(rendered.contains("HiddenState"), "{rendered}");
 
@@ -568,7 +568,7 @@ fn search_truncates_long_lines_and_reports_per_file_distribution_without_starvat
     let root = tempfile::tempdir().unwrap();
     let mut noisy = String::new();
     for i in 0..35 {
-        noisy.push_str(&format!("needle_{i} {}\n", "x".repeat(400)));
+        noisy.push_str(&format!("needle_{i} {}\n", "x".repeat(700)));
     }
     fs::write(root.path().join("a_noisy.txt"), &noisy).unwrap();
     fs::write(root.path().join("z_target.txt"), "needle_important_hit\n").unwrap();

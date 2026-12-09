@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-const DEFAULT_MCP_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_MCP_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]

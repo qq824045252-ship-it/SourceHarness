@@ -7,8 +7,8 @@ use std::fmt;
 use std::io::BufReader;
 use std::time::Duration;
 
-pub const MAX_REQUEST_ATTEMPTS: usize = 4;
-const RETRY_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
+pub const MAX_REQUEST_ATTEMPTS: usize = 6;
+const RETRY_BACKOFF_MS: [u64; 5] = [1000, 2000, 4000, 8000, 15000];
 const RETRYABLE_HTTP_PREFIXES: [&str; 5] = [
     "HTTP 429:",
     "HTTP 500:",
@@ -102,17 +102,19 @@ impl GatewayConfig {
             base_url: env_or("OPENAI_BASE_URL", "https://api.openai.com/v1"),
             api_key: env_or("OPENAI_API_KEY", ""),
             model: env_or("OPENAI_MODEL", "gpt-4.1"),
-            reasoning_effort: Some(env_or("OPENAI_REASONING_EFFORT", "low")),
+            reasoning_effort: std::env::var("OPENAI_REASONING_EFFORT").ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("off")),
             max_turns: std::env::var("SOURCE_HARNESS_MAX_TURNS").ok()
-                .and_then(|value| value.trim().parse().ok()).unwrap_or(50),
+                .and_then(|value| value.trim().parse().ok()).unwrap_or(0),
             timeout_secs: std::env::var("OPENAI_TIMEOUT_SECS").ok()
-                .and_then(|value| value.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(120),
+                .and_then(|value| value.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(600),
             context_window: std::env::var("OPENAI_CONTEXT_WINDOW").ok()
-                .and_then(|value| value.trim().parse().ok()).unwrap_or(128_000),
-            handoff_soft_pct: 65,
-            handoff_hard_pct: 82,
+                .and_then(|value| value.trim().parse().ok()).unwrap_or(256_000),
+            handoff_soft_pct: 80,
+            handoff_hard_pct: 90,
             max_handoffs_per_run: std::env::var("SOURCE_HARNESS_MAX_HANDOFFS").ok()
-                .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(12),
+                .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0),
             // Shadow accounting is always on; switching epochs on rot is opt-in
             // because each switch re-pays the cached prefix. Measured at 5-6K
             // windows, a 40% trigger fired at 3-5 KB of stale reads and cost more
@@ -248,15 +250,17 @@ mod tests {
     fn retry_policy_retries_transient_http_and_io_with_exponential_backoff() {
         for status in ["HTTP 429: rate", "HTTP 500: err", "HTTP 502: gw", "HTTP 503: unavail", "HTTP 504: timeout"] {
             let err = TransportError::Http(status.to_owned());
-            assert_eq!(err.retry_delay(1), Some(Duration::from_millis(500)));
-            assert_eq!(err.retry_delay(2), Some(Duration::from_millis(1000)));
-            assert_eq!(err.retry_delay(3), Some(Duration::from_millis(2000)));
-            assert_eq!(err.retry_delay(4), None);
+            assert_eq!(err.retry_delay(1), Some(Duration::from_millis(1000)));
+            assert_eq!(err.retry_delay(2), Some(Duration::from_millis(2000)));
+            assert_eq!(err.retry_delay(3), Some(Duration::from_millis(4000)));
+            assert_eq!(err.retry_delay(4), Some(Duration::from_millis(8000)));
+            assert_eq!(err.retry_delay(5), Some(Duration::from_millis(15000)));
+            assert_eq!(err.retry_delay(6), None);
         }
         let reset = TransportError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
-        assert_eq!(reset.retry_delay(1), Some(Duration::from_millis(500)));
-        assert_eq!(reset.retry_delay(3), Some(Duration::from_millis(2000)));
-        assert_eq!(reset.retry_delay(4), None);
+        assert_eq!(reset.retry_delay(1), Some(Duration::from_millis(1000)));
+        assert_eq!(reset.retry_delay(5), Some(Duration::from_millis(15000)));
+        assert_eq!(reset.retry_delay(6), None);
 
         // Permanent errors must fail immediately without wasting retry budget.
         let refused = TransportError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));

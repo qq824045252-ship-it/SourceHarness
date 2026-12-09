@@ -741,7 +741,7 @@ impl Session {
     }
 
     fn fold_text_output(&mut self, run: usize, source: Value, text: String) -> Result<Value, String> {
-        const INLINE_LIMIT: usize = 6144;
+        const INLINE_LIMIT: usize = 65_536;
         let total_bytes = text.len();
         let total_lines = text.lines().count();
         if total_bytes > INLINE_LIMIT {
@@ -812,11 +812,12 @@ impl Session {
         action_args: Option<&Value>, result: Value, elapsed: u128, observer: &mut dyn RunObserver,
     ) -> Result<(Value, Option<Value>), String> {
         let raw_args = action_args.unwrap_or(&Value::Null);
-        let signal = guard::compact_candidate(&call.name, raw_args, &result)
+        let guard_threshold = self.limits.loop_guard_threshold;
+        let signal = (guard_threshold > 0 && guard::compact_candidate(&call.name, raw_args, &result))
             .then(|| {
                 result["workspace_revision"].as_str().map(str::to_owned)
                     .or_else(|| validation::workspace_version(&self.ctx, &self.journal).ok())
-                    .map(|ws| guard::compact_signal(&self.journal, run, round, &call.name, raw_args, &result, &ws))
+                    .map(|ws| guard::compact_signal(&self.journal, run, round, &call.name, raw_args, &result, &ws, guard_threshold))
             })
             .flatten();
         let delivered = compact::present(&call.name, &result, signal.as_ref().filter(|s| s["state"] != "observe"));

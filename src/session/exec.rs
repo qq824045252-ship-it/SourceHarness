@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-pub(super) const MAX_COMMAND_BYTES: usize = 32768;
-pub(super) const MAX_STDIN_BYTES: usize = 65536;
+pub(super) const MAX_COMMAND_BYTES: usize = 131_072;
+pub(super) const MAX_STDIN_BYTES: usize = 1_048_576;
 
 /// Quote-aware splitter for POSIX shell command chains (`;`, `\n`, `|`, `||`, `&`, `&&`).
 /// Shared by `exec` (search-command detection) and `output` (tool-family detection) so
@@ -178,7 +178,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     let (launch_mode, tool_family, is_search_cmd) = match (&args.command, &args.argv) {
         (Some(cmd), None) => {
             if cmd.trim().is_empty() || cmd.len() > MAX_COMMAND_BYTES {
-                return Ok(rejected("INVALID_ARGUMENT", "Supply a non-empty command of at most 32768 bytes."));
+                return Ok(rejected("INVALID_ARGUMENT", &format!("Supply a non-empty command of at most {MAX_COMMAND_BYTES} bytes.")));
             }
             (
                 super::runner::Launch::Shell(cmd.as_str()),
@@ -193,7 +193,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
                 || total_bytes > MAX_COMMAND_BYTES
                 || argv.iter().any(|a| a.contains('\0'))
             {
-                return Ok(rejected("INVALID_ARGUMENT", "Supply a non-empty argv array with a valid program and total length up to 32768 bytes."));
+                return Ok(rejected("INVALID_ARGUMENT", &format!("Supply a non-empty argv array with a valid program and total length up to {MAX_COMMAND_BYTES} bytes.")));
             }
             let program = Path::new(&argv[0]);
             let family = match super::runner::unwrap_posix_shell_launch(program, &argv[1..]) {

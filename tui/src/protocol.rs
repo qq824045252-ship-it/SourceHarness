@@ -135,8 +135,8 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
             session: val["session"].as_str().unwrap_or("default").to_owned(),
             cwd: val["cwd"].as_str().unwrap_or(".").to_owned(),
             model: val["model"].as_str().unwrap_or("unknown").to_owned(),
-            context_window: val["context_window"].as_u64().unwrap_or(128_000) as usize,
-            max_turns: val["max_turns"].as_u64().unwrap_or(50) as usize,
+            context_window: val["context_window"].as_u64().unwrap_or(256_000) as usize,
+            max_turns: val["max_turns"].as_u64().unwrap_or(0) as usize,
             rot_gc_pct: val["rot_gc_pct"].as_u64().unwrap_or(0) as usize,
             title: val["title"].as_str().map(str::to_owned),
             parent_session: val["parent_session"].as_str().map(str::to_owned),
@@ -145,7 +145,7 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
         "run_start" => Some(WireEvent::RunStart {
             session: val["session"].as_str().unwrap_or("default").to_owned(),
             model: val["model"].as_str().unwrap_or("unknown").to_owned(),
-            context_window: val["context_window"].as_u64().unwrap_or(128_000) as usize,
+            context_window: val["context_window"].as_u64().unwrap_or(256_000) as usize,
         }),
         "turn_start" => Some(WireEvent::TurnStart {
             turn: val["turn"].as_u64().unwrap_or(0) as usize,

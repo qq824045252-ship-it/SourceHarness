@@ -4,17 +4,17 @@
 //! - L0 (raw bytes) stays untouched in `journal` stream blobs for forensics.
 //! - L1 (`clean_stream`) decodes UTF-8 (or Windows `CP_ACP` fallback), strips ANSI
 //!   escape sequences, and collapses `\r` progress overwrites without dropping lines.
-//! - L2 (`build_preview`) leaves short outputs verbatim (`<= 2048B`) and, on failure
+//! - L2 (`build_preview`) leaves short outputs verbatim (`<= 32768B`) and, on failure
 //!   overflow, extracts verbatim high-signal error/traceback/summary lines for
 //!   common developer tools (`cargo`, `pytest`, `python`, `node`/`tsc`/`npm`) with
-//!   automatic fallback to tail-heavy truncation (`max=2048, head=384`).
+//!   automatic fallback to tail-heavy truncation (`max=32768, head=6144`).
 
 use crate::budget::{truncate_head_tail_utf8, truncate_utf8_bytes};
 use std::path::Path;
 
-pub(super) const DEFAULT_PREVIEW_BUDGET: usize = 2048;
-const SUCCESS_HEAD_BYTES: usize = 960;
-const FAILURE_HEAD_BYTES: usize = 384;
+pub(super) const DEFAULT_PREVIEW_BUDGET: usize = 32_768;
+const SUCCESS_HEAD_BYTES: usize = 12_288;
+const FAILURE_HEAD_BYTES: usize = 6_144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolFamily {
@@ -372,7 +372,7 @@ fn distill_pytest_failure(text: &str, budget: usize) -> Option<String> {
         .position(|l| l.contains("short test summary info"))
     {
         hits += 1;
-        mark_range(&mut selected, summary_idx, (summary_idx + 24).min(lines.len()));
+        mark_range(&mut selected, summary_idx, (summary_idx + 120).min(lines.len()));
     }
     for (idx, line) in lines.iter().enumerate() {
         let t = line.trim_start();
@@ -393,7 +393,7 @@ fn distill_pytest_failure(text: &str, budget: usize) -> Option<String> {
             if t.starts_with("___") || t.starts_with("E   ") || t.starts_with(">   ") || t.contains("AssertionError") {
                 mark_range(&mut selected, idx, idx + 2);
                 block_lines += 2;
-                if block_lines >= 24 {
+                if block_lines >= 120 {
                     break;
                 }
             }
@@ -414,7 +414,7 @@ fn distill_python_failure(text: &str, budget: usize) -> Option<String> {
         let (part, _) = truncate_utf8_bytes(tail, budget);
         return Some(part.to_owned());
     }
-    let head_budget = budget.saturating_sub(tail.len() + 48).min(400);
+    let head_budget = budget.saturating_sub(tail.len() + 48).min(4096);
     if head_budget >= 64 && tb_pos > 0 {
         let (head, _) = truncate_utf8_bytes(&text[..tb_pos], head_budget);
         return Some(format!("{}\n[... output omitted ...]\n{}", head.trim_end(), tail));
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn cargo_failure_distills_errors_past_compiling_noise() {
         let mut log = String::new();
-        for i in 0..120 {
+        for i in 0..900 {
             log.push_str(&format!("   Compiling dep_{i} v0.1.0 (https://example.com/dep_{i})\n"));
         }
         log.push_str("error[E0432]: unresolved import `serde`\n");
@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn pytest_failure_surfaces_summary_and_assertion() {
         let mut log = String::new();
-        for i in 0..80 {
+        for i in 0..900 {
             log.push_str(&format!("tests/test_ok_{i}.py::test_pass PASSED\n"));
         }
         log.push_str("=== FAILURES ===\n");
@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn python_failure_keeps_last_traceback() {
         let mut log = String::new();
-        for i in 0..120 {
+        for i in 0..750 {
             log.push_str(&format!("processing batch item {i} with long payload padding...\n"));
         }
         log.push_str("Traceback (most recent call last):\n");
