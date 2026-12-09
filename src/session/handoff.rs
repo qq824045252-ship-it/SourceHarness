@@ -466,6 +466,29 @@ fn effective_input_tokens(cp: &Checkpoint) -> u64 {
     serde_json::to_string(&cp.input).map(|text| text.len() as u64 / 3).unwrap_or(0)
 }
 
+fn is_verification_exec(journal: &Journal, run: usize, operation: &str) -> bool {
+    let Some(intent) = journal.events.iter().rev().find(|e| {
+        e.run == run && e.kind == "exec_intent" && e.data["operation"].as_str() == Some(operation)
+    }) else {
+        return false;
+    };
+    let family = if let Some(cmd) = intent.data["command"].as_str() {
+        super::output::detect_tool_from_command(cmd)
+    } else if let Some(argv) = intent.data["argv"].as_array() {
+        let args: Vec<String> = argv.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect();
+        super::output::detect_tool_from_argv(&args)
+    } else {
+        super::output::ToolFamily::Generic
+    };
+    matches!(
+        family,
+        super::output::ToolFamily::Cargo | super::output::ToolFamily::Pytest | super::output::ToolFamily::NodeJs
+    ) || intent.data["command"].as_str().is_some_and(|cmd| {
+        let low = cmd.to_ascii_lowercase();
+        low.contains("go test") || low.contains("unittest") || low.contains("ctest") || low.contains("make test")
+    })
+}
+
 fn green_since_last_request(journal: &Journal, run: usize) -> bool {
     for event in journal.events.iter().rev() {
         if event.run != run {
@@ -477,6 +500,16 @@ fn green_since_last_request(journal: &Journal, run: usize) -> bool {
         if event.kind == "validation_receipt"
             && event.data["passed"] == true
             && event.data["workspace_changed_during_check"] == false
+        {
+            return true;
+        }
+        if event.kind == "exec_receipt"
+            && event.data["status"] == "ok"
+            && event.data["exit_code"] == 0
+            && event.data["timed_out"] != true
+            && event.data["operation"]
+                .as_str()
+                .is_some_and(|op| is_verification_exec(journal, run, op))
         {
             return true;
         }
@@ -1936,5 +1969,34 @@ mod tests {
 
         cp.last_input_tokens = 8_500; // 85% >= hard(82%)
         assert_eq!(should_handoff(&cfg, &cp, &session.journal), Some(HandoffTrigger::HardBudget));
+    }
+
+    #[test]
+    fn soft_milestone_triggers_on_passing_verification_exec_without_external_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Run tests.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+        session.journal.append(1, "model_request", json!({"round": 4})).unwrap();
+        let cfg = gateway_config(10_000);
+        let cp = Checkpoint {
+            run: 1,
+            round: 4,
+            last_handoff_round: 0,
+            last_input_tokens: 7_000, // 70% >= soft(65%)
+            ..Checkpoint::default()
+        };
+
+        // Generic shell command (ls) does not count as a verification milestone.
+        session.journal.append(1, "exec_intent", json!({"operation": "1.4.1", "command": "ls"})).unwrap();
+        session.journal.append(1, "exec_receipt", json!({"operation": "1.4.1", "status": "ok", "exit_code": 0, "timed_out": false})).unwrap();
+        assert_eq!(should_handoff(&cfg, &cp, &session.journal), None);
+
+        // Passing cargo test command DOES count as a clean SoftMilestone boundary.
+        session.journal.append(1, "exec_intent", json!({"operation": "1.4.2", "command": "cargo test --workspace"})).unwrap();
+        session.journal.append(1, "exec_receipt", json!({"operation": "1.4.2", "status": "ok", "exit_code": 0, "timed_out": false})).unwrap();
+        assert_eq!(should_handoff(&cfg, &cp, &session.journal), Some(HandoffTrigger::SoftMilestone));
     }
 }

@@ -296,7 +296,7 @@ impl Default for StatusMetrics {
             cache_tokens: 0,
             out_tokens: 0,
             ctx_tokens: 0,
-            ctx_window: 256_000,
+            ctx_window: 160_000,
             tok_per_sec: 0.0,
             tok_calibrated: false,
             ttft_sec: None,

@@ -846,3 +846,184 @@ fn exec_cancel_flag_aborts_and_records_cancelled_receipt() {
     assert_eq!(res["code"], "EXEC_CANCELLED", "{res}");
     assert_eq!(res["timed_out"], false, "{res}");
 }
+
+#[test]
+fn replay_filter_drops_unencrypted_reasoning_but_preserves_encrypted_and_tools() {
+    let plaintext = json!({
+        "id": "rs_1", "type": "reasoning", "status": "completed",
+        "summary": [{"type": "summary_text", "text": "long chain of thought"}]
+    });
+    let empty_enc = json!({
+        "id": "rs_2", "type": "reasoning", "encrypted_content": "",
+        "summary": []
+    });
+    let encrypted = json!({
+        "id": "rs_3", "type": "reasoning", "encrypted_content": "gAAAAA_opaque_token",
+        "summary": []
+    });
+    let call = json!({"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"});
+    let msg = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]});
+
+    assert!(!super::should_replay_output_item(&plaintext));
+    assert!(!super::should_replay_output_item(&empty_enc));
+    assert!(super::should_replay_output_item(&encrypted));
+    assert!(super::should_replay_output_item(&call));
+    assert!(super::should_replay_output_item(&msg));
+
+    // Verify checkpoint replay also omits plaintext reasoning while keeping encrypted reasoning & messages.
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "reason-replay", Options::default()).unwrap();
+    let ws = super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
+    session.journal.append(1, "user", json!({
+        "text": "hello", "profile": {}, "workspace_revision_at_start": ws
+    })).unwrap();
+    let out_blob = session.journal.store_json(&json!([plaintext, encrypted, msg])).unwrap();
+    session.journal.append(1, "model_response", json!({
+        "request": 1, "round": 1, "output": out_blob, "raw_response": out_blob,
+        "response_id": "resp_1", "usage": null, "elapsed_ms": 10, "final_text": "ok"
+    })).unwrap();
+
+    let cp = session.checkpoint().unwrap();
+    assert_eq!(cp.input.len(), 3, "expected user + encrypted reasoning + message: {:?}", cp.input);
+    assert_eq!(cp.input[1]["id"], "rs_3");
+    assert_eq!(cp.input[2]["type"], "message");
+}
+
+#[test]
+fn unranged_read_folds_with_cfg_test_outline_while_ranged_read_and_batch_respect_tiers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut src = String::from("pub fn core_fn() {\n");
+    for i in 0..320 {
+        src.push_str(&format!("    let _v_{i} = {i}; // padding line to exceed 16 KiB unranged cap\n"));
+    }
+    src.push_str("}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn sample() {}\n}\n");
+    assert!(src.len() > 18_000 && src.len() < 40_000, "size={}", src.len());
+    fs::write(root.path().join("lib.rs"), &src).unwrap();
+    fs::write(root.path().join("b.rs"), &src).unwrap();
+    fs::write(root.path().join("c.rs"), &src).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    // Unranged browse folds at ~14-16 KiB and includes #[cfg(test)] in outline.
+    let browse = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs"})).unwrap();
+    assert_eq!(browse["delivery"], "folded");
+    let outline = browse["outline"].as_array().expect("outline expected");
+    let outline_text = outline.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(outline_text.contains("#[cfg(test)]"), "{outline_text}");
+
+    // Explicit line range read returns the full ~20 KiB inline without folding.
+    let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "line_count": 400})).unwrap();
+    assert_eq!(ranged["delivery"], "inline");
+
+    // Batch read presentation caps combined response to 32 KiB.
+    let batch = compact::read(&ctx, &mut journal, 1, &json!({"paths": ["lib.rs", "b.rs", "c.rs"]})).unwrap();
+    let presented = compact::present("read", &batch, None).as_str().unwrap().to_owned();
+    assert!(presented.len() <= 32_768, "batch len {} exceeded 32 KiB", presented.len());
+}
+
+#[test]
+fn directory_listing_collapses_high_density_subtrees_and_expands_on_direct_read() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("src/session")).unwrap();
+    fs::create_dir_all(root.path().join("docs/evidence/run1")).unwrap();
+    fs::create_dir_all(root.path().join("scripts")).unwrap();
+    for i in 0..8 {
+        fs::write(root.path().join(format!("src/session/m{i}.rs")), "fn f() {}\n").unwrap();
+    }
+    for i in 0..40 {
+        fs::write(root.path().join(format!("docs/evidence/run1/case_{i:02}.json")), "{}\n").unwrap();
+    }
+    for i in 0..30 {
+        fs::write(root.path().join(format!("scripts/tool_{i:02}.py")), "pass\n").unwrap();
+    }
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let top = read(&ctx, &mut journal, 1, &json!({"path": "."})).unwrap();
+    let listing = top["content"].as_str().unwrap();
+    assert!(listing.contains("src/session/m0.rs"), "small code dir must stay expanded: {listing}");
+    assert!(listing.contains("docs/evidence/ (40 files"), "dense subtree must collapse: {listing}");
+    assert!(!listing.contains("case_39.json"), "collapsed subtree files must not flood top listing: {listing}");
+    assert!(listing.contains("scripts/ (+20 more files"), "dense direct dir must summarize overflow: {listing}");
+
+    // Direct read on the collapsed subtree lists all 40 files verbatim (<= 60).
+    let expanded = read(&ctx, &mut journal, 1, &json!({"path": "docs/evidence"})).unwrap();
+    let exp_listing = expanded["content"].as_str().unwrap();
+    assert!(exp_listing.contains("docs/evidence/run1/case_39.json"), "{exp_listing}");
+}
+
+#[test]
+fn unchanged_live_read_in_same_epoch_dedupes_until_edit_or_force_or_handoff() {
+    let root = tempfile::tempdir().unwrap();
+    let body = (0..60).map(|i| format!("let line_{i:02} = \"payload_data_padding_{i:02}\";\n")).collect::<String>();
+    assert!(body.len() > 1500);
+    fs::write(root.path().join("mod.rs"), &body).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let first = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs"})).unwrap();
+    assert_ne!(first["deduped"], true);
+    let rref = first["result_ref"].as_str().unwrap().to_owned();
+    journal.append(1, "tool_result", json!({
+        "name": "read", "status": "ok", "live_observation": true,
+        "source": first["source"], "revision": first["revision"], "result_ref": rref,
+        "read_range": [first["range"]["byte_start"], first["range"]["byte_end"]],
+    })).unwrap();
+
+    // Second identical read in the same epoch collapses to a 1-line pointer.
+    let second = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs"})).unwrap();
+    assert_eq!(second["deduped"], true, "{second}");
+    let presented = compact::present("read", &second, None).as_str().unwrap().to_owned();
+    assert!(presented.contains(&format!("Unchanged since {rref}")), "{presented}");
+    assert!(presented.len() < 256);
+
+    // force=true bypasses deduplication and returns full content.
+    let forced = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs", "force": true})).unwrap();
+    assert_ne!(forced["deduped"], true);
+    assert!(forced["content"].as_str().unwrap().contains("let line_59"));
+
+    // After a file change, revision differs so dedup does not trigger.
+    fs::write(root.path().join("mod.rs"), format!("{body}// changed\n")).unwrap();
+    let after_edit = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs"})).unwrap();
+    assert_ne!(after_edit["deduped"], true);
+    assert!(after_edit["content"].as_str().unwrap().contains("// changed"));
+
+    // After a handoff boundary, an unchanged read returns full content again.
+    journal.append(1, "tool_result", json!({
+        "name": "read", "status": "ok", "live_observation": true,
+        "source": after_edit["source"], "revision": after_edit["revision"], "result_ref": after_edit["result_ref"],
+        "read_range": [after_edit["range"]["byte_start"], after_edit["range"]["byte_end"]],
+    })).unwrap();
+    journal.append(1, "handoff", json!({"epoch": 1})).unwrap();
+    let post_handoff = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs"})).unwrap();
+    assert_ne!(post_handoff["deduped"], true);
+}
+
+#[test]
+fn read_search_supports_ignore_case_and_context_lines() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("demo.rs"),
+        "line1\nline2\nfn HandleToken() {}\nline4\nline5\nline6\nline7\nlet handle_token = 1;\nline9\n",
+    )
+    .unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let ci = read(&ctx, &mut journal, 1, &json!({
+        "path": "demo.rs", "pattern": "handletoken", "ignore_case": true, "context_lines": 1
+    })).unwrap();
+    assert_eq!(ci["total_matches"], 1, "{ci}");
+    let body = ci["content"].as_str().unwrap();
+    assert!(body.contains("demo.rs-2\tline2"), "{body}");
+    assert!(body.contains("demo.rs:3\tfn HandleToken() {}"), "{body}");
+    assert!(body.contains("demo.rs-4\tline4"), "{body}");
+
+    let rx = read(&ctx, &mut journal, 1, &json!({
+        "path": "demo.rs", "pattern": "handle_?token", "regex": true, "ignore_case": true, "context_lines": 1
+    })).unwrap();
+    assert_eq!(rx["total_matches"], 2, "{rx}");
+    let rx_body = rx["content"].as_str().unwrap();
+    assert!(rx_body.contains("--\n"), "expected hunk separator between distant matches: {rx_body}");
+    assert!(rx_body.contains("demo.rs:8\tlet handle_token = 1;"), "{rx_body}");
+}

@@ -110,9 +110,9 @@ impl GatewayConfig {
             timeout_secs: std::env::var("OPENAI_TIMEOUT_SECS").ok()
                 .and_then(|value| value.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(600),
             context_window: std::env::var("OPENAI_CONTEXT_WINDOW").ok()
-                .and_then(|value| value.trim().parse().ok()).unwrap_or(256_000),
-            handoff_soft_pct: 80,
-            handoff_hard_pct: 90,
+                .and_then(|value| value.trim().parse().ok()).unwrap_or(160_000),
+            handoff_soft_pct: 70,
+            handoff_hard_pct: 85,
             max_handoffs_per_run: std::env::var("SOURCE_HARNESS_MAX_HANDOFFS").ok()
                 .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0),
             // Shadow accounting is always on; switching epochs on rot is opt-in

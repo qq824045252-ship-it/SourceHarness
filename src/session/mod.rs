@@ -408,7 +408,7 @@ impl Session {
                 return Ok(final_text);
             }
             turn = Some((metrics, turn_start));
-            cp.input.extend(response.output_items);
+            cp.input.extend(response.output_items.into_iter().filter(should_replay_output_item));
             cp.pending = calls;
             cp.attached_steering.clear();
         }
@@ -498,7 +498,7 @@ impl Session {
                     let items = output.as_array().ok_or("Stored response has no output array")?;
                     cp.round = event.data["round"].as_u64().ok_or("Response has no round")? as usize;
                     cp.pending = calls_from(items, event.run, cp.round)?;
-                    cp.input.extend(items.iter().cloned());
+                    cp.input.extend(items.iter().filter(|item| should_replay_output_item(item)).cloned());
                     cp.final_text = event.data["final_text"].as_str().map(str::to_owned);
                     if let Some(tokens) = event.data["usage"]["input_tokens"].as_u64() { cp.last_input_tokens = tokens; }
                     cp.attached_steering.clear();
@@ -833,6 +833,11 @@ impl Session {
             "live_observation": observed, "guard": signal,
         });
         if let Some(files) = result["files"].as_array() { data["live_observations"] = json!(compact::batch_observations(files)); }
+        if call.name == "read" && observed && result["deduped"] != true {
+            if let (Some(a), Some(b)) = (result["range"]["byte_start"].as_u64(), result["range"]["byte_end"].as_u64()) {
+                data["read_range"] = json!([a, b]);
+            }
+        }
         if let Some(path) = result["observed_absent"].as_str() { data["observed_absent"] = json!(path); }
         let (checkpoint_seq, workspace_changed) = self.journal.events.iter().rev()
             .find(|e| {
@@ -860,6 +865,15 @@ impl Session {
         observer.on_tool_call(&trace);
         Ok((function_output(call, &delivered), signal.filter(|s| s["state"] == "pause")))
     }
+}
+
+fn should_replay_output_item(item: &Value) -> bool {
+    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return true;
+    }
+    item.get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
 }
 
 fn calls_from(items: &[Value], run: usize, round: usize) -> Result<VecDeque<Call>, String> {

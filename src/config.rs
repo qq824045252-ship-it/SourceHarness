@@ -51,9 +51,9 @@ impl Default for RuntimeLimits {
         Self {
             max_turns: 0,
             timeout_secs: 600,
-            context_window: 256_000,
-            handoff_soft_pct: 80,
-            handoff_hard_pct: 90,
+            context_window: 160_000,
+            handoff_soft_pct: 70,
+            handoff_hard_pct: 85,
             max_handoffs_per_run: 0,
             rot_gc_pct: 0,
             exec_default_timeout_seconds: 300,
@@ -459,7 +459,7 @@ pub fn init_config_dir(dir: &Path) -> Result<InitReport, String> {
                 non_empty_env("OPENAI_MODEL").unwrap_or_else(|| "gpt-4.1".to_owned()),
             ),
             reasoning_effort: None,
-            context_window: Some(256_000),
+            context_window: Some(160_000),
             timeout_secs: Some(600),
         },
     );
@@ -553,8 +553,8 @@ mod tests {
         assert_eq!(limits.exec_max_timeout_seconds, 1800);
         assert_eq!(limits.max_replay_turns, 200);
         // Unspecified fields keep built-in defaults.
-        assert_eq!(limits.handoff_soft_pct, 80);
-        assert_eq!(limits.handoff_hard_pct, 90);
+        assert_eq!(limits.handoff_soft_pct, 70);
+        assert_eq!(limits.handoff_hard_pct, 85);
         assert_eq!(limits.max_file_bytes, 32 * 1024 * 1024);
         assert_eq!(limits.loop_guard_threshold, 10);
     }
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(limits.timeout_secs, 300);
         assert_eq!(limits.max_replay_turns, 150);
         // Unspecified in both keeps built-in default.
-        assert_eq!(limits.handoff_soft_pct, 80);
+        assert_eq!(limits.handoff_soft_pct, 70);
     }
 
     #[test]

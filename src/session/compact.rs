@@ -11,7 +11,12 @@ use std::fmt::Write;
 macro_rules! instructions_with_host {
     ($host:literal) => {
         concat!(
-            "You are a capable coding agent working in the user's workspace. Understand the problem thoroughly, inspect relevant code and context before editing, implement clean solutions, and verify your changes with builds or tests when appropriate. Prefer read over shell grep/cat/sed for exploring code: read(path=\".\") lists workspace files, read(paths=[...]) batches up to 32 files, and read(path=\"...\", pattern=\"...\") searches text or regex with optional glob filters; read headers report line count, bytes, and line endings (lf/crlf). Prefer edit for targeted updates to existing files (including atomic multi-file changesets via files=[...]), and write for creating new files or full rewrites; clean up any temporary files you create. Use exec with command (POSIX shell string via the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or argv=[\"program\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv); pass stdin (e.g. command=\"python -\", stdin=\"...\") for inline scripts. If the user explicitly requests a strict output format (such as raw JSON), match it exactly; otherwise respond clearly and concisely with what you changed and verified.",
+            "You are a capable coding agent working in the user's workspace. Understand the problem thoroughly, inspect relevant code and context before editing, implement clean solutions, and verify your changes with builds or tests when appropriate. ",
+            "Batch independent read-only inspections in parallel in a single turn (multiple read/search calls or combined shell checks) instead of one call per turn. ",
+            "Prefer read over shell grep/cat/sed: read(path=\".\") lists workspace files, read(paths=[...]) batches up to 32 files, and read(path=\"...\", pattern=\"...\", regex=true, ignore_case=true, context_lines=3, glob=\"*.rs\") searches with context; read headers report line count, bytes, and line endings (lf/crlf). ",
+            "Prefer edit for targeted updates to existing files (including atomic multi-file changesets via files=[...]), and write for creating new files or full rewrites; clean up any temporary files you create. ",
+            "Use exec with command (already cwd at workspace root—no need to prepend cd <root>; built-in cross-platform POSIX shell with chains, pipes, redirections, ~, and globs) or argv=[\"program\", ...] for direct execution without shell quoting (never wrap bash/sh in argv); pass stdin (e.g. command=\"python -\", stdin=\"...\") for inline scripts. ",
+            "If the user explicitly requests a strict output format (such as raw JSON), match it exactly; otherwise respond clearly and concisely with what you changed and verified.",
             $host
         )
     };
@@ -40,9 +45,11 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                 "argv":{"type":"array","items":text,"minItems":1},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
-        definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",
+        definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start). Unchanged live reads already in context return a compact pointer unless force=true.",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
-                "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"glob":text,"history":{"type":"boolean"},"start_line":line,"end_line":line,"line_count":line,"start_byte":byte,"end_byte":byte}), &[]),
+                "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
+                "context_lines":{"type":"integer","minimum":0,"maximum":5},"glob":text,"force":{"type":"boolean"},
+                "history":{"type":"boolean"},"start_line":line,"end_line":line,"line_count":line,"start_byte":byte,"end_byte":byte}), &[]),
         definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
             json!({"path":text,
                 "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
@@ -80,7 +87,7 @@ pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ar
         }
         return read_one(ctx, journal, run, args);
     }
-    if ["path", "result_ref", "pattern", "regex", "glob", "history", "start_line", "end_line", "line_count", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
+    if ["path", "result_ref", "pattern", "regex", "ignore_case", "context_lines", "glob", "force", "history", "start_line", "end_line", "line_count", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
         return Ok(rejected("INVALID_ARGUMENT", "Use paths alone. Range bounds apply to a single path or result_ref."));
     }
     let batch: ReadPaths = match parse(args) { Ok(b) => b, Err(e) => return Ok(e) };
@@ -113,7 +120,11 @@ fn read_one(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
 pub(super) fn batch_observations(files: &[Value]) -> Vec<Value> {
     files.iter().filter_map(|file| {
         if file["status"] == "ok" && file["source"]["kind"] == "workspace" {
-            Some(json!({"path":file["source"]["path"],"revision":file["revision"]}))
+            let mut obs = json!({"path":file["source"]["path"],"revision":file["revision"],"result_ref":file["result_ref"]});
+            if let (Some(a), Some(b)) = (file["range"]["byte_start"].as_u64(), file["range"]["byte_end"].as_u64()) {
+                obs["read_range"] = json!([a, b]);
+            }
+            Some(obs)
         } else {
             file["observed_absent"].as_str().map(|path| json!({"path":path,"revision":null}))
         }
@@ -249,10 +260,11 @@ pub(super) fn present(tool: &str, result: &Value, warning: Option<&Value>) -> Va
     }
     let budget = MAX_RESPONSE_BYTES.saturating_sub(footer.len());
     let text = if let Some(files) = result["files"].as_array().filter(|_| tool == "read") {
+        let batch_budget = budget.min(32_768);
         let mut text = String::new();
         for (i, file) in files.iter().enumerate() {
             if i > 0 { text.push_str("\n\n"); }
-            let bytes = budget.saturating_sub(text.len() + 2 * (files.len() - 1 - i)) / (files.len() - i);
+            let bytes = batch_budget.saturating_sub(text.len() + 2 * (files.len() - 1 - i)) / (files.len() - i);
             text.push_str(&result_text(tool, file, bytes));
         }
         text
@@ -267,6 +279,7 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
     let path = result["source"]["path"].as_str().or_else(|| result["path"].as_str());
     let preview = result["preview"].as_str().unwrap_or("");
     let text = match (tool, status) {
+        ("read", "ok") if result["deduped"] == true => result["content"].as_str().unwrap_or("").to_owned(),
         ("read", "ok") if result["content"].is_string() => numbered_text(result, budget),
         ("edit", "ok") if result["files"].is_array() => {
             let files = result["files"].as_array().unwrap();

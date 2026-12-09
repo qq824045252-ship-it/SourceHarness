@@ -4,17 +4,21 @@
 //! - L0 (raw bytes) stays untouched in `journal` stream blobs for forensics.
 //! - L1 (`clean_stream`) decodes UTF-8 (or Windows `CP_ACP` fallback), strips ANSI
 //!   escape sequences, and collapses `\r` progress overwrites without dropping lines.
-//! - L2 (`build_preview`) leaves short outputs verbatim (`<= 32768B`) and, on failure
-//!   overflow, extracts verbatim high-signal error/traceback/summary lines for
-//!   common developer tools (`cargo`, `pytest`, `python`, `node`/`tsc`/`npm`) with
-//!   automatic fallback to tail-heavy truncation (`max=32768, head=6144`).
+//! - L2 (`build_preview`) uses dual thresholds:
+//!   - Success (`exit 0`): verbatim up to `8192B`; above that, distills noisy
+//!     `cargo`/`pytest` test logs or falls back to head+tail (`max=8192, head=3072`).
+//!   - Failure / timeout: verbatim up to `6144B`; above that, runs tool-aware
+//!     error/traceback distillation (`cargo`, `pytest`, `python`, `node`/`tsc`/`npm`)
+//!     up to `16384B` (or tail-heavy fallback `max=16384, head=3072`).
 
 use crate::budget::{truncate_head_tail_utf8, truncate_utf8_bytes};
 use std::path::Path;
 
-pub(super) const DEFAULT_PREVIEW_BUDGET: usize = 32_768;
-const SUCCESS_HEAD_BYTES: usize = 12_288;
-const FAILURE_HEAD_BYTES: usize = 6_144;
+pub(super) const SUCCESS_PREVIEW_BUDGET: usize = 8192;
+const SUCCESS_HEAD_BYTES: usize = 3072;
+const FAILURE_DISTILL_THRESHOLD: usize = 6144;
+pub(super) const FAILURE_PREVIEW_BUDGET: usize = 16_384;
+const FAILURE_HEAD_BYTES: usize = 3072;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolFamily {
@@ -252,33 +256,47 @@ pub(super) fn merge_clean_streams(stdout: &[u8], stderr: &[u8], label_stderr: bo
 }
 
 /// L2 preview builder: returns `(preview, clipped)`.
-/// Short outputs (`<= DEFAULT_PREVIEW_BUDGET`) are returned verbatim without modification.
+/// Uses tiered thresholds so large `exit 0` outputs fold at 8 KiB while failures
+/// activate L2 tool-aware distillation above 6 KiB (up to 16 KiB of high-signal errors).
 pub(super) fn build_preview(
     clean: &str,
     exit_code: Option<i32>,
     timed_out: bool,
     family: ToolFamily,
 ) -> (String, bool) {
-    if clean.len() <= DEFAULT_PREVIEW_BUDGET {
-        return (clean.to_owned(), false);
-    }
     if exit_code == Some(0) && !timed_out {
-        return truncate_head_tail_utf8(clean, DEFAULT_PREVIEW_BUDGET, SUCCESS_HEAD_BYTES);
+        if clean.len() <= SUCCESS_PREVIEW_BUDGET {
+            return (clean.to_owned(), false);
+        }
+        let distilled = match family {
+            ToolFamily::Cargo => distill_cargo_success(clean, SUCCESS_PREVIEW_BUDGET),
+            ToolFamily::Pytest => distill_pytest_success(clean, SUCCESS_PREVIEW_BUDGET),
+            _ => None,
+        };
+        if let Some(preview) = distilled {
+            let (bounded, _) = truncate_utf8_bytes(&preview, SUCCESS_PREVIEW_BUDGET);
+            return (bounded.to_owned(), true);
+        }
+        return truncate_head_tail_utf8(clean, SUCCESS_PREVIEW_BUDGET, SUCCESS_HEAD_BYTES);
+    }
+
+    if clean.len() <= FAILURE_DISTILL_THRESHOLD {
+        return (clean.to_owned(), false);
     }
 
     let distilled = match family {
-        ToolFamily::Cargo => distill_cargo_failure(clean, DEFAULT_PREVIEW_BUDGET),
-        ToolFamily::Pytest => distill_pytest_failure(clean, DEFAULT_PREVIEW_BUDGET),
-        ToolFamily::Python => distill_python_failure(clean, DEFAULT_PREVIEW_BUDGET),
-        ToolFamily::NodeJs => distill_nodejs_failure(clean, DEFAULT_PREVIEW_BUDGET),
+        ToolFamily::Cargo => distill_cargo_failure(clean, FAILURE_PREVIEW_BUDGET),
+        ToolFamily::Pytest => distill_pytest_failure(clean, FAILURE_PREVIEW_BUDGET),
+        ToolFamily::Python => distill_python_failure(clean, FAILURE_PREVIEW_BUDGET),
+        ToolFamily::NodeJs => distill_nodejs_failure(clean, FAILURE_PREVIEW_BUDGET),
         ToolFamily::Generic => None,
     };
 
     if let Some(preview) = distilled {
-        let (bounded, _) = truncate_utf8_bytes(&preview, DEFAULT_PREVIEW_BUDGET);
+        let (bounded, _) = truncate_utf8_bytes(&preview, FAILURE_PREVIEW_BUDGET);
         return (bounded.to_owned(), true);
     }
-    truncate_head_tail_utf8(clean, DEFAULT_PREVIEW_BUDGET, FAILURE_HEAD_BYTES)
+    truncate_head_tail_utf8(clean, FAILURE_PREVIEW_BUDGET, FAILURE_HEAD_BYTES)
 }
 
 fn render_selected_lines(lines: &[&str], selected: &[bool], budget: usize) -> Option<String> {
@@ -332,6 +350,50 @@ fn mark_range(selected: &mut [bool], start: usize, end_exclusive: usize) {
     for slot in &mut selected[start.min(end)..end] {
         *slot = true;
     }
+}
+
+fn distill_cargo_success(text: &str, budget: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut selected = vec![false; lines.len()];
+    let mut hits = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("Finished ")
+            || t.starts_with("Running ")
+            || t.starts_with("Doc-tests ")
+            || t.starts_with("running ")
+            || t.starts_with("test result:")
+            || t.starts_with("warning:")
+        {
+            hits += 1;
+            selected[idx] = true;
+        }
+    }
+    if hits == 0 {
+        return None;
+    }
+    let tail_start = lines.len().saturating_sub(4);
+    mark_range(&mut selected, tail_start, lines.len());
+    render_selected_lines(&lines, &selected, budget)
+}
+
+fn distill_pytest_success(text: &str, budget: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut selected = vec![false; lines.len()];
+    let mut hits = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("===") || t.starts_with("collected ") || t.contains(" passed") || t.contains(" warnings summary") {
+            hits += 1;
+            selected[idx] = true;
+        }
+    }
+    if hits == 0 {
+        return None;
+    }
+    let tail_start = lines.len().saturating_sub(6);
+    mark_range(&mut selected, tail_start, lines.len());
+    render_selected_lines(&lines, &selected, budget)
 }
 
 fn distill_cargo_failure(text: &str, budget: usize) -> Option<String> {
@@ -490,7 +552,7 @@ mod tests {
 
         let (preview, clipped) = build_preview(&log, Some(101), false, ToolFamily::Cargo);
         assert!(clipped);
-        assert!(preview.len() <= DEFAULT_PREVIEW_BUDGET);
+        assert!(preview.len() <= FAILURE_PREVIEW_BUDGET);
         assert!(preview.contains("error[E0432]: unresolved import `serde`"));
         assert!(preview.contains("src/main.rs:3:5"));
         assert!(preview.contains("could not compile `demo`"));
@@ -550,5 +612,52 @@ mod tests {
             detect_tool_from_command("npm run build 2>&1"),
             ToolFamily::NodeJs
         );
+    }
+
+    #[test]
+    fn cargo_and_pytest_success_distill_verbose_logs_past_8kib() {
+        let mut cargo_log = String::new();
+        for i in 0..160 {
+            cargo_log.push_str(&format!("   Compiling crate_{i} v0.1.0 (https://example.com/crate_{i})\n"));
+        }
+        cargo_log.push_str("    Finished `test` profile in 4.2s\n");
+        cargo_log.push_str("     Running unittests src/lib.rs\n");
+        cargo_log.push_str("running 120 tests\n");
+        for i in 0..120 {
+            cargo_log.push_str(&format!("test module::case_{i:03} ... ok\n"));
+        }
+        cargo_log.push_str("test result: ok. 120 passed; 0 failed; 0 ignored; finished in 0.5s\n");
+
+        let (preview, clipped) = build_preview(&cargo_log, Some(0), false, ToolFamily::Cargo);
+        assert!(clipped);
+        assert!(preview.len() <= SUCCESS_PREVIEW_BUDGET);
+        assert!(preview.contains("Finished `test` profile"));
+        assert!(preview.contains("test result: ok. 120 passed"));
+        assert!(!preview.contains("test module::case_050 ... ok"), "{preview}");
+
+        let mut pytest_log = String::from("collected 250 items\n");
+        for i in 0..250 {
+            pytest_log.push_str(&format!("tests/test_suite_{i:03}.py::test_behavior PASSED\n"));
+        }
+        pytest_log.push_str("=== 250 passed in 2.41s ===\n");
+        let (p_preview, p_clipped) = build_preview(&pytest_log, Some(0), false, ToolFamily::Pytest);
+        assert!(p_clipped);
+        assert!(p_preview.len() <= SUCCESS_PREVIEW_BUDGET);
+        assert!(p_preview.contains("collected 250 items"));
+        assert!(p_preview.contains("=== 250 passed in 2.41s ==="));
+    }
+
+    #[test]
+    fn failure_distillation_triggers_above_6kib_threshold() {
+        let mut log = String::new();
+        for i in 0..150 {
+            log.push_str(&format!("   Compiling dep_{i} v0.1.0 (https://example.com/dep_{i})\n"));
+        }
+        log.push_str("error[E0308]: mismatched types\n --> src/lib.rs:12:5\n");
+        assert!(log.len() > FAILURE_DISTILL_THRESHOLD && log.len() < FAILURE_PREVIEW_BUDGET);
+        let (preview, clipped) = build_preview(&log, Some(101), false, ToolFamily::Cargo);
+        assert!(clipped);
+        assert!(preview.contains("error[E0308]: mismatched types"), "{preview}");
+        assert!(!preview.contains("Compiling dep_50"), "{preview}");
     }
 }
