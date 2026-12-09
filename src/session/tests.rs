@@ -585,16 +585,220 @@ fn search_truncates_long_lines_and_reports_per_file_distribution_without_starvat
 }
 
 #[test]
-fn definitions_omit_validate_when_no_checks_are_configured() {
-    let without = compact::definitions(false);
+fn definitions_omit_validate_when_no_checks_are_configured_and_reflect_runtime_limits() {
+    let default_limits = crate::config::RuntimeLimits::default();
+    let without = compact::definitions(false, &default_limits);
     let names_without: Vec<&str> = without.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(!names_without.contains(&"validate"), "{names_without:?}");
     assert!(names_without.contains(&"exec"));
     assert!(names_without.contains(&"read"));
 
-    let with = compact::definitions(true);
+    let exec_schema = without.iter().find(|t| t["name"] == "exec").unwrap();
+    let timeout_prop = &exec_schema["parameters"]["properties"]["timeout_seconds"];
+    assert_eq!(timeout_prop["default"], default_limits.exec_default_timeout_seconds);
+    assert_eq!(timeout_prop["maximum"], default_limits.exec_max_timeout_seconds);
+
+    let custom_limits = crate::config::RuntimeLimits {
+        exec_default_timeout_seconds: 90,
+        exec_max_timeout_seconds: 45,
+        ..default_limits
+    };
+    let with = compact::definitions(true, &custom_limits);
     let names_with: Vec<&str> = with.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names_with.contains(&"validate"), "{names_with:?}");
+    let custom_exec = with.iter().find(|t| t["name"] == "exec").unwrap();
+    assert_eq!(custom_exec["parameters"]["properties"]["timeout_seconds"]["maximum"], 45);
+    assert_eq!(custom_exec["parameters"]["properties"]["timeout_seconds"]["default"], 45);
+}
+
+#[test]
+fn exec_search_no_match_is_ok_and_errors_still_fail() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let script_path = {
+        let p = root.path().join("grep.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\nif \"%1\"==\"-c\" (\r\n  echo 0\r\n  exit /b 1\r\n)\r\nif \"%1\"==\"--bad-regex\" (\r\n  echo grep: invalid regex 1>&2\r\n  exit /b 2\r\n)\r\nif \"%1\"==\"--err1\" (\r\n  echo grep: permission denied 1>&2\r\n  exit /b 1\r\n)\r\nexit /b 1\r\n",
+        )
+        .unwrap();
+        "./grep.cmd"
+    };
+    #[cfg(not(windows))]
+    let script_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = root.path().join("grep");
+        fs::write(
+            &p,
+            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then\n  echo 0\n  exit 1\nfi\nif [ \"$1\" = \"--bad-regex\" ]; then\n  echo 'grep: invalid regex' >&2\n  exit 2\nfi\nif [ \"$1\" = \"--err1\" ]; then\n  echo 'grep: permission denied' >&2\n  exit 1\nfi\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        "./grep"
+    };
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/grep")).unwrap();
+    let limits = crate::config::RuntimeLimits::default();
+
+    // Plain no-match: exit 1 with empty stderr -> status ok, clear preview, not loop-guarded.
+    let args_nomatch = json!({"command": format!("{script_path} needle file.txt")});
+    let res_nomatch = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &args_nomatch,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res_nomatch["status"], "ok", "{res_nomatch}");
+    assert_eq!(res_nomatch["exit_code"], 1, "{res_nomatch}");
+    assert!(res_nomatch["code"].is_null(), "{res_nomatch}");
+    assert_eq!(res_nomatch["preview"], "No matches (exit 1).");
+    assert_eq!(compact::present("exec", &res_nomatch, None), "No matches (exit 1).");
+    assert!(!super::guard::compact_candidate("exec", &args_nomatch, &res_nomatch));
+
+    // `grep -c` no-match: preserves stdout ("0") with status ok.
+    let args_count = json!({"command": format!("{script_path} -c needle file.txt")});
+    let res_count = super::exec::run(
+        &ctx, &mut journal, 1, "1.2.1", &args_count,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res_count["status"], "ok", "{res_count}");
+    assert_eq!(res_count["exit_code"], 1, "{res_count}");
+    assert_eq!(res_count["preview"].as_str().unwrap().trim(), "0");
+    assert!(!super::guard::compact_candidate("exec", &args_count, &res_count));
+
+    // Real regex error (exit 2 + stderr): still EXEC_FAILED and loop-guard eligible.
+    let args_bad = json!({"command": format!("{script_path} --bad-regex")});
+    let res_bad = super::exec::run(
+        &ctx, &mut journal, 1, "1.3.1", &args_bad,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res_bad["status"], "error", "{res_bad}");
+    assert_eq!(res_bad["code"], "EXEC_FAILED", "{res_bad}");
+    assert_eq!(res_bad["exit_code"], 2, "{res_bad}");
+    assert!(super::guard::compact_candidate("exec", &args_bad, &res_bad));
+
+    // Exit 1 with non-empty stderr: still EXEC_FAILED.
+    let args_err1 = json!({"command": format!("{script_path} --err1")});
+    let res_err1 = super::exec::run(
+        &ctx, &mut journal, 1, "1.4.1", &args_err1,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res_err1["status"], "error", "{res_err1}");
+    assert_eq!(res_err1["code"], "EXEC_FAILED", "{res_err1}");
+    assert_eq!(res_err1["exit_code"], 1, "{res_err1}");
+}
+
+#[test]
+fn session_instructions_include_static_workspace_root() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "ws-root", Options::default()).unwrap();
+    let first = session.instructions();
+    let second = session.instructions();
+    assert_eq!(first, second);
+    let defs_first = session.tool_definitions();
+    let defs_second = session.tool_definitions();
+    assert_eq!(defs_first, defs_second);
+    let canonical = crate::workspace::canonicalize_clean(root.path()).unwrap();
+    assert!(
+        first.contains(&format!("Workspace root (already cwd): {}.", canonical.display())),
+        "instructions missing workspace root: {first}"
+    );
+    drop(session);
+    let reopened = Session::open(root.path(), "ws-root", Options::default()).unwrap();
+    assert_eq!(reopened.instructions(), first);
+    assert_eq!(reopened.tool_definitions(), defs_first);
+}
+
+#[test]
+fn model_facing_tools_remain_permissive_to_unknown_arguments() {
+    let limits = crate::config::RuntimeLimits::default();
+    let defs = compact::definitions(true, &limits);
+    for def in &defs {
+        assert_eq!(
+            def["parameters"]["additionalProperties"],
+            json!(true),
+            "tool schema must keep additionalProperties=true: {}",
+            def["name"]
+        );
+    }
+    assert_eq!(
+        crate::skills::SkillRegistry::tool_definition()["parameters"]["additionalProperties"],
+        json!(true),
+        "skill tool schema must keep additionalProperties=true"
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("demo.txt"), "hello\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/perm")).unwrap();
+
+    for read_args in [
+        json!({"path": "demo.txt", "_unknown_extra": true}),
+        json!({"path": "demo.txt", "pattern": "hello", "_unknown_extra": 99}),
+        json!({"paths": ["demo.txt"], "_unknown_extra": "ignored"}),
+        json!({"history": true, "_unknown_extra": 1}),
+    ] {
+        let read_res = compact::read(&ctx, &mut journal, 1, &read_args).unwrap();
+        assert_eq!(read_res["status"], "ok", "args={read_args} res={read_res}");
+    }
+
+    let edit_res = compact::modify(
+        &ctx,
+        &mut journal,
+        1,
+        "1.1.1",
+        "edit",
+        &json!({
+            "path": "demo.txt",
+            "changes": [{"old_text": "hello", "new_text": "world", "_extra": 1}],
+            "_unknown_extra": "ignored"
+        }),
+    )
+    .unwrap();
+    assert_eq!(edit_res["status"], "ok", "{edit_res}");
+
+    let write_res = compact::modify(
+        &ctx,
+        &mut journal,
+        1,
+        "1.2.1",
+        "write",
+        &json!({"path": "new.txt", "content": "ok\n", "_unknown_extra": [1, 2]}),
+    )
+    .unwrap();
+    assert_eq!(write_res["status"], "ok", "{write_res}");
+
+    let exec_res = super::exec::run(
+        &ctx,
+        &mut journal,
+        1,
+        "1.3.1",
+        &json!({"command": "echo hi", "_unknown_extra": "ok"}),
+        &mut crate::transport::NoopRunObserver,
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(exec_res["status"], "ok", "{exec_res}");
+
+    let rb_res = super::rollback::run(
+        &ctx,
+        &mut journal,
+        1,
+        "1.4.1",
+        &json!({"dry_run": true, "_unknown_extra": 42}),
+    )
+    .unwrap();
+    assert_ne!(rb_res["code"], "INVALID_ARGUMENT", "{rb_res}");
+
+    let val_res = compact::validate(
+        &ctx,
+        &mut journal,
+        1,
+        "1.5.1",
+        &super::Commands::default(),
+        &json!({"_unknown_extra": "ok"}),
+    )
+    .unwrap();
+    assert_eq!(val_res["code"], "NO_CHECKS", "{val_res}");
 }
 
 #[test]

@@ -637,10 +637,25 @@ fn normalize_msys_drive_path(path: &str) -> Option<String> {
     None
 }
 
+fn normalize_tmp_path(path: &str, temp_dir: &Path) -> Option<String> {
+    let rest = if path == "/tmp" {
+        ""
+    } else {
+        path.strip_prefix("/tmp/")?
+    };
+    let mut full = crate::workspace::strip_verbatim_prefix(temp_dir.to_path_buf());
+    for part in rest.split(['/', '\\']).filter(|p| !p.is_empty()) {
+        full.push(part);
+    }
+    Some(full.display().to_string())
+}
+
 fn normalize_path_str(path: &str) -> String {
     #[cfg(windows)]
     {
-        normalize_msys_drive_path(path).unwrap_or_else(|| path.to_owned())
+        normalize_msys_drive_path(path)
+            .or_else(|| normalize_tmp_path(path, &std::env::temp_dir()))
+            .unwrap_or_else(|| path.to_owned())
     }
     #[cfg(not(windows))]
     {
@@ -1047,8 +1062,9 @@ fn try_builtin(
         }
         "pwd" => {
             let line = format!("{}\n", cwd.display());
-            write_builtin_output(cwd, env, redirs, stdout_file, line.as_bytes())?;
-            Ok(Some(0))
+            let code =
+                write_builtin_output(cwd, env, redirs, stdout_file, stderr_file, line.as_bytes())?;
+            Ok(Some(code))
         }
         "echo" => {
             let mut no_newline = false;
@@ -1061,8 +1077,9 @@ fn try_builtin(
             if !no_newline {
                 text.push('\n');
             }
-            write_builtin_output(cwd, env, redirs, stdout_file, text.as_bytes())?;
-            Ok(Some(0))
+            let code =
+                write_builtin_output(cwd, env, redirs, stdout_file, stderr_file, text.as_bytes())?;
+            Ok(Some(code))
         }
         _ => Ok(None),
     }
@@ -1073,30 +1090,48 @@ fn write_builtin_output(
     env: &BTreeMap<String, String>,
     redirs: &[Redir],
     stdout_file: &mut File,
+    stderr_file: &mut File,
     bytes: &[u8],
-) -> Result<(), String> {
-    let mut target_file: Option<Option<File>> = None;
+) -> Result<i32, String> {
+    let mut target_file: Option<(String, Option<File>)> = None;
     for r in redirs {
         match r {
             Redir::StdoutTrunc(w) => {
-                target_file = Some(
-                    open_redir_file(cwd, &w.expand(env), false, false)
-                        .map_err(|e| e.to_string())?,
-                );
+                let target = w.expand(env);
+                match open_redir_file(cwd, &target, false, false) {
+                    Ok(f) => target_file = Some((target, f)),
+                    Err(e) => {
+                        let _ = writeln!(stderr_file, "{target}: {e}");
+                        return Ok(1);
+                    }
+                }
             }
             Redir::StdoutAppend(w) => {
-                target_file = Some(
-                    open_redir_file(cwd, &w.expand(env), false, true)
-                        .map_err(|e| e.to_string())?,
-                );
+                let target = w.expand(env);
+                match open_redir_file(cwd, &target, false, true) {
+                    Ok(f) => target_file = Some((target, f)),
+                    Err(e) => {
+                        let _ = writeln!(stderr_file, "{target}: {e}");
+                        return Ok(1);
+                    }
+                }
             }
             _ => {}
         }
     }
     match target_file {
-        Some(Some(mut f)) => f.write_all(bytes).map_err(|e| e.to_string()),
-        Some(None) => Ok(()),
-        None => stdout_file.write_all(bytes).map_err(|e| e.to_string()),
+        Some((target, Some(mut f))) => {
+            if let Err(e) = f.write_all(bytes) {
+                let _ = writeln!(stderr_file, "{target}: {e}");
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        Some((_, None)) => Ok(0),
+        None => {
+            stdout_file.write_all(bytes).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
     }
 }
 
@@ -1296,38 +1331,59 @@ fn run_pipeline(
         ));
 
         for r in &stage.redirs {
-            match r {
+            let opened = match r {
                 Redir::Stdin(w) => {
-                    let f = open_redir_file(cwd, &w.expand(&stage_env), true, false)
-                        .map_err(|e| e.to_string())?;
-                    stdin_stdio = f.map_or_else(Stdio::null, Stdio::from);
+                    let target = w.expand(&stage_env);
+                    open_redir_file(cwd, &target, true, false)
+                        .map(|f| {
+                            stdin_stdio = f.map_or_else(Stdio::null, Stdio::from);
+                        })
+                        .map_err(|e| (target, e))
                 }
                 Redir::StdoutTrunc(w) => {
-                    stdout_dest = open_redir_file(cwd, &w.expand(&stage_env), false, false)
-                        .map_err(|e| e.to_string())?
-                        .map(OutputDest::File);
+                    let target = w.expand(&stage_env);
+                    open_redir_file(cwd, &target, false, false)
+                        .map(|f| {
+                            stdout_dest = f.map(OutputDest::File);
+                        })
+                        .map_err(|e| (target, e))
                 }
                 Redir::StdoutAppend(w) => {
-                    stdout_dest = open_redir_file(cwd, &w.expand(&stage_env), false, true)
-                        .map_err(|e| e.to_string())?
-                        .map(OutputDest::File);
+                    let target = w.expand(&stage_env);
+                    open_redir_file(cwd, &target, false, true)
+                        .map(|f| {
+                            stdout_dest = f.map(OutputDest::File);
+                        })
+                        .map_err(|e| (target, e))
                 }
                 Redir::StderrTrunc(w) => {
-                    stderr_dest = open_redir_file(cwd, &w.expand(&stage_env), false, false)
-                        .map_err(|e| e.to_string())?
-                        .map(OutputDest::File);
+                    let target = w.expand(&stage_env);
+                    open_redir_file(cwd, &target, false, false)
+                        .map(|f| {
+                            stderr_dest = f.map(OutputDest::File);
+                        })
+                        .map_err(|e| (target, e))
                 }
                 Redir::StderrAppend(w) => {
-                    stderr_dest = open_redir_file(cwd, &w.expand(&stage_env), false, true)
-                        .map_err(|e| e.to_string())?
-                        .map(OutputDest::File);
+                    let target = w.expand(&stage_env);
+                    open_redir_file(cwd, &target, false, true)
+                        .map(|f| {
+                            stderr_dest = f.map(OutputDest::File);
+                        })
+                        .map_err(|e| (target, e))
                 }
                 Redir::StderrToStdout => {
                     stderr_dest = stdout_dest
                         .as_ref()
                         .map(|d| d.try_clone().map_err(|e| e.to_string()))
                         .transpose()?;
+                    Ok(())
                 }
+            };
+            if let Err((target, e)) = opened {
+                let _ = writeln!(stderr_file, "{target}: {e}");
+                drop(guards);
+                return Ok(PipeOutcome::Finished(Some(1)));
             }
         }
 
@@ -1499,6 +1555,138 @@ mod tests {
         assert_eq!(normalize_msys_drive_path("/c").as_deref(), Some("C:\\"));
         assert_eq!(normalize_msys_drive_path("/usr/bin/env"), None);
         assert_eq!(normalize_msys_drive_path("relative/path"), None);
+    }
+
+    #[test]
+    fn normalizes_tmp_paths_into_temp_dir() {
+        let base = Path::new("C:\\Users\\dev\\AppData\\Local\\Temp");
+        assert_eq!(
+            normalize_tmp_path("/tmp", base).as_deref(),
+            Some(base.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            normalize_tmp_path("/tmp/", base).as_deref(),
+            Some(base.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            normalize_tmp_path("/tmp/an.py", base),
+            Some(base.join("an.py").display().to_string())
+        );
+        assert_eq!(
+            normalize_tmp_path("/tmp/sub/a.txt", base),
+            Some(base.join("sub").join("a.txt").display().to_string())
+        );
+        assert_eq!(normalize_tmp_path("/tmpfoo", base), None);
+        assert_eq!(normalize_tmp_path("/var/tmp/a.txt", base), None);
+        assert_eq!(normalize_tmp_path("tmp/a.txt", base), None);
+    }
+
+    #[test]
+    fn redirection_open_failure_returns_exit_1_instead_of_bubbling_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_spec = || RunSpec {
+            launch: super::super::runner::Launch::Shell(""),
+            cwd: dir.path(),
+            timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(10),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+            cancel: None,
+            on_progress: None,
+        };
+
+        // Builtin redirection to a missing parent directory returns exit 1 + stderr.
+        let ExecAttempt::Ran(builtin_fail) =
+            try_run(&mut make_spec(), "echo hi > no_such_dir/out.txt").unwrap()
+        else {
+            panic!("builtin redir failure should run inside mini_shell");
+        };
+        assert_eq!(builtin_fail.exit_code, Some(1));
+        assert!(
+            String::from_utf8_lossy(&builtin_fail.stderr).contains("no_such_dir/out.txt"),
+            "stderr={}",
+            String::from_utf8_lossy(&builtin_fail.stderr)
+        );
+
+        // Short-circuit `||` recovers after a failed builtin redirection.
+        let ExecAttempt::Ran(recovered) =
+            try_run(&mut make_spec(), "echo hi > no_such_dir/out.txt || echo recovered").unwrap()
+        else {
+            panic!("builtin redir fallback should run inside mini_shell");
+        };
+        assert_eq!(recovered.exit_code, Some(0));
+        assert_eq!(String::from_utf8_lossy(&recovered.stdout), "recovered\n");
+        assert!(!recovered.stderr.is_empty());
+
+        // Pipeline external command redirection failure also returns exit 1 + stderr.
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let ExecAttempt::Ran(pipe_out_fail) = try_run(
+            &mut make_spec(),
+            &format!("{py} -c 'print(1)' > no_such_dir/out.txt"),
+        )
+        .unwrap()
+        else {
+            panic!("pipeline redir failure should run inside mini_shell");
+        };
+        assert_eq!(pipe_out_fail.exit_code, Some(1));
+        assert!(
+            String::from_utf8_lossy(&pipe_out_fail.stderr).contains("no_such_dir/out.txt"),
+            "stderr={}",
+            String::from_utf8_lossy(&pipe_out_fail.stderr)
+        );
+
+        let ExecAttempt::Ran(pipe_in_fail) = try_run(
+            &mut make_spec(),
+            &format!("{py} -c 'print(1)' < missing_input_file.txt"),
+        )
+        .unwrap()
+        else {
+            panic!("pipeline stdin redir failure should run inside mini_shell");
+        };
+        assert_eq!(pipe_in_fail.exit_code, Some(1));
+        assert!(
+            String::from_utf8_lossy(&pipe_in_fail.stderr).contains("missing_input_file.txt"),
+            "stderr={}",
+            String::from_utf8_lossy(&pipe_in_fail.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tmp_redirection_targets_system_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let unique = format!(
+            "sh_mini_shell_tmp_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let expected_path = crate::workspace::strip_verbatim_prefix(std::env::temp_dir()).join(&unique);
+        let ExecAttempt::Ran(out) = try_run(
+            &mut RunSpec {
+                launch: super::super::runner::Launch::Shell(""),
+                cwd: dir.path(),
+                timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(10),
+                stdin: None,
+                stream_limit: 64 * 1024,
+                env_overrides: &[],
+                cancel: None,
+                on_progress: None,
+            },
+            &format!("echo ok > /tmp/{unique}"),
+        )
+        .unwrap()
+        else {
+            panic!("tmp redirection should execute inside mini_shell");
+        };
+        assert_eq!(out.exit_code, Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let content = std::fs::read_to_string(&expected_path).unwrap();
+        let _ = std::fs::remove_file(&expected_path);
+        assert_eq!(content, "ok\n");
     }
 
     #[test]

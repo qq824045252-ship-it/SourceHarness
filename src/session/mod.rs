@@ -175,7 +175,7 @@ impl Session {
     pub fn mcp(&self) -> &McpManager { &self.mcp }
 
     pub(super) fn tool_definitions(&self) -> Vec<Value> {
-        let mut defs = compact::definitions(!self.options.commands.0.is_empty());
+        let mut defs = compact::definitions(!self.options.commands.0.is_empty(), &self.limits);
         if !self.skills.is_empty() {
             defs.push(SkillRegistry::tool_definition());
         }
@@ -184,7 +184,12 @@ impl Session {
     }
 
     pub(super) fn instructions(&self) -> String {
-        self.skills.format_instructions(compact::INSTRUCTIONS)
+        let base = format!(
+            "{} Workspace root (already cwd): {}.",
+            compact::INSTRUCTIONS,
+            self.ctx.root().display()
+        );
+        self.skills.format_instructions(&base)
     }
 
     pub fn is_pending(&self) -> Result<bool, String> {

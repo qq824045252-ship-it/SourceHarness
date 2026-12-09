@@ -13,8 +13,143 @@ use std::time::Duration;
 
 pub(super) const MAX_COMMAND_BYTES: usize = 32768;
 pub(super) const MAX_STDIN_BYTES: usize = 65536;
-pub(super) const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
-pub(super) const MAX_TIMEOUT_SECONDS: u64 = 1800;
+
+fn last_shell_segment(command: &str) -> &str {
+    let bytes = command.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let mut last_non_empty = "";
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' | b'\n' => {
+                let seg = command[start..i].trim();
+                if !seg.is_empty() {
+                    last_non_empty = seg;
+                }
+                start = i + 1;
+            }
+            b'|' => {
+                let seg = command[start..i].trim();
+                if !seg.is_empty() {
+                    last_non_empty = seg;
+                }
+                if bytes.get(i + 1) == Some(&b'|') {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            b'&' => {
+                let is_and = bytes.get(i + 1) == Some(&b'&');
+                let is_redir = !is_and
+                    && ((i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
+                        || bytes.get(i + 1) == Some(&b'>'));
+                if !is_redir {
+                    let seg = command[start..i].trim();
+                    if !seg.is_empty() {
+                        last_non_empty = seg;
+                    }
+                    if is_and {
+                        i += 1;
+                    }
+                    start = i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = command[start..].trim();
+    if !tail.is_empty() {
+        tail
+    } else {
+        last_non_empty
+    }
+}
+
+fn normalize_prog_stem(raw: &str) -> String {
+    let trimmed = raw.trim_matches(['"', '\'']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
+        if let Some(stripped) = lower.strip_suffix(ext) {
+            return stripped.to_owned();
+        }
+    }
+    lower
+}
+
+fn is_search_tokens<'a>(tokens: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut iter = tokens.into_iter().skip_while(|t| {
+        t.contains('=')
+            && !t.starts_with('=')
+            && !t.starts_with('-')
+            && !t.starts_with('"')
+            && !t.starts_with('\'')
+    });
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    match normalize_prog_stem(first).as_str() {
+        "grep" | "egrep" | "fgrep" | "rg" => true,
+        "git" => {
+            while let Some(tok) = iter.next() {
+                let tok = tok.trim_matches(['"', '\'']);
+                if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                    let _ = iter.next();
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    continue;
+                }
+                return tok == "grep";
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_search_command(command: &str) -> bool {
+    is_search_tokens(last_shell_segment(command).split_ascii_whitespace())
+}
+
+fn is_search_argv(program: &Path, args: &[String]) -> bool {
+    if let Some(script) = super::runner::unwrap_posix_shell_launch(program, args) {
+        return is_search_command(script);
+    }
+    let prog = program.to_string_lossy();
+    is_search_tokens(std::iter::once(prog.as_ref()).chain(args.iter().map(String::as_str)))
+}
 
 #[derive(Deserialize)]
 struct Args {
@@ -28,17 +163,22 @@ struct Args {
 pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value, observer: &mut dyn RunObserver, cancel: Option<&AtomicBool>, limits: &RuntimeLimits) -> Reply {
     let args: Args = match parse(args) { Ok(args) => args, Err(error) => return Ok(error) };
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
-    let timeout = args.timeout_seconds.unwrap_or(limits.exec_default_timeout_seconds);
+    let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
+    let timeout = args.timeout_seconds.unwrap_or(default_timeout);
     let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
     if !(1..=max_timeout).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES {
         return Ok(rejected("INVALID_ARGUMENT", &format!("Supply optional stdin up to {MAX_STDIN_BYTES} bytes and a timeout of 1–{max_timeout} seconds.")));
     }
-    let (launch_mode, tool_family) = match (&args.command, &args.argv) {
+    let (launch_mode, tool_family, is_search_cmd) = match (&args.command, &args.argv) {
         (Some(cmd), None) => {
             if cmd.trim().is_empty() || cmd.len() > MAX_COMMAND_BYTES {
                 return Ok(rejected("INVALID_ARGUMENT", "Supply a non-empty command of at most 32768 bytes."));
             }
-            (super::runner::Launch::Shell(cmd.as_str()), output::detect_tool_from_command(cmd))
+            (
+                super::runner::Launch::Shell(cmd.as_str()),
+                output::detect_tool_from_command(cmd),
+                is_search_command(cmd),
+            )
         }
         (None, Some(argv)) => {
             let total_bytes: usize = argv.iter().map(String::len).sum();
@@ -57,6 +197,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
             (
                 super::runner::Launch::Direct { program, args: &argv[1..] },
                 family,
+                is_search_argv(program, &argv[1..]),
             )
         }
         _ => {
@@ -101,8 +242,19 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     let (code, timed_out) = (outcome.exit_code, outcome.timed_out);
     let (out, err) = (outcome.stdout, outcome.stderr);
     let complete = !outcome.stdout_clipped && !outcome.stderr_clipped;
+    let search_no_match = is_search_cmd
+        && !timed_out
+        && !outcome.cancelled
+        && code == Some(1)
+        && err.is_empty()
+        && !outcome.stderr_clipped;
+    let ok = code == Some(0) || search_no_match;
     let text = output::merge_clean_streams(&out, &err, true);
-    let (preview, clipped) = output::build_preview(&text, code, timed_out, tool_family);
+    let (mut preview, clipped) =
+        output::build_preview(&text, if ok { Some(0) } else { code }, timed_out, tool_family);
+    if search_no_match && preview.is_empty() {
+        preview = "No matches (exit 1).".to_owned();
+    }
     let folded = clipped || !complete;
     let workspace_revision = save_workspace(ctx, journal)?;
     // The model must be told when a command it believed was read-only wrote to
@@ -110,7 +262,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     let changed = changed_paths(journal, &before_workspace_revision, &workspace_revision);
     let artifact = journal.artifact(run, json!({"kind": "exec", "operation": operation}), text.as_bytes())?;
     let mut receipt = json!({
-        "status": if code == Some(0) { "ok" } else { "error" }, "operation": operation,
+        "status": if ok { "ok" } else { "error" }, "operation": operation,
         "backend": outcome.backend,
         "before_workspace_revision": before_workspace_revision, "workspace_revision": workspace_revision,
         "changed": changed,
@@ -120,7 +272,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         "total_bytes": text.len(), "total_lines": text.lines().count(),
         "delivery": if folded { "folded" } else { "inline" },
     });
-    if code != Some(0) {
+    if !ok {
         let (err_code, reason) = if outcome.cancelled {
             ("EXEC_CANCELLED", "Command cancelled.")
         } else if timed_out {
@@ -133,4 +285,31 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     }
     journal.append(run, "exec_receipt", receipt.clone())?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_search_commands_with_quotes_and_redirections() {
+        assert!(is_search_command("grep -rn foo src/"));
+        assert!(is_search_command("grep -E 'foo|bar' src/ 2>&1"));
+        assert!(is_search_command("cd src && LC_ALL=C rg -n \"a;b\" . 2>/dev/null"));
+        assert!(is_search_command("cat a.txt | egrep needle"));
+        assert!(is_search_command("/usr/bin/fgrep -c needle a.txt"));
+        assert!(is_search_command("git grep needle"));
+        assert!(is_search_command("git -C sub --no-pager grep needle"));
+
+        assert!(!is_search_command("grep foo bar | head -n 10"));
+        assert!(!is_search_command("python -c \"import sys; sys.exit(1)\""));
+        assert!(!is_search_command("git status"));
+
+        assert!(is_search_argv(Path::new("rg.exe"), &["needle".to_owned(), "src".to_owned()]));
+        assert!(is_search_argv(
+            Path::new("sh"),
+            &["-c".to_owned(), "grep -E 'a|b' file.rs".to_owned()]
+        ));
+        assert!(!is_search_argv(Path::new("cargo"), &["test".to_owned()]));
+    }
 }
