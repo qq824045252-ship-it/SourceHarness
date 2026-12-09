@@ -323,6 +323,49 @@ fn selection_ending_at_the_next_rows_start_drops_the_empty_tail() {
 }
 
 #[test]
+fn selection_persists_across_scroll_and_extracts_offscreen_lines() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    state.entries.push(ConversationEntry::Assistant {
+        text: (1..=40)
+            .map(|i| format!("line-{i:02} payload"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        streaming: false,
+    });
+    let _ = render_at(100, 20, &mut state);
+    assert!(state.convo_max_scroll > 5, "fixture must overflow the viewport");
+
+    let bottom_row = state.convo_lines.len() - 1;
+    state.selection = Some(TextSelection {
+        anchor: (20, bottom_row),
+        cursor: (20, bottom_row),
+        dragging: true,
+    });
+
+    // Scroll up while dragging: the anchor row leaves the viewport, the cursor follows the pointer.
+    state.scroll_convo(12);
+    let top_in_view = state.convo_scroll_start;
+    if let Some(sel) = &mut state.selection {
+        sel.cursor = (0, top_in_view);
+        sel.dragging = false;
+    }
+
+    let _ = render_at(100, 20, &mut state);
+    assert!(state.selection.is_some(), "scrolling must not clear the selection");
+    let copied = state.extract_selection_text().expect("cross-page text");
+    assert!(
+        copied.contains("line-40 payload"),
+        "must include the off-screen anchor row"
+    );
+    assert!(
+        copied.lines().count() > state.convo_area.height as usize,
+        "selection must span more lines than a single viewport"
+    );
+}
+
+#[test]
 fn pointer_rows_translate_into_pane_hit_targets() {
     use crate::state::PointerPane;
 
@@ -439,45 +482,192 @@ fn renders_session_picker_modal_and_top_bar_session_pill() {
     assert!(confirm_screen.contains("Delete `main`?"));
 }
 
+/// Renders and keeps the buffer so cell backgrounds can be inspected.
+fn render_buffer(width: u16, height: u16, state: &mut AppState) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| draw(frame, state)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
 #[test]
-fn selection_persists_across_scroll_and_extracts_offscreen_lines() {
+fn own_prompt_is_a_full_width_band_that_answers_do_not_share() {
     let mut state = sample_state();
     state.sidebar_open = false;
     state.entries.clear();
+    state.entries.push(ConversationEntry::User {
+        text: "rebuild the binary please".to_owned(),
+    });
     state.entries.push(ConversationEntry::Assistant {
-        text: (1..=40)
-            .map(|i| format!("line-{i:02} payload"))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        text: "Done, the release binary is rebuilt.".to_owned(),
         streaming: false,
     });
-    let _ = render_at(100, 20, &mut state);
-    assert!(state.convo_max_scroll > 5, "fixture must overflow the viewport");
+    let buffer = render_buffer(80, 18, &mut state);
 
-    let bottom_row = state.convo_lines.len() - 1;
-    state.selection = Some(TextSelection {
-        anchor: (20, bottom_row),
-        cursor: (20, bottom_row),
-        dragging: true,
+    let convo = state.convo_area;
+    let band_right = convo.x + convo.width - 1;
+    // Locate the prompt row and check the band spans the pane instead of just the text.
+    let mut prompt_row = None;
+    for y in convo.y..convo.y + convo.height {
+        let mut row = String::new();
+        for x in convo.x..band_right {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        if row.contains("you") {
+            prompt_row = Some(y);
+            break;
+        }
+    }
+    let prompt_row = prompt_row.expect("prompt band header must be visible");
+
+    let left_cell = &buffer[(convo.x, prompt_row)];
+    let far_right = &buffer[(band_right - 1, prompt_row)];
+    assert_eq!(
+        left_cell.bg, far_right.bg,
+        "band must fill the whole row, not stop at the text"
+    );
+    assert_ne!(left_cell.bg, ratatui::style::Color::Rgb(11, 14, 20), "band needs its own background");
+
+    // The answer must stay on the plain log background so the two are unmistakable.
+    let answer_row = (prompt_row + 2..convo.y + convo.height)
+        .find(|&y| {
+            let mut row = String::new();
+            for x in convo.x..band_right {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            row.contains("rebuilt")
+        })
+        .expect("answer line must be visible");
+    assert_ne!(
+        buffer[(convo.x + 2, answer_row)].bg,
+        left_cell.bg,
+        "assistant text must not share the prompt band background"
+    );
+}
+
+#[test]
+fn scroll_column_appears_only_when_the_log_overflows() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    let fits = render_buffer(80, 18, &mut state);
+    let track_x = state.convo_area.x + state.convo_area.width - 1;
+    let fits_col: String = (state.convo_area.y..state.convo_area.y + state.convo_area.height)
+        .map(|y| fits[(track_x, y)].symbol().to_owned())
+        .collect();
+    assert!(
+        !fits_col.contains('█'),
+        "no scroll thumb when everything fits: {fits_col:?}"
+    );
+
+    state.entries.push(ConversationEntry::Assistant {
+        text: (1..=40).map(|i| format!("overflow-{i:02}")).collect::<Vec<_>>().join("\n"),
+        streaming: false,
     });
+    let tall = render_buffer(80, 18, &mut state);
+    let tall_col: String = (state.convo_area.y..state.convo_area.y + state.convo_area.height)
+        .map(|y| tall[(track_x, y)].symbol().to_owned())
+        .collect();
+    assert!(
+        tall_col.contains('█'),
+        "overflowing log needs a visible thumb: {tall_col:?}"
+    );
+}
 
-    // Scroll up while dragging: the anchor row leaves the viewport, the cursor follows the pointer.
-    state.scroll_convo(12);
-    let top_in_view = state.convo_scroll_start;
-    if let Some(sel) = &mut state.selection {
-        sel.cursor = (0, top_in_view);
-        sel.dragging = false;
+#[test]
+fn prompt_jumps_walk_backwards_and_forwards_between_prompts() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    for i in 0..6 {
+        state.entries.push(ConversationEntry::User { text: format!("prompt-{i}") });
+        state.entries.push(ConversationEntry::Assistant {
+            text: (0..8).map(|j| format!("answer-{i}-{j}")).collect::<Vec<_>>().join("\n"),
+            streaming: false,
+        });
+    }
+    let _ = render_at(80, 18, &mut state);
+    assert_eq!(state.convo_user_rows.len(), 6, "every prompt needs a jump target");
+    assert!(state.convo_max_scroll > 0, "fixture must overflow");
+
+    // From the tail, walking backwards must visit strictly earlier prompts.
+    let tail_start = state.convo_scroll_start;
+    state.jump_to_prompt(-1);
+    let first_jump = state.convo_scroll_start;
+    assert!(first_jump < tail_start, "Ctrl+Up must move towards the head");
+    state.jump_to_prompt(-1);
+    assert!(state.convo_scroll_start < first_jump, "each Ctrl+Up must advance further");
+
+    // And walking forwards returns towards the tail.
+    let before = state.convo_scroll_start;
+    state.jump_to_prompt(1);
+    assert!(state.convo_scroll_start > before, "Ctrl+Down must move towards the tail");
+}
+
+/// Cells whose background must equal `want`, skipping the trailing half of a wide glyph:
+/// ratatui's backend diff never writes those cells, so only the leading cell carries style.
+fn band_cells(buf: &ratatui::buffer::Buffer, y: u16, x0: u16, x1: u16) -> Vec<ratatui::style::Color> {
+    let mut out = Vec::new();
+    let mut x = x0;
+    while x < x1 {
+        let sym = buf[(x, y)].symbol().to_owned();
+        let w = ratatui::text::Line::raw(sym.as_str()).width().max(1);
+        out.push(buf[(x, y)].bg);
+        x = x.saturating_add(w as u16);
+    }
+    out
+}
+
+#[test]
+fn own_prompt_band_covers_the_whole_row_including_a_cjk_prompt() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    state.entries.push(ConversationEntry::User {
+        text: "我发的内容几乎无法辨认 能否做个明显的区分".to_owned(),
+    });
+    state.entries.push(ConversationEntry::Assistant {
+        text: "已经改好了".to_owned(),
+        streaming: false,
+    });
+    let buffer = render_buffer(80, 18, &mut state);
+    let convo = state.convo_area;
+    let band_w = convo.width.saturating_sub(1);
+
+    let mut text_row = None;
+    for y in convo.y..convo.y + convo.height {
+        let mut row = String::new();
+        for x in convo.x..convo.x + band_w {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        if row.replace(' ', "").contains("无法辨认") {
+            text_row = Some(y);
+            break;
+        }
+    }
+    let text_row = text_row.expect("prompt text row must be visible");
+
+    // Every leading cell of the prompt row, CJK included, must carry the band background.
+    for bg in band_cells(&buffer, text_row, convo.x, convo.x + band_w) {
+        assert_eq!(bg, ratatui::style::Color::Rgb(20, 40, 33), "band has a gap");
     }
 
-    let _ = render_at(100, 20, &mut state);
-    assert!(state.selection.is_some(), "scrolling must not clear the selection");
-    let copied = state.extract_selection_text().expect("cross-page text");
-    assert!(
-        copied.contains("line-40 payload"),
-        "must include the off-screen anchor row"
+    // The prompt header ("▌ you") and the answer keep their own backgrounds.
+    let header_row = text_row - 1;
+    assert_eq!(
+        buffer[(convo.x, header_row)].bg,
+        ratatui::style::Color::Rgb(20, 40, 33)
     );
-    assert!(
-        copied.lines().count() > state.convo_area.height as usize,
-        "selection must span more lines than a single viewport"
+    let answer_row = (text_row + 2..convo.y + convo.height)
+        .find(|&y| {
+            let mut row = String::new();
+            for x in convo.x..convo.x + band_w {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            row.replace(' ', "").contains("已经改好")
+        })
+        .expect("answer must be visible");
+    assert_ne!(
+        buffer[(convo.x + 1, answer_row)].bg,
+        ratatui::style::Color::Rgb(20, 40, 33),
+        "assistant text must not sit on the prompt band"
     );
 }

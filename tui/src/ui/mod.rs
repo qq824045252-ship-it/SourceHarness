@@ -29,6 +29,12 @@ const AMBER: Color = Color::Rgb(252, 211, 77);
 const ROSE: Color = Color::Rgb(251, 113, 133);
 const BG_SELECT: Color = Color::Rgb(45, 86, 148);
 const FG_SELECT: Color = Color::Rgb(255, 255, 255);
+/// Own-prompt band: a green-tinted block so what the user typed cannot be
+/// confused with assistant prose, which stays on the plain background.
+const BG_USER: Color = Color::Rgb(20, 40, 33);
+const FG_USER: Color = Color::Rgb(209, 250, 229);
+/// Conversation scroll column: bright thumb, faint track.
+const SCROLL_THUMB: Color = Color::Rgb(148, 163, 184);
 
 fn to_pane_rect(r: Rect) -> PaneRect {
     PaneRect {
@@ -271,10 +277,12 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         Style::default().fg(tok_color).add_modifier(Modifier::BOLD),
     ));
 
+    // The jump hint sits early in the line so it survives truncation on a narrow terminal;
+    // the bar clips rather than wraps, so trailing hints are the ones that drop off.
     let hints = if state.is_running() {
-        " Enter steer · Esc stop · Ctrl+S sessions · Drag/Ctrl+Y copy · Click/Tab tools · Ctrl+T timeline · Ctrl+C quit"
+        " Enter steer · Esc stop · Ctrl+↑↓ jump prompt · Ctrl+S sessions · Ctrl+Y copy · Tab tools · Ctrl+T timeline · Ctrl+C quit"
     } else {
-        " Enter send · Esc stop · Ctrl+S sessions · Drag/Ctrl+Y copy · Click/Tab tools · Ctrl+T timeline · Ctrl+C quit"
+        " Enter send · Esc stop · Ctrl+↑↓ jump prompt · Ctrl+S sessions · Ctrl+Y copy · Tab tools · Ctrl+T timeline · Ctrl+C quit"
     };
     let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_FAINT)));
 

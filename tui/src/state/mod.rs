@@ -343,6 +343,8 @@ pub struct AppState {
     pub convo_scroll_start: usize,
     /// Largest scroll offset from the bottom the current conversation allows.
     pub convo_max_scroll: usize,
+    /// Absolute visual row of every own-prompt band, for Ctrl+Up / Ctrl+Down jumps.
+    pub convo_user_rows: Vec<usize>,
     pub sidebar_hits: Vec<Option<HitTarget>>,
     pub timeline_scroll_from_bottom: u16,
     pub timeline_max_scroll: u16,
@@ -411,6 +413,7 @@ impl AppState {
             convo_lines: Vec::new(),
             convo_scroll_start: 0,
             convo_max_scroll: 0,
+            convo_user_rows: Vec::new(),
             sidebar_hits: Vec::new(),
             timeline_scroll_from_bottom: 0,
             timeline_max_scroll: 0,
@@ -452,6 +455,7 @@ impl AppState {
         self.convo_lines.clear();
         self.convo_scroll_start = 0;
         self.convo_max_scroll = 0;
+        self.convo_user_rows.clear();
         self.selected_timeline_idx = 0;
         self.timeline_scroll_from_bottom = 0;
         self.timeline_follow_selection = false;

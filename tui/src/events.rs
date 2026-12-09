@@ -85,6 +85,15 @@ pub(crate) fn handle_key(
         state.scroll_convo(-10);
         return KeyOutcome::Continue;
     }
+    // Prompt jumps: the wheel is fiddly on some mice, so own prompts are reachable by key.
+    if ctrl && key.code == KeyCode::Up {
+        state.jump_to_prompt(-1);
+        return KeyOutcome::Continue;
+    }
+    if ctrl && key.code == KeyCode::Down {
+        state.jump_to_prompt(1);
+        return KeyOutcome::Continue;
+    }
     if key.code == KeyCode::Tab && !ctrl && !alt {
         state.toggle_latest_tool_group();
         return KeyOutcome::Continue;
