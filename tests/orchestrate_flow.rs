@@ -78,6 +78,9 @@ fn spawn_mock_gateway(
                     Err(e) => panic!("accept failed: {e}"),
                 }
             };
+            // Windows inherits the listener's non-blocking mode on accepted
+            // sockets; flip back so the request reader can block on headers.
+            stream.set_nonblocking(false).unwrap();
             let body = read_request(&mut stream);
             let input = body["input"].as_array().unwrap();
             let first = input[0]["content"].as_str().unwrap_or("");
