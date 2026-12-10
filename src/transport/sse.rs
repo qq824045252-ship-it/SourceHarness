@@ -45,6 +45,7 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
     let mut data_lines: Vec<String> = Vec::new();
     let mut line = String::new();
     let mut done_items: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut streamed_text = String::new();
     let mut completed_response: Option<Value> = None;
     let mut incomplete = false;
 
@@ -53,14 +54,14 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
         let bytes = reader.read_line(&mut line).map_err(TransportError::Io)?;
         if bytes == 0 {
             if !data_lines.is_empty() || current_event.is_some() {
-                process_sse_event(current_event.take(), &mut data_lines, &mut done_items, &mut completed_response, &mut incomplete, observer)?;
+                process_sse_event(current_event.take(), &mut data_lines, &mut done_items, &mut streamed_text, &mut completed_response, &mut incomplete, observer)?;
             }
             break;
         }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             if !data_lines.is_empty() || current_event.is_some() {
-                process_sse_event(current_event.take(), &mut data_lines, &mut done_items, &mut completed_response, &mut incomplete, observer)?;
+                process_sse_event(current_event.take(), &mut data_lines, &mut done_items, &mut streamed_text, &mut completed_response, &mut incomplete, observer)?;
             }
             continue;
         }
@@ -77,10 +78,16 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
     let complete = completed_response.is_some() && !incomplete;
     let response = match completed_response {
         Some(response) => response,
-        None if done_items.is_empty() => {
+        None if done_items.is_empty() && streamed_text.trim().is_empty() => {
             return Err(TransportError::Protocol("SSE stream ended before response.completed".to_owned()));
         }
-        None => json!({"status":"incomplete","output":done_items.values().cloned().collect::<Vec<_>>()}),
+        None => {
+            let mut items: Vec<Value> = done_items.values().cloned().collect();
+            if items.is_empty() && !streamed_text.trim().is_empty() {
+                items.push(partial_text_item(&streamed_text));
+            }
+            json!({"status":"incomplete","output":items})
+        }
     };
     let response_id = response.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
     let output_items = match response.get("output").and_then(Value::as_array) {
@@ -92,10 +99,15 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
     Ok(ParsedResponse { response_id, output_items, usage, usage_reported, response, complete })
 }
 
+fn partial_text_item(text: &str) -> Value {
+    json!({"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":text}]})
+}
+
 fn process_sse_event<O: SseObserver + ?Sized>(
     event_name: Option<String>,
     data_lines: &mut Vec<String>,
     done_items: &mut BTreeMap<usize, Value>,
+    streamed_text: &mut String,
     completed_response: &mut Option<Value>,
     incomplete: &mut bool,
     observer: &mut O,
@@ -111,6 +123,7 @@ fn process_sse_event<O: SseObserver + ?Sized>(
     match event_type {
         "response.output_text.delta" => {
             if let Some(delta) = payload.get("delta").and_then(Value::as_str).filter(|d| !d.is_empty()) {
+                streamed_text.push_str(delta);
                 observer.on_text_delta(delta);
             }
         }
@@ -135,15 +148,17 @@ fn process_sse_event<O: SseObserver + ?Sized>(
             *incomplete = true;
         }
         "response.failed" | "error" => {
-            if done_items.is_empty() {
+            if done_items.is_empty() && streamed_text.trim().is_empty() {
                 return Err(TransportError::Upstream(raw_data));
             }
-            // Keep the completed items even when the upstream fails mid-stream.
-            // A proxy timeout after tool calls is recoverable; throwing those
-            // calls away loses the whole turn.
+            let mut items: Vec<Value> = done_items.values().cloned().collect();
+            if items.is_empty() && !streamed_text.trim().is_empty() {
+                items.push(partial_text_item(streamed_text));
+            }
+            // Keep completed items or streamed text even when the upstream fails mid-stream.
             *completed_response = Some(json!({
                 "status": "incomplete",
-                "output": done_items.values().cloned().collect::<Vec<_>>(),
+                "output": items,
                 "error": payload,
             }));
             *incomplete = true;
@@ -232,6 +247,31 @@ mod tests {
         assert!(!parsed.complete);
         assert_eq!(parsed.output_items.len(), 1);
         assert_eq!(parsed.output_items[0]["call_id"], "c1");
+    }
+
+    #[test]
+    fn eof_or_failure_after_text_deltas_preserves_streamed_text() {
+        let eof_stream = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\n",
+        );
+        let parsed = parse_sse_stream(Cursor::new(eof_stream)).unwrap();
+        assert!(!parsed.complete);
+        assert_eq!(parsed.output_items.len(), 1);
+        assert_eq!(extract_partial_text(parsed.output_items[0].clone()), "Hello world");
+
+        let failed_stream = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Draft report...\"}\n\n",
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"HTTP 524\"}}}\n\n",
+        );
+        let parsed_fail = parse_sse_stream(Cursor::new(failed_stream)).unwrap();
+        assert!(!parsed_fail.complete);
+        assert_eq!(parsed_fail.output_items.len(), 1);
+        assert_eq!(extract_partial_text(parsed_fail.output_items[0].clone()), "Draft report...");
     }
 
     fn extract_partial_text(item: Value) -> String {

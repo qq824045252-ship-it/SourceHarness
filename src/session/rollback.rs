@@ -68,7 +68,7 @@ pub(super) fn reconstruct_manifest_at(
         "changeset_receipt" => if before_event { target_ev.data["before_workspace_revision"].as_str() } else { target_ev.data["workspace_revision"].as_str() },
         "rollback_receipt" if !before_event && target_ev.data["paths"].is_null() => target_ev.data["target"].as_str(),
         _ => None,
-    };
+    }.filter(|h| !h.is_empty());
     if let Some(h) = direct_hash {
         return Ok((effective_seq, load_manifest_from(dir, h)?));
     }
@@ -80,7 +80,7 @@ pub(super) fn reconstruct_manifest_at(
             "exec_receipt" | "changeset_receipt" | "merge_receipt" => e.data["workspace_revision"].as_str(),
             "validation_receipt" if e.data["workspace_changed_during_check"] == false => e.data["workspace_revision"].as_str(),
             _ => None,
-        }?;
+        }.filter(|h| !h.is_empty())?;
         Some((e.seq, hash))
     }).ok_or("No recorded workspace checkpoint precedes the requested event.")?;
 
@@ -175,12 +175,12 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
                     touched.insert(path.to_owned());
                 }
                 "exec_receipt" | "merge_receipt" => {
-                    let Some(ah) = event.data["workspace_revision"].as_str() else { continue };
+                    let Some(ah) = event.data["workspace_revision"].as_str().filter(|h| !h.is_empty()) else { continue };
                     let after = load_manifest(journal, ah)?;
                     // A merge receipt records only the result, so there is no known-before state
                     // to compare against; take the merge as authoritative for the touched files.
                     let known_before = event.data["before_workspace_revision"].as_str()
-                        .filter(|bh| *bh != ah)
+                        .filter(|bh| !bh.is_empty() && *bh != ah)
                         .map(|bh| load_manifest(journal, bh))
                         .transpose()?;
                     let before = known_before.clone().unwrap_or_else(|| expected.clone());

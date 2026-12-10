@@ -372,7 +372,10 @@ pub(super) struct BackgroundJob {
 impl BackgroundJob {
     pub(super) fn elapsed_ms(&self) -> u128 { self.started.elapsed().as_millis() }
 
-    pub(super) fn preview(&self) -> String { read_tail_line(self.stdout_tmp.path()) }
+    pub(super) fn preview(&self) -> String {
+        let out = read_tail_line(self.stdout_tmp.path());
+        if !out.is_empty() { out } else { read_tail_line(self.stderr_tmp.path()) }
+    }
 
     /// `Ok(None)` means still running; `Ok(Some(outcome))` is terminal.
     pub(super) fn poll(&mut self) -> Result<Option<RunOutcome>, String> {

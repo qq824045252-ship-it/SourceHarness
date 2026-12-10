@@ -240,7 +240,8 @@ pub(super) fn file_text_lossy(path: &Path, limit: usize) -> Result<Option<(Vec<u
     Ok(Some((text.into_bytes(), replacements)))
 }
 
-/// Relative paths stay in the workspace; absolute paths are read-only external documents.
+/// Relative paths and absolute paths inside the workspace stay workspace-scoped;
+/// absolute paths outside the workspace are read-only external documents.
 pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf, String, bool), Value> {
     if !Path::new(path).is_absolute() {
         let (file, label) = workspace_path(ctx, path, ResolvePath::Existing)?;
@@ -248,6 +249,11 @@ pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf
     }
     let canonical = crate::workspace::canonicalize_clean(Path::new(path))
         .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?;
+    if let Ok(rel) = canonical.strip_prefix(ctx.root()) {
+        let rel_str = if rel.as_os_str().is_empty() { ".".to_owned() } else { rel.to_string_lossy().replace('\\', "/") };
+        let (file, label) = workspace_path(ctx, &rel_str, ResolvePath::Existing)?;
+        return Ok((file, label, false));
+    }
     if !canonical.is_file() { return Err(rejected("INVALID_PATH", "External reads require a regular file.")); }
     Ok((canonical, path.to_owned(), true))
 }

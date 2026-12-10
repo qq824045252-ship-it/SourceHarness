@@ -82,6 +82,7 @@ struct JobEntry {
     label: String,
     job: runner::BackgroundJob,
     timeout_secs: u64,
+    before_workspace_revision: String,
     read_only: bool,
     is_search: bool,
     family: output::ToolFamily,
@@ -334,7 +335,6 @@ impl Session {
 
         let mut turn = None::<(TurnMetrics, Instant)>;
         let mut meta_synced = self.journal.events.len();
-        let mut last_nudge_round = 0usize;
         let last_pause = self.journal.events.iter().rev().take_while(|e| e.run == run)
             .find(|e| e.kind == "paused" && e.data["reason"] == "MODEL_TURN_LIMIT")
             .and_then(|e| e.data["round"].as_u64()).unwrap_or(0) as usize;
@@ -351,11 +351,7 @@ impl Session {
                     let batch_len = self.parallel_prefix_len(&cp.pending);
                     if batch_len >= 2 {
                         let batch: Vec<Call> = (0..batch_len).filter_map(|_| cp.pending.pop_front()).collect();
-                        let pause = if batch.iter().all(|call| call.name == "exec") {
-                            self.execute_parallel_exec_batch(run, cp.round, &batch, &mut cp, observer, poll_steering)?
-                        } else {
-                            self.execute_parallel_batch(run, cp.round, &batch, &mut cp, observer, poll_steering)?
-                        };
+                        let pause = self.execute_parallel_batch(run, cp.round, &batch, &mut cp, observer, poll_steering)?;
                         if pause.is_some() { new_pause = pause; }
                         continue;
                     }
@@ -398,7 +394,7 @@ impl Session {
                 handoff::account_event(&mut cp, &self.journal, &self.journal.events[idx]);
             }
             self.maybe_handoff(client, &mut cp, observer)?;
-            self.progress_nudge(&mut cp, run, &mut last_nudge_round)?;
+            self.progress_nudge(&mut cp, run)?;
             cp.attach_steering();
             let round = cp.round + 1;
             let turn_start = Instant::now();
@@ -468,12 +464,11 @@ impl Session {
             cp.attached_steering.clear();
             if !self.jobs.is_empty() && cp.pending.is_empty() {
                 let ids = self.jobs.keys().cloned().collect::<Vec<_>>().join(", ");
-                cp.input.push(json!({
-                    "role": "user",
-                    "content": format!(
-                        "Background jobs are still running: {ids}. Poll them with job(action=\"poll\", id=\"<id>\") and include their results, or kill them with job(action=\"kill\"). Do not answer as if they finished."
-                    )
-                }));
+                let text = format!(
+                    "Background jobs are still running: {ids}. Poll them with job(action=\"poll\", id=\"<id>\") and include their results, or kill them with job(action=\"kill\"). Do not answer as if they finished."
+                );
+                self.journal.append(run, "job_nudge", json!({"round":cp.round,"jobs":ids,"text":text}))?;
+                cp.input.push(json!({"role": "user", "content": text}));
             }
             if interrupted && cp.pending.is_empty() {
                 // The stream ended before the model finished. Keep whatever it
@@ -533,7 +528,7 @@ impl Session {
     /// loop indefinitely. The tool guard only sees failed calls, so add a
     /// model-visible checkpoint: after a stretch of read-only rounds, tell the
     /// model it already has enough evidence to answer or to name the blocker.
-    fn progress_nudge(&mut self, cp: &mut Checkpoint, run: usize, last_nudge_round: &mut usize) -> Result<(), String> {
+    fn progress_nudge(&mut self, cp: &mut Checkpoint, run: usize) -> Result<(), String> {
         if !self.jobs.is_empty() { return Ok(()); }
         // The configured threshold pauses a loop; `0` disables that pause. The
         // convergence nudge is not a pause, so it keeps a fixed 20-round cadence
@@ -543,22 +538,35 @@ impl Session {
         } else {
             self.limits.loop_guard_threshold.max(2).saturating_mul(2)
         };
-        let last_progress = self.journal.events.iter()
-            .filter(|event| event.run == run && event.seq > cp.epoch_start_event)
-            .filter_map(|event| {
-                let progressed = match event.kind.as_str() {
-                    "edit_receipt" | "changeset_receipt" => event.data["status"] == "ok",
-                    "rollback_receipt" => event.data["status"] == "ok" && event.data["dry_run"] != true,
-                    "validation_receipt" => event.data["passed"] == true,
-                    _ => false,
-                };
-                progressed.then(|| event.data["round"].as_u64().unwrap_or(cp.round as u64) as usize)
-            })
-            .max()
-            .unwrap_or(0);
+        let epoch_base = cp.last_handoff_round;
+        let mut cur_round = epoch_base;
+        let mut last_progress = epoch_base;
+        let mut last_nudge = epoch_base;
+        for event in self.journal.events.iter().filter(|e| e.run == run && e.seq > cp.epoch_start_event) {
+            match event.kind.as_str() {
+                "model_response" => {
+                    if let Some(r) = event.data["round"].as_u64() { cur_round = r as usize; }
+                }
+                "progress_nudge" => {
+                    if let Some(r) = event.data["round"].as_u64() { last_nudge = last_nudge.max(r as usize); }
+                }
+                "edit_receipt" | "changeset_receipt" if event.data["status"] == "ok" => {
+                    last_progress = last_progress.max(cur_round);
+                }
+                "rollback_receipt" if event.data["status"] == "ok" && event.data["dry_run"] != true => {
+                    last_progress = last_progress.max(cur_round);
+                }
+                "validation_receipt" if event.data["passed"] == true => {
+                    last_progress = last_progress.max(cur_round);
+                }
+                "exec_receipt" if event.data["changed"].as_array().is_some_and(|a| !a.is_empty()) => {
+                    last_progress = last_progress.max(cur_round);
+                }
+                _ => {}
+            }
+        }
         let no_progress = cp.round.saturating_sub(last_progress);
-        if no_progress < threshold || cp.round < *last_nudge_round + threshold { return Ok(()); }
-        *last_nudge_round = cp.round;
+        if no_progress < threshold || cp.round < last_nudge.saturating_add(threshold) { return Ok(()); }
         let text = format!(
             "Progress check: {no_progress} rounds have passed without a workspace change. You already have the evidence gathered above. If the task is an assessment, code review, or inspection, write the final answer now. Otherwise name the exact blocker and the next concrete action instead of gathering more of the same evidence."
         );
@@ -628,7 +636,7 @@ impl Session {
                 "model_partial" => {
                     cp.partial_continue = event.data["continue_message"].as_str().map(str::to_owned);
                 }
-                "progress_nudge" => {
+                "progress_nudge" | "job_nudge" => {
                     if let Some(text) = event.data["text"].as_str() {
                         cp.input.push(json!({"role":"user","content":text}));
                     }
@@ -810,23 +818,64 @@ impl Session {
         &mut self, run: usize, round: usize, batch: &[Call], cp: &mut Checkpoint,
         observer: &mut dyn RunObserver, poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
     ) -> Result<Option<Value>, String> {
-        let mut prepared: Vec<Option<Result<validation::PreparedValidation, Value>>> = Vec::with_capacity(batch.len());
+        enum PreparedSlot {
+            Validate(Box<Result<validation::PreparedValidation, Value>>),
+            Exec(exec::ParallelExec),
+            Serial,
+        }
+        enum ExecutedSlot {
+            Validate(Box<Result<Result<validation::ExecutedValidation, Value>, String>>),
+            Exec { outcome: Result<runner::RunOutcome, String>, is_search: bool, family: output::ToolFamily },
+            Serial,
+        }
+        let mut prepared: Vec<PreparedSlot> = Vec::with_capacity(batch.len());
         for call in batch {
             if call.name == "validate" {
                 let args: Value = serde_json::from_str(&call.raw_args).map_err(|e| e.to_string())?;
                 let check = compact::resolve_check_name(&self.options.commands, &args).ok_or("Missing check")?.to_owned();
-                prepared.push(Some(validation::prepare_detached(&self.ctx, &self.journal, &call.operation, &self.options.commands, &check)?));
+                prepared.push(PreparedSlot::Validate(Box::new(validation::prepare_detached(&self.ctx, &self.journal, &call.operation, &self.options.commands, &check)?)));
+            } else if call.name == "exec" {
+                match serde_json::from_str::<Value>(&call.raw_args).ok()
+                    .and_then(|args| exec::prepare_parallel(&self.ctx, &args, &self.limits).ok().flatten())
+                {
+                    Some(prep) => prepared.push(PreparedSlot::Exec(prep)),
+                    None => prepared.push(PreparedSlot::Serial),
+                }
             } else {
-                prepared.push(None);
+                prepared.push(PreparedSlot::Serial);
             }
         }
-        let executed: Vec<Option<Result<Result<validation::ExecutedValidation, Value>, String>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = prepared.into_iter().map(|slot| match slot {
-                Some(Ok(prep)) => Some(scope.spawn(move || validation::execute_prepared(prep).map(Ok))),
-                Some(Err(early)) => Some(scope.spawn(move || Ok(Err(early)))),
-                None => None,
+        let ctx = &self.ctx;
+        let limits = &self.limits;
+        let cancel = self.cancel.as_ref();
+        let executed: Vec<ExecutedSlot> = std::thread::scope(|scope| {
+            enum Handle<'a> {
+                Validate(std::thread::ScopedJoinHandle<'a, Result<Result<validation::ExecutedValidation, Value>, String>>),
+                Exec { handle: std::thread::ScopedJoinHandle<'a, Result<runner::RunOutcome, String>>, is_search: bool, family: output::ToolFamily },
+                Serial,
+            }
+            let handles: Vec<Handle<'_>> = prepared.into_iter().map(|slot| match slot {
+                PreparedSlot::Validate(boxed) => match *boxed {
+                    Ok(prep) => Handle::Validate(scope.spawn(move || validation::execute_prepared(prep).map(Ok))),
+                    Err(early) => Handle::Validate(scope.spawn(move || Ok(Err(early)))),
+                },
+                PreparedSlot::Exec(prep) => {
+                    let (is_search, family) = (prep.is_search, prep.family);
+                    Handle::Exec {
+                        handle: scope.spawn(move || exec::run_parallel(ctx, &prep, limits, Some(cancel))),
+                        is_search, family,
+                    }
+                }
+                PreparedSlot::Serial => Handle::Serial,
             }).collect();
-            handles.into_iter().map(|h| h.map(|t| t.join().unwrap_or_else(|_| Err("Validation worker panicked".to_owned())))).collect()
+            handles.into_iter().map(|h| match h {
+                Handle::Validate(t) => ExecutedSlot::Validate(Box::new(t.join().unwrap_or_else(|_| Err("Validation worker panicked".to_owned())))),
+                Handle::Exec { handle, is_search, family } => ExecutedSlot::Exec {
+                    outcome: handle.join().unwrap_or_else(|_| Err("Parallel exec worker panicked".to_owned())),
+                    is_search, family,
+                },
+                Handle::Serial => ExecutedSlot::Serial,
+            }).collect()
         });
 
         let mut new_pause = None;
@@ -839,84 +888,38 @@ impl Session {
                 continue;
             }
             let (out, pause) = match slot {
-                None => self.execute(run, round, call, observer)?,
-                Some(outcome) => {
+                ExecutedSlot::Serial => self.execute(run, round, call, observer)?,
+                ExecutedSlot::Validate(outcome) => {
                     let args: Value = serde_json::from_str(&call.raw_args).map_err(|e| e.to_string())?;
                     let input = self.journal.put(call.raw_args.as_bytes())?;
                     let attempt = self.journal.append(run, "tool_attempt", json!({
                         "operation":call.operation,"round":round,"call_id":call.call_id,"name":call.name,"arguments":input
                     }))?;
-                    let (result, elapsed) = match outcome? {
+                    let (result, elapsed) = match (*outcome)? {
                         Ok(done) => validation::finalize_executed(&self.ctx, &mut self.journal, run, done, true)?,
                         Err(early) => (early, 0),
                     };
                     self.record_tool_result(run, round, call, attempt, Some(&args), result, elapsed, observer)?
                 }
+                ExecutedSlot::Exec { outcome, is_search, family } => match outcome {
+                    Ok(outcome) => {
+                        let elapsed = outcome.elapsed_ms;
+                        let args = serde_json::from_str::<Value>(&call.raw_args).ok();
+                        let input = self.journal.put(call.raw_args.as_bytes())?;
+                        let attempt = self.journal.append(run, "tool_attempt", json!({
+                            "operation":call.operation,"round":round,"call_id":call.call_id,"name":call.name,"arguments":input
+                        }))?;
+                        let receipt = exec::finish(
+                            &mut self.journal, run, &call.operation, outcome, "", "", true,
+                            is_search, family,
+                        )?;
+                        self.record_tool_result(run, round, call, attempt, args.as_ref(), receipt, elapsed, observer)?
+                    }
+                    Err(_) => self.execute(run, round, call, observer)?,
+                },
             };
             if pause.is_some() { new_pause = pause; }
             cp.input.push(out);
-        }
-        Ok(new_pause)
-    }
-
-    /// Execute a batch of independent read-only `exec` calls concurrently. Each
-    /// command still gets its own `tool_attempt`/`tool_result` record and its
-    /// output is replayed in the original model order; only the wall-clock work
-    /// overlaps.
-    fn execute_parallel_exec_batch(
-        &mut self, run: usize, round: usize, batch: &[Call], cp: &mut Checkpoint,
-        observer: &mut dyn RunObserver, poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
-    ) -> Result<Option<Value>, String> {
-        let prepared: Vec<Option<exec::ParallelExec>> = batch.iter().map(|call| {
-            serde_json::from_str::<Value>(&call.raw_args).ok()
-                .and_then(|args| exec::prepare_parallel(&self.ctx, &args, &self.limits).ok().flatten())
-        }).collect();
-        let outcomes: Vec<Option<Result<runner::RunOutcome, String>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = prepared.iter().map(|slot| {
-                slot.as_ref().map(|prep| {
-                    let ctx = &self.ctx;
-                    let limits = &self.limits;
-                    scope.spawn(move || exec::run_parallel(ctx, prep, limits))
-                })
-            }).collect();
-            handles.into_iter().map(|handle| handle.map(|thread| thread.join().unwrap_or_else(|_| Err("Parallel exec worker panicked".to_owned())))).collect()
-        });
-        let mut new_pause = None;
-        for ((call, slot), outcome) in batch.iter().zip(prepared).zip(outcomes) {
-            self.collect_steering(cp, poll_steering)?;
-            let guarded = cp.guard_pause.is_some() || new_pause.is_some();
-            if !cp.queued_steering.is_empty() || guarded {
-                let out = self.close_pending_call(run, round, call, observer, guarded)?;
-                cp.input.push(out);
-                continue;
-            }
-            let Some(prep) = slot else {
-                let (out, pause) = self.execute(run, round, call, observer)?;
-                if pause.is_some() { new_pause = pause; }
-                cp.input.push(out);
-                continue;
-            };
-            let result = match outcome {
-                Some(Ok(outcome)) => {
-                    let args = serde_json::from_str::<Value>(&call.raw_args).ok();
-                    let input = self.journal.put(call.raw_args.as_bytes())?;
-                    let attempt = self.journal.append(run, "tool_attempt", json!({
-                        "operation":call.operation,"round":round,"call_id":call.call_id,"name":call.name,"arguments":input
-                    }))?;
-                    let receipt = exec::finish(
-                        &mut self.journal, run, &call.operation, outcome, "", "", true,
-                        prep.is_search, prep.family,
-                    )?;
-                    self.record_tool_result(run, round, call, attempt, args.as_ref(), receipt, 0, observer)?
-                }
-                _ => {
-                    let (out, pause) = self.execute(run, round, call, observer)?;
-                    if pause.is_some() { new_pause = pause; }
-                    (out, None)
-                }
-            };
-            if let Some(pause) = result.1 { new_pause = Some(pause); }
-            cp.input.push(result.0);
         }
         Ok(new_pause)
     }
@@ -951,11 +954,12 @@ impl Session {
             Err(value) => return Ok(value),
         };
         let exec::BackgroundStart { job, timeout, label, read_only, is_search, family } = start;
+        let before_workspace_revision = if read_only { String::new() } else { validation::save_workspace(&self.ctx, &self.journal)? };
         self.next_job += 1;
         let id = format!("b{}", self.next_job);
         self.jobs.insert(id.clone(), JobEntry {
             id: id.clone(), operation: operation.to_owned(), label: label.clone(), job,
-            timeout_secs: timeout, read_only, is_search, family, run,
+            timeout_secs: timeout, before_workspace_revision, read_only, is_search, family, run,
         });
         self.journal.append(run, "job_started", json!({
             "job_id": id, "operation": operation, "label": label,
@@ -971,6 +975,9 @@ impl Session {
 
     fn handle_job(&mut self, _run: usize, args: &Value) -> Result<Value, String> {
         let action = args["action"].as_str().unwrap_or("");
+        if !matches!(action, "list" | "poll" | "wait" | "kill") {
+            return Ok(json!({"status":"error","code":"INVALID_ARGUMENT","reason":"Use action=\"poll\", \"wait\", \"kill\", or \"list\"."}));
+        }
         if action == "list" {
             if self.jobs.is_empty() { return Ok(json!({"status":"ok","content":"No background jobs are running."})); }
             let lines: Vec<String> = self.jobs.values().map(|entry| {
@@ -1036,8 +1043,10 @@ impl Session {
 
     fn finalize_job(&mut self, id: &str, outcome: runner::RunOutcome) -> Result<Value, String> {
         let Some(entry) = self.jobs.remove(id) else { return Ok(self.lost_job(id)); };
+        let after_workspace_revision = if entry.read_only { String::new() } else { validation::save_workspace(&self.ctx, &self.journal)? };
         let receipt = exec::finish(
-            &mut self.journal, entry.run, &entry.operation, outcome, "", "",
+            &mut self.journal, entry.run, &entry.operation, outcome,
+            &entry.before_workspace_revision, &after_workspace_revision,
             entry.read_only, entry.is_search, entry.family,
         )?;
         self.journal.append(entry.run, "job_finished", json!({
@@ -1045,10 +1054,7 @@ impl Session {
             "status": receipt["status"], "exit_code": receipt["exit_code"],
             "timed_out": receipt["timed_out"],
         }))?;
-        let text = compact::present("exec", &receipt, None);
-        let mut value = receipt;
-        value["content"] = text;
-        Ok(value)
+        Ok(receipt)
     }
 
     fn lost_job(&self, id: &str) -> Value {
@@ -1151,7 +1157,7 @@ impl Session {
         let guard_threshold = self.limits.loop_guard_threshold;
         let signal = (guard_threshold > 0 && guard::compact_candidate(&call.name, raw_args, &result))
             .then(|| {
-                result["workspace_revision"].as_str().map(str::to_owned)
+                result["workspace_revision"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
                     .or_else(|| validation::workspace_version(&self.ctx, &self.journal).ok())
                     .map(|ws| guard::compact_signal(&self.journal, run, round, &call.name, raw_args, &result, &ws, guard_threshold))
             })

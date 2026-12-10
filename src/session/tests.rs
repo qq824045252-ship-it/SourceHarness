@@ -978,22 +978,100 @@ fn background_job_start_and_poll_roundtrip_through_the_session() {
     let id = started["job_id"].as_str().unwrap().to_owned();
     let result = session.handle_job(1, &json!({"action": "wait", "id": id, "timeout_seconds": 10})).unwrap();
     assert_eq!(result["status"], "ok", "{result}");
-    assert!(result["content"].as_str().unwrap().contains("background-ok"), "{result}");
+    assert!(result["preview"].as_str().unwrap().contains("background-ok"), "{result}");
+    let presented = compact::present("job", &result, None);
+    assert!(presented.as_str().unwrap().contains("background-ok"), "{presented}");
     assert!(session.jobs.is_empty());
+
+    // Failed finished background job must preserve exit code, preview, and result_ref.
+    let failed_receipt = json!({
+        "status": "error", "code": "EXEC_FAILED", "reason": "Command failed.",
+        "exit_code": 1, "timed_out": false, "preview": "FAIL test_widget",
+        "delivery": "folded", "result_ref": "r9", "total_bytes": 4096, "total_lines": 80,
+    });
+    let presented_fail = compact::present("job", &failed_receipt, None);
+    let fail_text = presented_fail.as_str().unwrap();
+    assert!(fail_text.contains("FAIL test_widget"), "{fail_text}");
+    assert!(fail_text.contains("exit 1"), "{fail_text}");
+    assert!(fail_text.contains("r9"), "{fail_text}");
+
+    let bad_action = session.handle_job(1, &json!({"action": "bogus", "id": "b1"})).unwrap();
+    assert_eq!(bad_action["code"], "INVALID_ARGUMENT", "{bad_action}");
 }
 
 #[test]
-fn progress_nudge_fires_after_a_read_only_streak() {
+fn rollback_succeeds_after_read_only_exec_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "before\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/rb-ro")).unwrap();
+    let start_ws = super::validation::save_workspace(&ctx, &journal).unwrap();
+    journal.append(1, "user", json!({"text": "edit then inspect", "workspace_revision_at_start": start_ws})).unwrap();
+
+    let edit = compact::modify(&ctx, &mut journal, 1, "1.1.1", "edit", &json!({
+        "path": "a.txt", "changes": [{"old_text": "before", "new_text": "after"}]
+    })).unwrap();
+    assert_eq!(edit["status"], "ok", "{edit}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "after\n");
+
+    let ro = super::exec::run(
+        &ctx, &mut journal, 1, "1.2.1", &json!({"command": "echo hi"}),
+        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
+    ).unwrap();
+    assert_eq!(ro["read_only"], true, "{ro}");
+    assert_eq!(ro["workspace_revision"], "", "{ro}");
+
+    let rb = super::rollback::run(&ctx, &mut journal, 1, "1.3.1", &json!({})).unwrap();
+    assert_eq!(rb["status"], "ok", "{rb}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "before\n");
+}
+
+#[test]
+fn read_absolute_path_inside_workspace_stays_workspace_scoped() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("sub")).unwrap();
+    fs::write(root.path().join("sub/file.txt"), "inside\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/abs")).unwrap();
+
+    let abs_file = ctx.root().join("sub/file.txt").display().to_string();
+    let res = compact::read(&ctx, &mut journal, 1, &json!({"path": abs_file})).unwrap();
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["source"]["kind"], "workspace", "{res}");
+    assert_eq!(res["source"]["path"], "sub/file.txt", "{res}");
+
+    let abs_dir = ctx.root().join("sub").display().to_string();
+    let dir_res = compact::read(&ctx, &mut journal, 1, &json!({"path": abs_dir})).unwrap();
+    assert_eq!(dir_res["status"], "ok", "{dir_res}");
+    assert_eq!(dir_res["source"]["kind"], "directory", "{dir_res}");
+}
+
+#[test]
+fn progress_nudge_fires_after_a_read_only_streak_even_after_earlier_edit() {
     let root = tempfile::tempdir().unwrap();
     let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
     session.journal.append(1, "user", json!({"text": "Assess this.", "profile": {}})).unwrap();
+    let resp_out = session.journal.store_json(&json!([])).unwrap();
+    session.journal.append(1, "model_response", json!({"request":1,"round":1,"output":resp_out,"raw_response":resp_out,"final_text":null})).unwrap();
+    // Simulate a real edit_receipt (note: edit_receipt carries no "round" field).
+    session.journal.append(1, "edit_receipt", json!({"status":"ok","source":{"path":"a.txt"}})).unwrap();
     let mut cp = session.checkpoint().unwrap();
-    cp.round = 20;
-    let mut last_nudge = 0;
-    session.progress_nudge(&mut cp, 1, &mut last_nudge).unwrap();
-    assert_eq!(last_nudge, 20);
+    cp.round = 21;
+    session.progress_nudge(&mut cp, 1).unwrap();
     assert!(cp.input.last().unwrap()["content"].as_str().unwrap().contains("Progress check"));
-    assert!(session.journal.events.iter().any(|event| event.kind == "progress_nudge"));
+    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
+
+    // Next round immediately after nudge must not re-fire.
+    cp.round = 22;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
+
+    // Immediately after a handoff at round 25, round 26 must NOT spuriously nudge.
+    cp.last_handoff_round = 25;
+    cp.epoch_start_event = session.journal.events.len();
+    cp.round = 26;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
 }
 
 #[test]

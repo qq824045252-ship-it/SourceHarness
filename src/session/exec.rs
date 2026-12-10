@@ -169,30 +169,61 @@ struct Args {
     background: bool,
 }
 
+fn strip_harmless_redirections(command: &str) -> String {
+    let mut out = command.to_owned();
+    for pat in ["2>&1", "1>&2", "2>/dev/null", "2> /dev/null", "2>nul", "2>NUL", "2> nul", "</dev/null", "< /dev/null", "<nul", "<NUL"] {
+        out = out.replace(pat, " ");
+    }
+    out
+}
+
 /// Conservative read-only classifier. It is used to skip the expensive
 /// before/after workspace snapshots and to allow parallel execution. Any shell
 /// metacharacter that can write (`>`, `<`, `$(...)`, backticks) disqualifies the
-/// command; unknown programs are treated as mutators.
+/// command (after stripping harmless stderr/null redirections like `2>&1` and
+/// `2>/dev/null`); unknown programs are treated as mutators.
 pub(super) fn is_read_only_command(command: &str) -> bool {
-    if command.contains(['>', '<', '`']) || command.contains("$(") { return false; }
-    split_shell_segments(command).iter().all(|segment| {
-        let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
+    let cleaned = strip_harmless_redirections(command);
+    if cleaned.contains(['>', '<', '`']) || cleaned.contains("$(") { return false; }
+    split_shell_segments(&cleaned).iter().all(|segment| {
+        let mut words = segment
+            .split_ascii_whitespace()
+            .filter(|w| !w.is_empty())
+            .skip_while(|t| {
+                t.contains('=')
+                    && !t.starts_with('=')
+                    && !t.starts_with('-')
+                    && !t.starts_with('"')
+                    && !t.starts_with('\'')
+            });
         let Some(first) = words.next() else { return true; };
         is_read_only_program(first, words)
     })
 }
 
-fn is_read_only_program<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+fn is_read_only_program<'a>(program: &str, args: impl Iterator<Item = &'a str>) -> bool {
+    let args: Vec<&str> = args.collect();
     let name = normalize_prog_stem(program);
     match name.as_str() {
-        "cd" | "pwd" | "true" | "echo" | "printf" => args.all(|arg| !arg.contains(['>', '<'])),
-        "grep" | "egrep" | "fgrep" | "rg" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "df" | "stat" | "file" => true,
-        "sed" => !args.any(|arg| arg == "-i" || arg.starts_with("--in-place")),
-        "find" => !args.any(|arg| matches!(arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf")),
+        "cd" | "pwd" | "true" | "echo" | "printf" => args.iter().all(|arg| !arg.contains(['>', '<'])),
+        "grep" | "egrep" | "fgrep" | "rg" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "df"
+        | "stat" | "file" | "sort" | "uniq" | "cut" | "tr" | "diff" | "which" | "where"
+        | "realpath" | "readlink" | "basename" | "dirname" | "env" | "uname" => true,
+        "sed" => !args.iter().any(|arg| *arg == "-i" || arg.starts_with("--in-place")),
+        "find" => !args.iter().any(|arg| matches!(*arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf")),
         "git" => {
-            if args.by_ref().any(|arg| arg.starts_with("--output")) { return false; }
-            let Some(sub) = args.find(|arg| !arg.starts_with('-')) else { return false; };
-            matches!(sub, "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "grep" | "blame")
+            if args.iter().any(|arg| arg.starts_with("--output")) { return false; }
+            let mut iter = args.iter().copied();
+            while let Some(tok) = iter.next() {
+                let tok = tok.trim_matches(['"', '\'']);
+                if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+                    let _ = iter.next();
+                    continue;
+                }
+                if tok.starts_with('-') { continue; }
+                return matches!(tok, "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "grep" | "blame");
+            }
+            false
         }
         _ => false,
     }
@@ -206,45 +237,77 @@ fn is_read_only_argv(program: &Path, args: &[String]) -> bool {
     is_read_only_program(&name, args.iter().map(String::as_str))
 }
 
+fn check_scan_segment(program: &str, rest: &[&str], candidates: &mut Vec<String>) -> bool {
+    let name = normalize_prog_stem(program);
+    let recursive = match name.as_str() {
+        "du" | "rg" => true,
+        "grep" | "egrep" | "fgrep" => rest.iter().any(|w| {
+            matches!(*w, "-r" | "-R" | "-rn" | "-Rn" | "--recursive")
+                || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains(['r', 'R']))
+        }),
+        "find" => !rest.iter().any(|w| *w == "-maxdepth" || w.starts_with("-maxdepth=")),
+        "ls" => rest.contains(&"-R"),
+        _ => false,
+    };
+    if !recursive { return false; }
+    for word in rest {
+        let word = word.trim_matches(['"', '\'']);
+        if word.is_empty() || word.starts_with('-') { continue; }
+        let prefix = match word.find(['*', '?']) {
+            Some(idx) => word[..idx].trim_end_matches(['/', '\\']),
+            None => word,
+        };
+        if !prefix.is_empty() {
+            candidates.push(prefix.to_owned());
+        }
+    }
+    true
+}
+
 /// Recursive scans of an ignored build/output directory are what turned a
 /// 2-second inspection into a 303-second timeout in the evaluated workspace.
 fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<String> {
-    let command = args.command.as_deref().unwrap_or("");
-    let segments = if command.is_empty() { Vec::new() } else { split_shell_segments(command) };
     let mut recursive = false;
     let mut candidates = Vec::new();
-    for segment in segments {
-        let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
-        let Some(program) = words.next() else { continue; };
-        let name = normalize_prog_stem(program);
-        let rest: Vec<&str> = words.collect();
-        match name.as_str() {
-            "du" => recursive = true,
-            "grep" | "egrep" | "fgrep" => {
-                if rest.iter().any(|w| matches!(*w, "-r" | "-R" | "-rn" | "-Rn" | "--recursive") || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('r'))) {
-                    recursive = true;
-                }
-            }
-            "rg" => recursive = true,
-            "find" => {
-                let bounded = rest.iter().any(|w| *w == "-maxdepth" || w.starts_with("-maxdepth="));
-                if !bounded { recursive = true; }
-            }
-            "ls" if rest.contains(&"-R") => recursive = true,
-            _ => continue,
+    if let Some(command) = args.command.as_deref() {
+        for segment in split_shell_segments(command) {
+            let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
+            let Some(program) = words.next() else { continue; };
+            let rest: Vec<&str> = words.collect();
+            recursive |= check_scan_segment(program, &rest, &mut candidates);
         }
-        for word in rest {
-            let word = word.trim_matches(['"', '\'']);
-            if word.starts_with('-') || word.contains('*') || word.contains('?') { continue; }
-            if Path::new(word).is_absolute() { continue; }
-            candidates.push(word.to_owned());
+    } else if let Some(argv) = args.argv.as_deref() {
+        if let Some(first) = argv.first() {
+            let program = Path::new(first);
+            if let Some(script) = super::runner::unwrap_posix_shell_launch(program, &argv[1..]) {
+                for segment in split_shell_segments(script) {
+                    let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
+                    let Some(prog) = words.next() else { continue; };
+                    let rest: Vec<&str> = words.collect();
+                    recursive |= check_scan_segment(prog, &rest, &mut candidates);
+                }
+            } else {
+                let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+                recursive |= check_scan_segment(first, &rest, &mut candidates);
+            }
         }
     }
     if !recursive { return None; }
     let ignore = super::ignore::Ignore::read(ctx.root());
-    candidates.into_iter().find(|rel| {
-        let path = ctx.root().join(rel);
-        path.is_dir() && ignore.ignored(&rel.replace('\\', "/"), true)
+    candidates.into_iter().find_map(|raw| {
+        let path = if Path::new(&raw).is_absolute() {
+            crate::workspace::canonicalize_clean(Path::new(&raw)).ok()?
+        } else {
+            ctx.root().join(&raw)
+        };
+        if !path.is_dir() { return None; }
+        let rel = if Path::new(&raw).is_absolute() {
+            path.strip_prefix(ctx.root()).ok()?.to_string_lossy().replace('\\', "/")
+        } else {
+            raw.replace('\\', "/")
+        };
+        let rel = rel.trim_start_matches("./").trim_end_matches('/');
+        (!rel.is_empty() && ignore.ignored(rel, true)).then(|| rel.to_owned())
     })
 }
 
@@ -478,7 +541,9 @@ pub(super) fn prepare_parallel(ctx: &WorkspaceContext, args: &Value, limits: &Ru
     Ok(Some(ParallelExec { command, argv, stdin: args.stdin, timeout_secs, family, is_search }))
 }
 
-pub(super) fn run_parallel(ctx: &WorkspaceContext, prep: &ParallelExec, limits: &RuntimeLimits) -> Result<super::runner::RunOutcome, String> {
+pub(super) fn run_parallel(
+    ctx: &WorkspaceContext, prep: &ParallelExec, limits: &RuntimeLimits, cancel: Option<&AtomicBool>,
+) -> Result<super::runner::RunOutcome, String> {
     let launch = match (&prep.command, &prep.argv) {
         (Some(command), None) => super::runner::Launch::Shell(command),
         (None, Some(argv)) => super::runner::Launch::Direct { program: Path::new(&argv[0]), args: &argv[1..] },
@@ -487,7 +552,7 @@ pub(super) fn run_parallel(ctx: &WorkspaceContext, prep: &ParallelExec, limits: 
     super::runner::run(&mut super::runner::RunSpec {
         launch, cwd: ctx.root(), timeout: Duration::from_secs(prep.timeout_secs),
         poll_interval: Duration::from_millis(20), stdin: prep.stdin.as_deref().map(str::as_bytes),
-        stream_limit: limits.exec_stream_limit_bytes, env_overrides: &[], cancel: None, on_progress: None,
+        stream_limit: limits.exec_stream_limit_bytes, env_overrides: &[], cancel, on_progress: None,
     })
 }
 
@@ -590,5 +655,58 @@ mod tests {
             output::detect_tool_from_command(r#"echo "a; cargo test" | grep -n 'x|y'"#),
             output::ToolFamily::Generic
         );
+    }
+
+    #[test]
+    fn read_only_classifier_handles_git_and_harmless_stderr_redirections() {
+        assert!(is_read_only_command("git status"));
+        assert!(is_read_only_command("git -C sub --no-pager log -n 5"));
+        assert!(is_read_only_command("git diff --stat 2>/dev/null"));
+        assert!(is_read_only_command("grep -rn foo src/ 2>/dev/null | sort | uniq -c"));
+        assert!(is_read_only_command("find src -name '*.rs' 2>&1 | head -20"));
+        assert!(is_read_only_command("LC_ALL=C rg -n needle src/"));
+
+        assert!(!is_read_only_command("git diff --output=patch.diff"));
+        assert!(!is_read_only_command("echo hi > out.txt"));
+        assert!(!is_read_only_command("sed -i 's/a/b/' file.txt"));
+        assert!(!is_read_only_command("cargo test"));
+    }
+
+    #[test]
+    fn recursive_ignored_scan_catches_argv_absolute_and_glob_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
+
+        let argv_args = Args {
+            command: None,
+            argv: Some(vec!["du".to_owned(), "-sh".to_owned(), "out".to_owned()]),
+            timeout_seconds: None,
+            stdin: None,
+            allow_large_scan: false,
+            background: false,
+        };
+        assert_eq!(recursive_ignored_scan(&ctx, &argv_args).as_deref(), Some("out"));
+
+        let abs_out = ctx.root().join("out").display().to_string();
+        let abs_args = Args {
+            command: Some(format!("rg foo \"{abs_out}\"")),
+            argv: None,
+            timeout_seconds: None,
+            stdin: None,
+            allow_large_scan: false,
+            background: false,
+        };
+        assert_eq!(recursive_ignored_scan(&ctx, &abs_args).as_deref(), Some("out"));
+
+        let glob_args = Args {
+            command: Some("du -sh out/*".to_owned()),
+            argv: None,
+            timeout_seconds: None,
+            stdin: None,
+            allow_large_scan: false,
+            background: false,
+        };
+        assert_eq!(recursive_ignored_scan(&ctx, &glob_args).as_deref(), Some("out"));
     }
 }

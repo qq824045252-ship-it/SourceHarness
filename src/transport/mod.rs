@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::fmt;
 use std::io::BufReader;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const MAX_REQUEST_ATTEMPTS: usize = 6;
@@ -195,12 +196,13 @@ impl SseObserver for ObserverSseAdapter<'_> {
 pub struct ResponsesClient {
     config: GatewayConfig,
     agent: ureq::Agent,
+    include_rejected: AtomicBool,
 }
 
 impl ResponsesClient {
     pub fn new(config: GatewayConfig) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(config.timeout_secs)).build();
-        Self { config, agent }
+        Self { config, agent, include_rejected: AtomicBool::new(false) }
     }
     pub fn config(&self) -> &GatewayConfig { &self.config }
 
@@ -212,14 +214,17 @@ impl ResponsesClient {
             // Stateless replay needs the opaque token, not just the summary. Without
             // this include the gateway returns summary-only reasoning, which cannot
             // be replayed and used to be dropped entirely on the next turn.
-            body["include"] = json!(["reasoning.encrypted_content"]);
+            if !self.include_rejected.load(Ordering::Relaxed) {
+                body["include"] = json!(["reasoning.encrypted_content"]);
+            }
         }
         body
     }
 
     pub(crate) fn send_turn(&self, body: &Value, observer: &mut dyn RunObserver) -> Result<ParsedResponse, TransportError> {
         match self.send_once(body, observer) {
-            // Retry once without `include` when a gateway rejects the field.
+            // Retry once without `include` when a gateway rejects the field,
+            // and remember that rejection so later turns skip the wasted 400.
             Err(TransportError::Http(detail))
                 if detail.starts_with("HTTP 400:")
                     && body.get("include").is_some()
@@ -228,6 +233,7 @@ impl ResponsesClient {
                         lower.contains("include") || lower.contains("reasoning")
                     } =>
             {
+                self.include_rejected.store(true, Ordering::Relaxed);
                 let mut fallback = body.clone();
                 if let Some(object) = fallback.as_object_mut() {
                     object.remove("include");

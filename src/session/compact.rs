@@ -339,7 +339,7 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                 text
             }
         }
-        ("exec", _) => {
+        ("exec", _) | ("job", _) if result.get("exit_code").is_some() => {
             let mut text = if status == "ok" {
                 if preview.is_empty() { "Exit 0.".to_owned() } else { preview.to_owned() }
             } else {
