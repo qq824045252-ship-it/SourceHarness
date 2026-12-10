@@ -969,12 +969,24 @@ pub(super) fn try_run(
                 last_exit = Some(0);
                 continue;
             }
-            let argv = expand_argv(&cmd.argv, &cwd, &env);
+            let stage_env = if cmd.env.is_empty() {
+                None
+            } else {
+                let mut scoped = env.clone();
+                for (k, v) in &cmd.env {
+                    let expanded = v.expand(&scoped);
+                    set_env(&mut scoped, k.clone(), expanded);
+                }
+                Some(scoped)
+            };
+            let expand_env = stage_env.as_ref().unwrap_or(&env);
+            let argv = expand_argv(&cmd.argv, &cwd, expand_env);
             if let Some(code) = try_builtin(
                 &argv,
                 &cmd.redirs,
                 &mut cwd,
                 &mut env,
+                stage_env.as_ref(),
                 stdout_tmp.as_file_mut(),
                 stderr_tmp.as_file_mut(),
             )? {
@@ -1044,10 +1056,12 @@ fn try_builtin(
     redirs: &[Redir],
     cwd: &mut PathBuf,
     env: &mut BTreeMap<String, String>,
+    redir_env: Option<&BTreeMap<String, String>>,
     stdout_file: &mut File,
     stderr_file: &mut File,
 ) -> Result<Option<i32>, String> {
     let prog = argv[0].as_str();
+    let active_env = redir_env.unwrap_or(env);
     match prog {
         "true" => Ok(Some(0)),
         "false" => Ok(Some(1)),
@@ -1092,7 +1106,7 @@ fn try_builtin(
         "pwd" => {
             let line = format!("{}\n", cwd.display());
             let code =
-                write_builtin_output(cwd, env, redirs, stdout_file, stderr_file, line.as_bytes())?;
+                write_builtin_output(cwd, active_env, redirs, stdout_file, stderr_file, line.as_bytes())?;
             Ok(Some(code))
         }
         "echo" => {
@@ -1107,7 +1121,7 @@ fn try_builtin(
                 text.push('\n');
             }
             let code =
-                write_builtin_output(cwd, env, redirs, stdout_file, stderr_file, text.as_bytes())?;
+                write_builtin_output(cwd, active_env, redirs, stdout_file, stderr_file, text.as_bytes())?;
             Ok(Some(code))
         }
         _ => Ok(None),
@@ -1335,6 +1349,7 @@ fn run_pipeline(
                 &stage.redirs,
                 &mut temp_cwd,
                 &mut stage_env,
+                None,
                 out_dest,
                 stderr_file,
             )? {
@@ -1852,5 +1867,31 @@ mod tests {
         assert!(!out.timed_out);
         let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
         assert_eq!(lines, vec!["0", "1", "2"]);
+    }
+
+    #[test]
+    fn single_builtin_honors_prefix_env_without_leaking_to_outer_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let ExecAttempt::Ran(out) = try_run(
+            &mut RunSpec {
+                launch: super::super::runner::Launch::Shell(""),
+                cwd: dir.path(),
+                timeout: Duration::from_secs(10),
+                poll_interval: Duration::from_millis(10),
+                stdin: None,
+                stream_limit: 64 * 1024,
+                env_overrides: &[],
+                cancel: None,
+                on_progress: None,
+            },
+            "FOO=hello echo $FOO && echo after:$FOO",
+        )
+        .unwrap() else {
+            panic!("should execute inside mini_shell");
+        };
+        assert_eq!(out.backend, "mini_shell");
+        assert_eq!(out.exit_code, Some(0));
+        let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(lines, vec!["hello", "after:"]);
     }
 }

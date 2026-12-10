@@ -1,4 +1,4 @@
-use super::journal::{revision, sync_dir, Artifact, Journal};
+use super::journal::{persist_temp_file, remove_file_retry, revision, sync_dir, Artifact, Journal};
 use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_HIT_TEXT_BYTES, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -1269,30 +1269,124 @@ pub(super) fn resume_changesets(ctx: &WorkspaceContext, journal: &mut Journal) -
 pub(super) fn restore_file(
     ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, path: &str, before: Option<&str>, after: Option<&str>,
 ) -> Reply {
+    let (target, name) = match workspace_path(ctx, path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
+    if name != path { return Ok(rejected("PATH_CHANGED", "The rollback path resolves to another file.")); }
+    let current_hash = match fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.is_file() => return Ok(rejected("FILE_LIMIT", "Expected a regular file to restore.")),
+        Ok(meta) => Some(super::validation::current_manifest_hash(path, &target, &meta)?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Ok(rejected("PATH_UNAVAILABLE", &err.to_string())),
+    };
     if let Some(after) = after {
         if journal.events.iter().any(|e| e.kind == "edit_receipt" && e.data["operation"] == operation) {
-            return Ok(if workspace_revision(ctx, path).as_ref().and_then(Value::as_str) == Some(after) {
+            return Ok(if current_hash.as_deref() == Some(after) {
                 json!({"status": "ok"})
             } else { rejected("REVISION_CONFLICT", "A restored file changed before rollback completed.") });
         }
-        return commit(ctx, journal, run, &Intent {
-            operation: operation.to_owned(), path: path.to_owned(), before: before.map(str::to_owned), after: after.to_owned(), tx_id: None
-        }, true);
+        let next = match journal.get(after) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let mut err = rejected(
+                    "SNAPSHOT_BLOB_MISSING",
+                    &format!(
+                        "Baseline content for {path} was not retained in snapshot blobs (exceeds {} MiB limit).",
+                        super::validation::MAX_RETAINED_SNAPSHOT_BYTES / (1024 * 1024)
+                    ),
+                );
+                err["path"] = json!(path);
+                return Ok(err);
+            }
+        };
+        let disposition = if current_hash.as_deref() == Some(after) {
+            "observed_target_on_recovery"
+        } else if current_hash.as_deref() != before {
+            let mut err = rejected("REVISION_CONFLICT", "A file changed before rollback completed.");
+            err["path"] = json!(path);
+            err["expected_revision"] = json!(before);
+            err["current_revision"] = json!(current_hash);
+            return Ok(err);
+        } else {
+            let creating = current_hash.is_none();
+            let parent = target.parent().ok_or("Missing target parent")?;
+            if creating { if let Err(err) = create_parents(ctx, parent) { return Ok(err); } }
+            if let Err(err) = verify_parent(parent) { return Ok(err); }
+            let mut temp = tempfile::Builder::new().prefix(".sourceharness-write-").tempfile_in(parent).map_err(|e| e.to_string())?;
+            temp.write_all(&next).map_err(|e| e.to_string())?;
+            if !creating {
+                temp.as_file().set_permissions(fs::metadata(&target).map_err(|e| e.to_string())?.permissions()).map_err(|e| e.to_string())?;
+            }
+            temp.as_file().sync_all().map_err(|e| e.to_string())?;
+            if let Err(err) = verify_parent(parent) { return Ok(err); }
+            let latest = match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_file() => Some(super::validation::current_manifest_hash(path, &target, &meta)?),
+                Ok(_) => return Ok(rejected("FILE_LIMIT", "Expected a regular file to restore.")),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Ok(rejected("PATH_UNAVAILABLE", &err.to_string())),
+            };
+            if latest.as_deref() != before {
+                let mut err = rejected("REVISION_CONFLICT", "A file changed before rollback completed.");
+                err["path"] = json!(path);
+                err["expected_revision"] = json!(before);
+                err["current_revision"] = json!(latest);
+                return Ok(err);
+            }
+            let persisted = persist_temp_file(temp, &target, creating);
+            if let Err(err) = persisted {
+                if err.error.kind() == io::ErrorKind::AlreadyExists {
+                    let mut err = rejected("REVISION_CONFLICT", "A file appeared before rollback completed.");
+                    err["path"] = json!(path);
+                    return Ok(err);
+                }
+                return Ok(rejected("WRITE_ERROR", &err.error.to_string()));
+            }
+            let _ = sync_dir(parent);
+            let observed = fs::symlink_metadata(&target)
+                .map_err(|e| e.to_string())
+                .and_then(|meta| super::validation::current_manifest_hash(path, &target, &meta))?;
+            if observed != after {
+                let mut err = rejected("REVISION_CONFLICT", "A restored file changed immediately after rollback write.");
+                err["path"] = json!(path);
+                err["expected_revision"] = json!(after);
+                err["current_revision"] = json!(observed);
+                return Ok(err);
+            }
+            "committed"
+        };
+        let original = before.and_then(|h| journal.get(h).ok()).unwrap_or_default();
+        let mut receipt = match (std::str::from_utf8(&original), std::str::from_utf8(&next)) {
+            (Ok(orig_str), Ok(next_str)) => {
+                let dropped_trailing_newline = original.ends_with(b"\n") && !next.is_empty() && !next.ends_with(b"\n");
+                let delta = diffy::create_patch(orig_str, next_str).to_string();
+                let (preview, clipped) = truncate_utf8_bytes(&delta, 1024);
+                let diff = journal.artifact(run, json!({"kind":"diff","path":path,"before":before,"after":after}), delta.as_bytes())?;
+                let mut rec = json!({
+                    "status": "ok", "outcome": disposition, "operation": operation, "source": source(path),
+                    "before_revision": before, "revision": after, "bytes": next.len(),
+                    "lines": line_offsets(next_str).len().saturating_sub(1), "eol": detect_eol(next_str),
+                    "trailing_newline": next_str.ends_with('\n'), "diff": preview, "diff_complete": !clipped
+                });
+                if dropped_trailing_newline { rec["dropped_trailing_newline"] = json!(true); }
+                if clipped { rec["diff_ref"] = json!(diff.result_ref); }
+                rec
+            }
+            _ => json!({
+                "status": "ok", "outcome": disposition, "operation": operation, "source": source(path),
+                "before_revision": before, "revision": after, "bytes": next.len(),
+                "binary": true, "diff": "(binary change)\n", "diff_complete": true
+            }),
+        };
+        receipt["rollback"] = json!(true);
+        journal.append(run, "edit_receipt", receipt.clone())?;
+        return Ok(receipt);
     }
-    let (target, name) = match workspace_path(ctx, path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
-    if name != path { return Ok(rejected("PATH_CHANGED", "The rollback path resolves to another file.")); }
-    match fs::symlink_metadata(&target) {
-        Ok(meta) if !meta.is_file() => return Ok(rejected("FILE_LIMIT", "Expected a regular file to remove.")),
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(json!({"status": "ok"})),
-        Err(err) => return Ok(rejected("PATH_UNAVAILABLE", &err.to_string())),
+    if current_hash.is_none() {
+        return Ok(json!({"status": "ok"}));
     }
-    let bytes = fs::read(&target).map_err(|e| e.to_string())?;
-    if before.is_some_and(|expected| revision(&bytes) != expected) {
+    if before.is_some_and(|expected| current_hash.as_deref() != Some(expected)) {
         return Ok(rejected("REVISION_CONFLICT", "The created file has changed."));
     }
     if let Err(err) = verify_parent(target.parent().ok_or("Missing rollback parent")?) { return Ok(err); }
-    fs::remove_file(target).map_err(|e| e.to_string())?;
+    remove_file_retry(&target).map_err(|e| e.to_string())?;
     Ok(json!({"status": "ok"}))
 }
 
@@ -1336,7 +1430,7 @@ fn commit(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, intent: &In
         if let Err(err) = verify_parent(parent) { return Ok(err); }
         let latest = match file_bytes(&target, ctx.config().max_file_bytes) { Ok(v) => v, Err(e) => return Ok(e) };
         if latest.as_deref().map(revision) != intent.before { return conflict(journal, run, &path, &intent.before, latest.as_deref()); }
-        let persisted = if before.is_some() { temp.persist(&target) } else { temp.persist_noclobber(&target) };
+        let persisted = persist_temp_file(temp, &target, before.is_none());
         if let Err(err) = persisted {
             if err.error.kind() == io::ErrorKind::AlreadyExists {
                 let now = match file_bytes(&target, ctx.config().max_file_bytes) { Ok(v) => v, Err(e) => return Ok(e) };

@@ -22,6 +22,61 @@ pub(super) fn sync_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn is_transient_fs_lock(err: &io::Error) -> bool {
+    // Windows Defender / indexer / recently-exited child processes can briefly hold
+    // handles causing ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), or
+    // ERROR_LOCK_VIOLATION (33) during atomic replace/unlink.
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn is_transient_fs_lock(_err: &io::Error) -> bool {
+    false
+}
+
+/// Retry transient Windows sharing/AV lock errors on `NamedTempFile::persist`.
+pub(super) fn persist_temp_file(
+    mut temp: tempfile::NamedTempFile,
+    dest: &Path,
+    noclobber: bool,
+) -> Result<(), tempfile::PersistError> {
+    const DELAYS_MS: [u64; 5] = [10, 25, 50, 100, 200];
+    let mut attempt = 0;
+    loop {
+        let res = if noclobber {
+            temp.persist_noclobber(dest)
+        } else {
+            temp.persist(dest)
+        };
+        match res {
+            Ok(_) => return Ok(()),
+            Err(err) if attempt < DELAYS_MS.len() && is_transient_fs_lock(&err.error) => {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                temp = err.file;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Retry transient Windows sharing/AV lock errors on `fs::remove_file`.
+pub(super) fn remove_file_retry(path: &Path) -> io::Result<()> {
+    const DELAYS_MS: [u64; 5] = [10, 25, 50, 100, 200];
+    let mut attempt = 0;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < DELAYS_MS.len() && is_transient_fs_lock(&err) => {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Replace a file atomically and durably: write beside it, fsync, rename, flush
 /// the directory. A reader either sees the old bytes or the new ones.
 pub(super) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -29,7 +84,7 @@ pub(super) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> Result<(), Stri
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
     temp.write_all(bytes).map_err(io_error)?;
     temp.as_file().sync_all().map_err(io_error)?;
-    temp.persist(path).map_err(|e| io_error(e.error))?;
+    persist_temp_file(temp, path, false).map_err(|e| io_error(e.error))?;
     sync_dir(parent)
 }
 
@@ -193,7 +248,7 @@ pub fn put_blob(folder: &Path, bytes: &[u8]) -> Result<String, String> {
         let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(io_error)?;
         temp.write_all(bytes).map_err(io_error)?;
         temp.as_file().sync_all().map_err(io_error)?;
-        match temp.persist_noclobber(&path) {
+        match persist_temp_file(temp, &path, true) {
             Ok(_) => sync_dir(folder)?,
             Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(io_error(err.error)),

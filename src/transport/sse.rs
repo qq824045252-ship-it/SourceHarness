@@ -78,7 +78,7 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
     let complete = completed_response.is_some() && !incomplete;
     let response = match completed_response {
         Some(response) => response,
-        None if done_items.is_empty() && streamed_text.trim().is_empty() => {
+        None if !has_substantive_output(&done_items, &streamed_text) => {
             return Err(TransportError::Protocol("SSE stream ended before response.completed".to_owned()));
         }
         None => {
@@ -101,6 +101,28 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
 
 fn partial_text_item(text: &str) -> Value {
     json!({"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":text}]})
+}
+
+fn is_substantive_item(item: &Value) -> bool {
+    match item.get("type").and_then(Value::as_str) {
+        Some("reasoning") => false,
+        Some("function_call") => true,
+        Some("message") => item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+            }),
+        _ => true,
+    }
+}
+
+fn has_substantive_output(done_items: &BTreeMap<usize, Value>, streamed_text: &str) -> bool {
+    !streamed_text.trim().is_empty() || done_items.values().any(is_substantive_item)
 }
 
 fn process_sse_event<O: SseObserver + ?Sized>(
@@ -151,7 +173,7 @@ fn process_sse_event<O: SseObserver + ?Sized>(
             *incomplete = true;
         }
         "response.failed" | "error" => {
-            if done_items.is_empty() && streamed_text.trim().is_empty() {
+            if !has_substantive_output(done_items, streamed_text) {
                 return Err(TransportError::Upstream(raw_data));
             }
             let mut items: Vec<Value> = done_items.values().cloned().collect();
@@ -309,5 +331,24 @@ mod tests {
 
     fn extract_partial_text(item: Value) -> String {
         item["content"][0]["text"].as_str().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn reasoning_only_eof_or_failure_returns_retryable_error() {
+        let reasoning_only_eof = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thinking\"}]}}\n\n",
+        );
+        let err = parse_sse_stream(Cursor::new(reasoning_only_eof)).unwrap_err();
+        assert!(err.is_transient(), "reasoning-only EOF must be retryable: {err}");
+
+        let reasoning_only_524 = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thinking\"}]}}\n\n",
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"HTTP 524\"}}}\n\n",
+        );
+        let err2 = parse_sse_stream(Cursor::new(reasoning_only_524)).unwrap_err();
+        assert!(err2.is_transient(), "reasoning-only 524 failure must be retryable: {err2}");
     }
 }

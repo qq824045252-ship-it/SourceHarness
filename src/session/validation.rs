@@ -1,4 +1,4 @@
-use super::journal::{atomic_write_durable, revision, Journal};
+use super::journal::{atomic_write_durable, persist_temp_file, remove_file_retry, revision, Journal};
 use super::output;
 use crate::budget::{json_byte_len, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
@@ -15,7 +15,43 @@ type InputRevisions = BTreeMap<PathBuf, String>;
 /// Retaining a multi-hundred-MB executable buys nothing: it cannot be shown to
 /// the model and rollback rarely needs it. Larger files still get a stable
 /// metadata hash so change detection works, but their bytes stay on disk once.
-const MAX_RETAINED_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_RETAINED_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(super) fn metadata_revision(name: &str, meta: &fs::Metadata) -> String {
+    let mtime_ns = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    revision(format!("{name}\0{}\0{mtime_ns}", meta.len()).as_bytes())
+}
+
+pub(super) fn current_manifest_hash(name: &str, path: &Path, meta: &fs::Metadata) -> Result<String, String> {
+    if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+        Ok(metadata_revision(name, meta))
+    } else {
+        Ok(revision(&fs::read(path).map_err(|e| e.to_string())?))
+    }
+}
+
+fn manifest_file_revision(name: &str, path: &Path, meta: &fs::Metadata, journal: &Journal, retain: bool) -> Result<String, String> {
+    if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+        Ok(metadata_revision(name, meta))
+    } else {
+        journal.hash_cached_file(path, meta, retain)
+    }
+}
+
+fn copy_large_file_durable(src: &Path, dest: &Path, perms: fs::Permissions) -> Result<(), String> {
+    let parent = dest.parent().ok_or("Missing snapshot parent")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut reader = fs::File::open(src).map_err(|e| e.to_string())?;
+    std::io::copy(&mut reader, temp.as_file_mut()).map_err(|e| e.to_string())?;
+    temp.as_file().set_permissions(perms).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    persist_temp_file(temp, dest, false).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -134,19 +170,19 @@ fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, reta
         }
         let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
         let hash = if let Some(copy) = copy {
-            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
             let dest = copy.join(&name);
-            fs::create_dir_all(dest.parent().ok_or("Missing snapshot parent")?).map_err(|e| e.to_string())?;
-            atomic_write_durable(&dest, &bytes)?;
-            fs::set_permissions(dest, meta.permissions()).map_err(|e| e.to_string())?;
-            if retain { journal.put(&bytes)? } else { revision(&bytes) }
-        } else if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
-            let mtime_ns = meta.modified().ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos()).unwrap_or(0);
-            revision(format!("{name}\0{}\0{mtime_ns}", meta.len()).as_bytes())
+            if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+                copy_large_file_durable(&path, &dest, meta.permissions())?;
+                metadata_revision(&name, &meta)
+            } else {
+                let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                fs::create_dir_all(dest.parent().ok_or("Missing snapshot parent")?).map_err(|e| e.to_string())?;
+                atomic_write_durable(&dest, &bytes)?;
+                fs::set_permissions(dest, meta.permissions()).map_err(|e| e.to_string())?;
+                if retain { journal.put(&bytes)? } else { revision(&bytes) }
+            }
         } else {
-            journal.hash_cached_file(&path, &meta, retain)?
+            manifest_file_revision(&name, &path, &meta, journal, retain)?
         };
         entries.insert(name, hash);
     }
@@ -278,7 +314,7 @@ fn snapshot_manifest(ctx: &WorkspaceContext, journal: &Journal) -> Result<BTreeM
             return Err("Workspace snapshot requires regular files".to_owned());
         }
         let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
-        entries.insert(name, journal.hash_cached_file(&path, &meta, true)?);
+        entries.insert(name.clone(), manifest_file_revision(&name, &path, &meta, journal, true)?);
     }
     Ok(entries)
 }
@@ -307,7 +343,7 @@ fn snapshot_file_is_intact(dest: &Path, prev: &SnapshotFile) -> bool {
         None => true,
         Some(stamp) => now_ns().saturating_sub(stamp) < RACY_WINDOW_NS,
     };
-    if !recent {
+    if !recent || meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
         return true;
     }
     fs::read(dest).map(|bytes| revision(&bytes) == prev.hash).unwrap_or(false)
@@ -326,7 +362,7 @@ fn write_snapshot_record(record: &Path, entries: &BTreeMap<String, SnapshotFile>
     use std::io::Write;
     temp.write_all(&serde_json::to_vec(entries).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    temp.persist(record).map_err(|e| e.error.to_string())?;
+    persist_temp_file(temp, record, false).map_err(|e| e.error.to_string())?;
     Ok(())
 }
 
@@ -342,7 +378,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for name in previous.keys().filter(|name| !entries.contains_key(*name)) {
         let path = dir.join(name);
-        if path.is_file() { fs::remove_file(&path).map_err(|e| e.to_string())?; }
+        if path.is_file() { remove_file_retry(&path).map_err(|e| e.to_string())?; }
     }
     // A previous check may have left files behind: build caches are allowed only
     // under ignored paths, anything else must not leak into the next run.
@@ -352,7 +388,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
     for path in existing {
         let rel = path.strip_prefix(dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
         if entries.contains_key(&rel) { continue; }
-        fs::remove_file(&path).map_err(|e| e.to_string())?;
+        remove_file_retry(&path).map_err(|e| e.to_string())?;
     }
     let mut written = BTreeMap::new();
     for (name, hash) in &entries {
@@ -362,9 +398,15 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
             _ => false,
         };
         if !intact {
-            let bytes = journal.get(hash)?;
-            if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-            atomic_write_durable(&dest, &bytes)?;
+            let src = ctx.root().join(name);
+            let src_meta = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+            if src_meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+                copy_large_file_durable(&src, &dest, src_meta.permissions())?;
+            } else {
+                let bytes = journal.get(hash)?;
+                if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+                atomic_write_durable(&dest, &bytes)?;
+            }
         }
         let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
         written.insert(name.clone(), SnapshotFile { hash: hash.clone(), len: meta.len(), modified: modified_ns(&dest) });

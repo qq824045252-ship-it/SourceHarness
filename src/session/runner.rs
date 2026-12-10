@@ -367,21 +367,26 @@ pub(super) struct BackgroundJob {
     started: Instant,
     backend: &'static str,
     stream_limit: u64,
+    last_lens: (u64, u64),
 }
 
 impl BackgroundJob {
     pub(super) fn elapsed_ms(&self) -> u128 { self.started.elapsed().as_millis() }
 
-    pub(super) fn preview(&self) -> String {
-        let out = read_tail_line(self.stdout_tmp.path());
-        if !out.is_empty() { out } else { read_tail_line(self.stderr_tmp.path()) }
+    pub(super) fn preview(&mut self) -> String {
+        read_latest_line(self.stdout_tmp.path(), self.stderr_tmp.path(), &mut self.last_lens)
     }
 
     /// `Ok(None)` means still running; `Ok(Some(outcome))` is terminal.
     pub(super) fn poll(&mut self) -> Result<Option<RunOutcome>, String> {
         match self.guard.try_wait().map_err(|e| e.to_string())? {
             None => Ok(None),
-            Some(code) => Ok(Some(self.collect(code, false, false)?)),
+            Some(code) => {
+                // Kill and reap the whole tree before reading the streams, so no
+                // surviving grandchild can keep writing while we copy.
+                self.guard.terminate();
+                Ok(Some(self.collect(code, false, false)?))
+            }
         }
     }
 
@@ -474,6 +479,7 @@ pub(super) fn start(spec: &mut RunSpec<'_>) -> Result<BackgroundJob, String> {
         started: Instant::now(),
         backend,
         stream_limit: spec.stream_limit,
+        last_lens: (0, 0),
     })
 }
 
@@ -1178,5 +1184,42 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unified_shell_ok");
         #[cfg(windows)]
         assert_eq!(out.backend, "mini_shell");
+    }
+
+    #[test]
+    fn background_job_preview_tracks_active_stderr_and_poll_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let script = format!(
+            "{py} -c \"import sys, time; print('stdout-early', flush=True); time.sleep(0.15); print('stderr-progress', file=sys.stderr, flush=True); time.sleep(0.4)\""
+        );
+        let mut job = start(&mut RunSpec {
+            launch: Launch::Shell(&script),
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+            cancel: None,
+            on_progress: None,
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_stderr = false;
+        let outcome = loop {
+            if let Some(done) = job.poll().unwrap() {
+                break done;
+            }
+            let preview = job.preview();
+            if preview.contains("stderr-progress") {
+                saw_stderr = true;
+            }
+            assert!(Instant::now() < deadline, "background job did not exit in time");
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(saw_stderr, "preview should follow newly written stderr instead of sticking on stdout");
     }
 }

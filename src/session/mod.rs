@@ -335,6 +335,8 @@ impl Session {
 
         let mut turn = None::<(TurnMetrics, Instant)>;
         let mut meta_synced = self.journal.events.len();
+        let mut emergency_handoff_round: Option<usize> = None;
+        let mut consecutive_partials = 0usize;
         let last_pause = self.journal.events.iter().rev().take_while(|e| e.run == run)
             .find(|e| e.kind == "paused" && e.data["reason"] == "MODEL_TURN_LIMIT")
             .and_then(|e| e.data["round"].as_u64()).unwrap_or(0) as usize;
@@ -399,10 +401,23 @@ impl Session {
             let round = cp.round + 1;
             let turn_start = Instant::now();
             observer.on_turn_start(round);
-            let body = client.request_body(&cp.input, Some(&instructions), &definitions);
-            let exchange = self.request(client, &cp, &body, observer);
-            if exchange.is_err() { self.collect_steering(&mut cp, poll_steering)?; }
-            let (request, response, elapsed_ms) = exchange?;
+            let mut body = client.request_body(&cp.input, Some(&instructions), &definitions);
+            let mut exchange = self.request(client, &cp, &body, observer);
+            if let Err(RequestFailure::ContextLengthExceeded(_)) = &exchange {
+                if emergency_handoff_round != Some(cp.round) && self.emergency_handoff(client, &mut cp, observer)? {
+                    emergency_handoff_round = Some(cp.round);
+                    cp.attach_steering();
+                    body = client.request_body(&cp.input, Some(&instructions), &definitions);
+                    exchange = self.request(client, &cp, &body, observer);
+                }
+            }
+            let (request, response, elapsed_ms) = match exchange {
+                Ok(v) => v,
+                Err(err) => {
+                    self.collect_steering(&mut cp, poll_steering)?;
+                    return Err(err.into_message());
+                }
+            };
             cp.guard_pause = None;
             observer.on_model_response_usage(response.usage_reported.then_some(&response.usage));
             let (output, raw_response) = (self.journal.store_json(&json!(response.output_items))?, self.journal.store_json(&response.response)?);
@@ -471,12 +486,28 @@ impl Session {
                 cp.input.push(json!({"role": "user", "content": text}));
             }
             if interrupted && cp.pending.is_empty() {
+                consecutive_partials += 1;
+                if consecutive_partials >= 3 {
+                    self.journal.append(run, "paused", json!({
+                        "reason": "REPEATED_PARTIAL_RESPONSE", "round": cp.round, "count": consecutive_partials,
+                    }))?;
+                    let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
+                    observer.on_paused("REPEATED_PARTIAL_RESPONSE", cp.round);
+                    return Err("Model response was interrupted 3 times in a row before completion. Use :resume to continue.".to_owned());
+                }
+                let backoff = Duration::from_secs((consecutive_partials as u64).saturating_mul(2));
+                if sleep_cancellable(backoff, &self.cancel) {
+                    self.cancel.store(false, Ordering::Relaxed);
+                    return Err(self.cancel_paused(run, cp.round, observer)?);
+                }
                 // The stream ended before the model finished. Keep whatever it
                 // already said and ask it to continue instead of silently losing
                 // the turn or accepting a truncated answer as final.
                 if let Some(continuation) = cp.partial_continue.take() {
                     cp.input.push(json!({"role": "user", "content": continuation}));
                 }
+            } else {
+                consecutive_partials = 0;
             }
         }
         self.journal.append(run, "paused", json!({"reason":"MODEL_TURN_LIMIT","round":cp.round}))?;
@@ -485,10 +516,21 @@ impl Session {
         Err("Model turn limit reached. The run can be resumed.".to_owned())
     }
 
-    fn request(&mut self, client: &ResponsesClient, cp: &Checkpoint, body: &Value, observer: &mut dyn RunObserver) -> Result<(usize, ParsedResponse, u128), String> {
-        let payload = self.journal.store_json(body)?;
+    fn cancel_paused(&mut self, run: usize, round: usize, observer: &mut dyn RunObserver) -> Result<String, String> {
+        self.kill_all_jobs();
+        self.journal.append(run, "paused", json!({"reason":"USER_CANCELLED","round":round}))?;
+        let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
+        observer.on_paused("USER_CANCELLED", round);
+        Ok("Run cancelled by user. Use :resume or send a new prompt to continue.".to_owned())
+    }
+
+    fn request(&mut self, client: &ResponsesClient, cp: &Checkpoint, body: &Value, observer: &mut dyn RunObserver) -> Result<(usize, ParsedResponse, u128), RequestFailure> {
+        let payload = self.journal.store_json(body).map_err(RequestFailure::Other)?;
         let (run, round) = (cp.run, cp.round + 1);
         for attempt in 1..=crate::transport::MAX_REQUEST_ATTEMPTS {
+            if self.cancel.swap(false, Ordering::Relaxed) {
+                return Err(RequestFailure::Other(self.cancel_paused(run, cp.round, observer).map_err(RequestFailure::Other)?));
+            }
             let mut data = json!({
                 "round": round, "attempt": attempt, "input": payload, "model": client.config().model,
                 "tools_revision": cp.profile["tools_revision"], "effort": client.config().reasoning_effort,
@@ -498,14 +540,28 @@ impl Session {
                 data["steer_input_start"] = json!(cp.attached_steering[0].1);
                 data["steer_input_indices"] = json!(cp.steer_input_indices());
             }
-            let request = self.journal.append(run, "model_request", data)?;
+            let request = self.journal.append(run, "model_request", data).map_err(RequestFailure::Other)?;
             let started = Instant::now();
-            match client.send_turn(body, observer) {
+            match client.send_turn(body, observer, Some(&self.cancel)) {
                 Ok(response) => return Ok((request, response, started.elapsed().as_millis())),
+                Err(crate::transport::TransportError::Cancelled) => {
+                    self.cancel.store(false, Ordering::Relaxed);
+                    self.journal.append(run, "model_error", json!({
+                        "request":request,"round":round,"error":"Request cancelled","usage":null,"elapsed_ms":started.elapsed().as_millis()
+                    })).map_err(RequestFailure::Other)?;
+                    return Err(RequestFailure::Other(self.cancel_paused(run, cp.round, observer).map_err(RequestFailure::Other)?));
+                }
                 Err(error) => {
                     self.journal.append(run, "model_error", json!({
                         "request":request,"round":round,"error":error.to_string(),"usage":null,"elapsed_ms":started.elapsed().as_millis()
-                    }))?;
+                    })).map_err(RequestFailure::Other)?;
+                    if self.cancel.swap(false, Ordering::Relaxed) {
+                        return Err(RequestFailure::Other(self.cancel_paused(run, cp.round, observer).map_err(RequestFailure::Other)?));
+                    }
+                    if error.is_context_length_exceeded() {
+                        let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
+                        return Err(RequestFailure::ContextLengthExceeded(format!("{error}. The run can be resumed.")));
+                    }
                     if let Some(delay) = error.retry_delay(attempt) {
                         observer.on_tool_progress(
                             "transport",
@@ -513,10 +569,13 @@ impl Session {
                             started.elapsed().as_millis(),
                             &error.to_string(),
                         );
-                        std::thread::sleep(delay);
+                        if sleep_cancellable(delay, &self.cancel) {
+                            self.cancel.store(false, Ordering::Relaxed);
+                            return Err(RequestFailure::Other(self.cancel_paused(run, cp.round, observer).map_err(RequestFailure::Other)?));
+                        }
                     } else {
                         let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
-                        return Err(format!("{error}. The run can be resumed."));
+                        return Err(RequestFailure::Other(format!("{error}. The run can be resumed.")));
                     }
                 }
             }
@@ -1207,6 +1266,32 @@ impl Session {
         observer.on_tool_call(&trace);
         Ok((function_output(call, &delivered), signal.filter(|s| s["state"] == "pause")))
     }
+}
+
+enum RequestFailure {
+    ContextLengthExceeded(String),
+    Other(String),
+}
+
+impl RequestFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::ContextLengthExceeded(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+pub(super) fn sleep_cancellable(delay: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + delay;
+    while !cancel.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(Duration::from_millis(25));
+        std::thread::sleep(step);
+    }
+    true
 }
 
 fn should_replay_output_item(item: &Value) -> bool {

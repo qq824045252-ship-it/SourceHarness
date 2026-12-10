@@ -1454,3 +1454,293 @@ fn strips_plaintext_reasoning_without_dropping_include_on_strict_400() {
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Strict endpoint ok.");
     server.join().unwrap();
 }
+
+#[test]
+fn handoff_retries_transient_524_and_keeps_semantic_note() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("note.txt"), "hello\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        // Turn 1: report input_tokens above HardBudget (82% of 10_000 = 8_200) and call read.
+        let (mut t1, _) = listener.accept().unwrap();
+        let _ = request(&mut t1);
+        let event = json!({
+            "type": "response.completed",
+            "response": {
+                "output": [call("c1", "read", json!({"path": "note.txt"}))],
+                "usage": {"input_tokens": 9000, "output_tokens": 20, "total_tokens": 9020}
+            }
+        });
+        let sse = format!("event: response.completed\ndata: {event}\n\n");
+        write!(
+            t1,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        )
+        .unwrap();
+
+        // Handoff semantic note attempt 1: transient 524 proxy timeout.
+        let (mut h1, _) = listener.accept().unwrap();
+        let _ = request(&mut h1);
+        write!(
+            h1,
+            "HTTP/1.1 524 Origin Time-out\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout"
+        )
+        .unwrap();
+
+        // Handoff semantic note attempt 2: succeeds with valid JSON note.
+        let (mut h2, _) = listener.accept().unwrap();
+        let _ = request(&mut h2);
+        let note_json = json!({
+            "completed": ["Read note.txt"],
+            "in_progress": "Preparing final reply",
+            "remaining": ["Answer user"],
+            "decisions": ["Keep concise"],
+            "dead_ends": [],
+            "supersedes": [],
+            "next_reads": []
+        })
+        .to_string();
+        respond(h2, answer(&note_json));
+
+        // Turn 2 (new epoch): verify the seed carries the semantic note rather than degrading.
+        let (mut t2, _) = listener.accept().unwrap();
+        let b2 = request(&mut t2);
+        let seed = b2["input"][0]["content"].as_str().unwrap_or("");
+        assert!(seed.contains("Read note.txt"), "handoff seed should include retried semantic note: {seed}");
+        assert!(seed.contains("Preparing final reply"), "handoff seed should include in_progress: {seed}");
+        respond(t2, answer("Handoff retried cleanly."));
+    });
+
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "handoff524", "--prompt", "Read note."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env("OPENAI_CONTEXT_WINDOW", "10000")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Handoff retried cleanly.");
+    server.join().unwrap();
+
+    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/handoff524/events.jsonl")).unwrap();
+    let handoff = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["kind"] == "handoff")
+        .expect("expected a handoff event");
+    assert_eq!(handoff["data"]["degraded"], false, "handoff should succeed after retry: {handoff}");
+}
+
+#[test]
+fn cancel_interrupts_request_retry_backoff_immediately() {
+    use std::sync::atomic::Ordering;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let server = std::thread::spawn(move || {
+        // Return a retryable HTTP 524 on attempt 1 so Session::request enters backoff sleep.
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = request(&mut stream);
+        let body = "timeout";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 524 Origin Time-out\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+
+    let mut session = source_harness::session::Session::open(
+        root.path(),
+        "cancel-retry",
+        source_harness::session::Options::default(),
+    )
+    .unwrap();
+    let cancel = session.cancel_handle();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::Relaxed);
+    });
+
+    let client = source_harness::transport::ResponsesClient::new(source_harness::transport::GatewayConfig {
+        base_url,
+        api_key: "test-key".to_owned(),
+        model: "fixture".to_owned(),
+        reasoning_effort: None,
+        max_turns: 5,
+        timeout_secs: 5,
+        context_window: 0,
+        handoff_soft_pct: 65,
+        handoff_hard_pct: 82,
+        rot_gc_pct: 0,
+        max_handoffs_per_run: 5,
+    });
+
+    let started = Instant::now();
+    let err = session.run(&client, Some("Hi")).unwrap_err();
+    let elapsed = started.elapsed();
+    cancel_thread.join().unwrap();
+    server.join().unwrap();
+
+    assert!(err.contains("cancelled"), "expected cancellation error, got: {err}");
+    assert!(elapsed < Duration::from_secs(2), "cancel should abort retry backoff quickly, took {elapsed:?}");
+    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/cancel-retry/events.jsonl")).unwrap();
+    let paused = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .any(|e| e["kind"] == "paused" && e["data"]["reason"] == "USER_CANCELLED");
+    assert!(paused, "expected USER_CANCELLED paused event in journal");
+}
+
+#[test]
+fn context_length_exceeded_400_triggers_emergency_handoff_once() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("note.txt"), "hello\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        // Turn 1: call read.
+        let (mut t1, _) = listener.accept().unwrap();
+        let _ = request(&mut t1);
+        respond(t1, call("c1", "read", json!({"path": "note.txt"})));
+
+        // Turn 2 attempt 1: simulate unexpected context_length_exceeded 400.
+        let (mut t2_fail, _) = listener.accept().unwrap();
+        let _ = request(&mut t2_fail);
+        let err = json!({"error": {"code": "context_length_exceeded", "message": "Your input exceeds the context window of this model."}}).to_string();
+        write!(
+            t2_fail,
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+            err.len()
+        )
+        .unwrap();
+
+        // Turn 2 retry: must skip request_semantic_note and send the deterministic handoff seed directly!
+        let (mut t2_ok, _) = listener.accept().unwrap();
+        let b2_ok = request(&mut t2_ok);
+        let items = b2_ok["input"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "emergency handoff must compact input to a single seed item: {b2_ok}");
+        let seed = items[0]["content"].as_str().unwrap_or("");
+        assert!(seed.contains("# Original Task"), "expected deterministic handoff seed: {seed}");
+        assert!(seed.contains("# Verified Workspace State"), "expected workspace state in seed: {seed}");
+        respond(t2_ok, answer("Recovered via emergency handoff."));
+    });
+
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "emerg-ctx", "--prompt", "Read note."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Recovered via emergency handoff.");
+    server.join().unwrap();
+
+    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/emerg-ctx/events.jsonl")).unwrap();
+    let handoff = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["kind"] == "handoff")
+        .expect("expected emergency handoff event");
+    assert_eq!(handoff["data"]["trigger"], "hard_budget");
+    assert_eq!(handoff["data"]["degraded"], true);
+}
+
+#[test]
+fn cancel_aborts_blocked_http_request_immediately() {
+    use std::sync::atomic::Ordering;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let server = std::thread::spawn(move || {
+        // Accept the request and intentionally stall (simulating a blackhole proxy).
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = request(&mut stream);
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let mut session = source_harness::session::Session::open(
+        root.path(),
+        "cancel-http",
+        source_harness::session::Options::default(),
+    )
+    .unwrap();
+    let cancel = session.cancel_handle();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        cancel.store(true, Ordering::Relaxed);
+    });
+
+    let client = source_harness::transport::ResponsesClient::new(source_harness::transport::GatewayConfig {
+        base_url,
+        api_key: "test-key".to_owned(),
+        model: "fixture".to_owned(),
+        reasoning_effort: None,
+        max_turns: 5,
+        timeout_secs: 30,
+        context_window: 0,
+        handoff_soft_pct: 65,
+        handoff_hard_pct: 82,
+        rot_gc_pct: 0,
+        max_handoffs_per_run: 5,
+    });
+
+    let started = Instant::now();
+    let err = session.run(&client, Some("Hi")).unwrap_err();
+    let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    cancel_thread.join().unwrap();
+    server.join().unwrap();
+
+    assert!(err.contains("cancelled"), "expected cancellation error, got: {err}");
+    assert!(elapsed < Duration::from_secs(2), "cancel should abort blocked HTTP immediately, took {elapsed:?}");
+}
+
+#[test]
+fn repeated_partial_responses_pause_after_three_interrupts() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for i in 1..=3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = request(&mut stream);
+            let sse = format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"Part {i}\"}}\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "partial3", "--prompt", "Write report."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "expected run to pause after 3 consecutive partials");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("interrupted 3 times"), "unexpected stderr: {stderr}");
+    server.join().unwrap();
+
+    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/partial3/events.jsonl")).unwrap();
+    let paused = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .any(|e| e["kind"] == "paused" && e["data"]["reason"] == "REPEATED_PARTIAL_RESPONSE");
+    assert!(paused, "expected REPEATED_PARTIAL_RESPONSE paused event");
+}

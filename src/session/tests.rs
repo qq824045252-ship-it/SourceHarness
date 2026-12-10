@@ -1223,3 +1223,54 @@ fn read_search_supports_ignore_case_and_context_lines() {
     assert!(rx_body.contains("--\n"), "expected hunk separator between distant matches: {rx_body}");
     assert!(rx_body.contains("demo.rs:8\tlet handle_token = 1;"), "{rx_body}");
 }
+
+#[test]
+fn validate_with_large_unignored_file_reports_unchanged_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let check_dir = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    let large_size = super::validation::MAX_RETAINED_SNAPSHOT_BYTES + 2048;
+    fs::File::create(root.path().join("model.bin")).unwrap().set_len(large_size).unwrap();
+
+    // Create a trivial passing check executable outside the workspace.
+    #[cfg(windows)]
+    let (program, args) = {
+        let cmd_exe = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        (cmd_exe, vec!["/C".to_owned(), "echo ok".to_owned()])
+    };
+    #[cfg(not(windows))]
+    let (program, args) = (std::path::PathBuf::from("/bin/sh"), vec!["-c".to_owned(), "echo ok".to_owned()]);
+    let _ = check_dir;
+
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("unit".to_owned(), super::validation::Validation {
+        program,
+        args,
+        description: "trivial pass".to_owned(),
+        artifacts: vec![],
+        inputs: vec![],
+        env: std::collections::BTreeMap::new(),
+        timeout_seconds: Some(30),
+    });
+    let commands = super::validation::Commands(map);
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/val-large")).unwrap();
+    let start_ws = super::validation::save_workspace(&ctx, &journal).unwrap();
+    journal.append(1, "user", json!({"text": "validate", "workspace_revision_at_start": start_ws})).unwrap();
+
+    // First run goes through sync_snapshot; second concurrent prep goes through copy_workspace.
+    let res = super::validation::run(&ctx, &mut journal, 1, "1.1.1", &commands, &json!({"check": "unit"})).unwrap();
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["passed"], true, "{res}");
+    assert_eq!(res["workspace_changed_during_check"], false, "large >8 MiB file must not cause false workspace change: {res}");
+
+    let prep1 = super::validation::prepare_detached(&ctx, &journal, "1.2.1", &commands, "unit").unwrap().unwrap();
+    let prep2 = super::validation::prepare_detached(&ctx, &journal, "1.2.2", &commands, "unit").unwrap().unwrap();
+    let exec2 = super::validation::execute_prepared(prep2).unwrap();
+    let (res2, _) = super::validation::finalize_executed(&ctx, &mut journal, 1, exec2, true).unwrap();
+    drop(prep1);
+    assert_eq!(res2["passed"], true, "{res2}");
+    assert_eq!(res2["workspace_changed_during_check"], false, "concurrent copy_workspace must also agree with workspace_version: {res2}");
+}

@@ -162,6 +162,13 @@ pub struct HandoffPacket {
     pub semantics: Option<SemanticNote>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveJobSummary {
+    pub id: String,
+    pub label: String,
+    pub timeout_seconds: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KernelFacts {
     pub original_prompt: String,
@@ -171,6 +178,8 @@ pub struct KernelFacts {
     pub touched_files_complete: bool,
     pub check_states: Vec<CheckState>,
     pub key_refs: Vec<AnchorRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_jobs: Vec<ActiveJobSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -575,6 +584,9 @@ impl Session {
         let Some(trigger) = should_handoff(client.config(), cp, &self.journal) else {
             return Ok(());
         };
+        if !self.jobs.is_empty() && matches!(trigger, HandoffTrigger::SoftMilestone | HandoffTrigger::ContextRotGc) {
+            return Ok(());
+        }
         let max_handoffs = client.config().max_handoffs_per_run;
         if max_handoffs > 0 && cp.handoff_count >= max_handoffs {
             self.journal.append(cp.run, "paused", json!({
@@ -586,7 +598,10 @@ impl Session {
             ));
         }
         let pre_tokens = pre_handoff_input_tokens(&self.journal, cp.run);
-        let (semantics, degraded, note_usage) = self.request_semantic_note(client, cp);
+        let (semantics, degraded, note_usage) = self.request_semantic_note(client, cp, observer);
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         // A failed summarization call used to clear the whole transcript anyway.
         // For an automatic handoff that is strictly worse than keeping the
         // context: skip it and retry on the next eligible round. A manual or
@@ -597,8 +612,45 @@ impl Session {
             }))?;
             return Ok(());
         }
+        self.apply_recorded_handoff(
+            cp, trigger, semantics, degraded, note_usage, Some(client.config().rot_gc_pct), pre_tokens, observer,
+        )
+    }
+
+    /// Triggered when the upstream rejects a turn for exceeding its context window.
+    /// Skips the semantic-note model call (which would also overflow) and compacts
+    /// deterministically so the run can retry immediately instead of dying in a 400 loop.
+    pub(super) fn emergency_handoff(
+        &mut self, client: &ResponsesClient, cp: &mut Checkpoint, observer: &mut dyn RunObserver,
+    ) -> Result<bool, String> {
+        if !cp.pending.is_empty() {
+            return Ok(false);
+        }
+        let max_handoffs = client.config().max_handoffs_per_run;
+        if max_handoffs > 0 && cp.handoff_count >= max_handoffs {
+            return Ok(false);
+        }
+        let pre_tokens = pre_handoff_input_tokens(&self.journal, cp.run);
+        self.apply_recorded_handoff(
+            cp, HandoffTrigger::HardBudget, None, true, None, Some(client.config().rot_gc_pct), pre_tokens, observer,
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_recorded_handoff(
+        &mut self,
+        cp: &mut Checkpoint,
+        trigger: HandoffTrigger,
+        semantics: Option<SemanticNote>,
+        degraded: bool,
+        note_usage: Option<serde_json::Value>,
+        rot_gc_pct: Option<usize>,
+        pre_tokens: Option<u64>,
+        observer: &mut dyn RunObserver,
+    ) -> Result<(), String> {
         let (info, seed_input) = record(
-            self, cp, trigger, semantics, degraded, note_usage, Some(client.config().rot_gc_pct),
+            self, cp, trigger, semantics, degraded, note_usage, rot_gc_pct,
         )?;
         let ledger_tag = ledger_summary_tag(&previous_ledger(&self.journal, cp.run));
         observer.on_handoff(&HandoffEvent {
@@ -622,7 +674,9 @@ impl Session {
         Ok(())
     }
 
-    fn request_semantic_note(&self, client: &ResponsesClient, cp: &Checkpoint) -> (Option<SemanticNote>, bool, Option<serde_json::Value>) {
+    fn request_semantic_note(
+        &self, client: &ResponsesClient, cp: &Checkpoint, observer: &mut dyn RunObserver,
+    ) -> (Option<SemanticNote>, bool, Option<serde_json::Value>) {
         let mut input = cp.input.clone();
         input.push(json!({"role":"user","content":HANDOFF_NOTE_PROMPT}));
         // Reuse the main loop's tool definitions so the static prefix is byte-identical and the
@@ -632,22 +686,46 @@ impl Session {
         let definitions = self.tool_definitions();
         let instructions = self.instructions();
         let body = client.request_body(&input, Some(&instructions), &definitions);
-        match client.send_turn(&body, &mut NoopRunObserver) {
-            Ok(response) => {
-                let usage = Some(json!({
-                    "input_tokens": response.usage.input_tokens,
-                    "cached_input_tokens": response.usage.cached_input_tokens,
-                    "output_tokens": response.usage.output_tokens,
-                    "total_tokens": response.usage.total_tokens,
-                }));
-                let text = extract_final_text(&response.output_items);
-                match parse_semantic_note(&text) {
-                    Some(note) => (Some(note), false, usage),
-                    None => (None, true, usage),
+        for attempt in 1..=crate::transport::MAX_REQUEST_ATTEMPTS {
+            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return (None, true, None);
+            }
+            let started = std::time::Instant::now();
+            match client.send_turn(&body, &mut NoopRunObserver, Some(&self.cancel)) {
+                Ok(response) => {
+                    let usage = Some(json!({
+                        "input_tokens": response.usage.input_tokens,
+                        "cached_input_tokens": response.usage.cached_input_tokens,
+                        "output_tokens": response.usage.output_tokens,
+                        "total_tokens": response.usage.total_tokens,
+                    }));
+                    let text = extract_final_text(&response.output_items);
+                    return match parse_semantic_note(&text) {
+                        Some(note) => (Some(note), false, usage),
+                        None => (None, true, usage),
+                    };
+                }
+                Err(error) => {
+                    if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (None, true, None);
+                    }
+                    if let Some(delay) = error.retry_delay(attempt) {
+                        observer.on_tool_progress(
+                            "handoff",
+                            &format!("retry {attempt}/{}", crate::transport::MAX_REQUEST_ATTEMPTS - 1),
+                            started.elapsed().as_millis(),
+                            &error.to_string(),
+                        );
+                        if super::sleep_cancellable(delay, &self.cancel) {
+                            return (None, true, None);
+                        }
+                    } else {
+                        return (None, true, None);
+                    }
                 }
             }
-            Err(_) => (None, true, None),
         }
+        (None, true, None)
     }
 }
 
@@ -668,6 +746,12 @@ fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: usize) -> Re
     )?;
     let check_states = check_states(&session.journal, cp.run, &workspace_revision);
     let key_refs = key_refs(&session.journal, cp.run, touched_anchor);
+    let mut active_jobs: Vec<ActiveJobSummary> = session.jobs.values().map(|entry| ActiveJobSummary {
+        id: entry.id.clone(),
+        label: entry.label.clone(),
+        timeout_seconds: entry.timeout_secs,
+    }).collect();
+    active_jobs.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(KernelFacts {
         original_prompt,
         steering_history,
@@ -676,6 +760,7 @@ fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: usize) -> Re
         touched_files_complete,
         check_states,
         key_refs,
+        active_jobs,
     })
 }
 
@@ -712,10 +797,15 @@ fn touched_files(
         };
         let mut file = TouchedFile { path: name.clone(), change: change.to_owned(), lines: None, bytes: None, eol: None };
         if after.contains_key(name) {
-            if let Ok(bytes) = fs::read(root.join(name.as_str())) {
-                file.lines = Some(line_count(&bytes));
-                file.bytes = Some(bytes.len() as u64);
-                file.eol = Some(eol_of(&bytes).to_owned());
+            let full = root.join(name.as_str());
+            if let Ok(meta) = fs::metadata(&full) {
+                file.bytes = Some(meta.len());
+                if meta.len() <= super::validation::MAX_RETAINED_SNAPSHOT_BYTES {
+                    if let Ok(bytes) = fs::read(&full) {
+                        file.lines = Some(line_count(&bytes));
+                        file.eol = Some(eol_of(&bytes).to_owned());
+                    }
+                }
             }
         }
         files.push(file);
@@ -1207,6 +1297,15 @@ fn compose(
     if !noted {
         out.push_str("(none)\n");
     }
+    if !packet.kernel.active_jobs.is_empty() {
+        out.push_str("\n# Active Background Jobs\n");
+        for job in &packet.kernel.active_jobs {
+            out.push_str(&format!(
+                "- {}: {} (timeout {}s) — poll with job(action=\"poll\", id=\"{}\"), wait with job(action=\"wait\", id=\"{}\"), or kill with job(action=\"kill\", id=\"{}\")\n",
+                job.id, job.label, job.timeout_seconds, job.id, job.id, job.id
+            ));
+        }
+    }
     out.push_str("\n# Anchors\n");
     if packet.kernel.key_refs.is_empty() {
         out.push_str("(none)\n");
@@ -1692,6 +1791,7 @@ mod tests {
                 touched_files_complete: true,
                 check_states: vec![],
                 key_refs: vec![],
+                active_jobs: vec![],
             },
             ledger,
             working_set: WorkingSet::default(),
@@ -1825,6 +1925,7 @@ mod tests {
                 touched_files_complete: true,
                 check_states: vec![],
                 key_refs: vec![],
+                active_jobs: vec![],
             },
             ledger,
             working_set: ws,
@@ -2036,5 +2137,57 @@ mod tests {
         session.journal.append(1, "exec_intent", json!({"operation": "1.4.2", "command": "cargo test --workspace"})).unwrap();
         session.journal.append(1, "exec_receipt", json!({"operation": "1.4.2", "status": "ok", "exit_code": 0, "timed_out": false})).unwrap();
         assert_eq!(should_handoff(&cfg, &cp, &session.journal), Some(HandoffTrigger::SoftMilestone));
+    }
+
+    #[test]
+    fn touched_files_skips_full_read_for_large_files_and_seed_includes_active_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Build artifact.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+
+        let large_size = validation::MAX_RETAINED_SNAPSHOT_BYTES + 4096;
+        fs::File::create(root.path().join("huge.bin")).unwrap().set_len(large_size).unwrap();
+        let after = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        let (files, complete, _) = touched_files(
+            &mut session.journal, session.ctx.root(), &base, &after, 1, 1,
+        ).unwrap();
+        assert!(complete);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "huge.bin");
+        assert_eq!(files[0].bytes, Some(large_size));
+        assert_eq!(files[0].lines, None);
+        assert_eq!(files[0].eol, None);
+
+        let packet = HandoffPacket {
+            epoch: 1,
+            run: 1,
+            from_event: 1,
+            trigger: HandoffTrigger::HardBudget,
+            pre_handoff_input_tokens: Some(85_000),
+            kernel: KernelFacts {
+                original_prompt: "Build and test.".to_owned(),
+                steering_history: vec![],
+                workspace_revision: after,
+                touched_files: files,
+                touched_files_complete: true,
+                check_states: vec![],
+                key_refs: vec![],
+                active_jobs: vec![ActiveJobSummary {
+                    id: "b1".to_owned(),
+                    label: "cargo test --workspace".to_owned(),
+                    timeout_seconds: 600,
+                }],
+            },
+            ledger: Ledger::default(),
+            working_set: WorkingSet::default(),
+            semantics: None,
+        };
+        let seed = render_seed(&packet);
+        assert!(seed.contains("# Active Background Jobs"), "{seed}");
+        assert!(seed.contains("b1: cargo test --workspace (timeout 600s)"), "{seed}");
+        assert!(seed.contains("huge.bin (added), 8392704 bytes"), "{seed}");
     }
 }

@@ -6,11 +6,15 @@ use serde_json::{json, Value};
 use std::fmt;
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 pub const MAX_REQUEST_ATTEMPTS: usize = 6;
 const RETRY_BACKOFF_MS: [u64; 5] = [1000, 2000, 4000, 8000, 15000];
 const RETRYABLE_HTTP_CODES: [u16; 8] = [429, 500, 502, 503, 504, 520, 522, 524];
+const MAX_CONNECT_TIMEOUT_SECS: u64 = 30;
+const MAX_WRITE_TIMEOUT_SECS: u64 = 60;
+const MAX_IDLE_READ_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Debug)]
 pub enum TransportError {
@@ -18,6 +22,7 @@ pub enum TransportError {
     Http(String),
     Upstream(String),
     Protocol(String),
+    Cancelled,
     MaxTurnsExceeded(usize),
 }
 
@@ -48,10 +53,28 @@ impl TransportError {
                     .iter()
                     .any(|needle| lower.contains(needle))
             }
-            // A clean EOF before the first item is a safe-to-replay dropped connection.
+            // A clean EOF before the first substantive item is a safe-to-replay dropped connection.
             Self::Protocol(detail) => detail.contains("ended before response.completed"),
-            Self::MaxTurnsExceeded(_) => false,
+            Self::Cancelled | Self::MaxTurnsExceeded(_) => false,
         }
+    }
+
+    /// True when the upstream rejected the request because the prompt exceeded
+    /// the model's context window (eligible for an automatic emergency handoff).
+    pub fn is_context_length_exceeded(&self) -> bool {
+        let detail = match self {
+            Self::Http(detail) if detail.starts_with("HTTP 400:") || detail.starts_with("HTTP 413:") => detail,
+            Self::Upstream(detail) => detail,
+            _ => return false,
+        };
+        let lower = detail.to_ascii_lowercase();
+        lower.contains("context_length_exceeded")
+            || lower.contains("maximum context length")
+            || lower.contains("too many tokens")
+            || lower.contains("input tokens exceed")
+            || lower.contains("prompt is too long")
+            || lower.contains("request too large")
+            || (lower.contains("context window") && (lower.contains("exceed") || lower.contains("limit")))
     }
 
     /// Backoff delay after a failed 1-based `attempt`, or `None` if retries are
@@ -74,6 +97,7 @@ impl fmt::Display for TransportError {
             Self::Http(msg) => write!(f, "HTTP error: {msg}"),
             Self::Upstream(msg) => write!(f, "Upstream response error: {msg}"),
             Self::Protocol(msg) => write!(f, "SSE protocol error: {msg}"),
+            Self::Cancelled => write!(f, "Request cancelled"),
             Self::MaxTurnsExceeded(n) => write!(f, "Exceeded max turns ({n})"),
         }
     }
@@ -185,12 +209,23 @@ pub trait RunObserver {
 pub struct NoopRunObserver;
 impl RunObserver for NoopRunObserver {}
 
-struct ObserverSseAdapter<'a> {
-    inner: &'a mut dyn RunObserver,
+enum StreamMsg {
+    Text(String),
+    Reasoning(String),
+    Done(Result<ParsedResponse, TransportError>),
 }
-impl SseObserver for ObserverSseAdapter<'_> {
-    fn on_text_delta(&mut self, delta: &str) { self.inner.on_text_delta(delta); }
-    fn on_reasoning_delta(&mut self, delta: &str) { self.inner.on_reasoning_delta(delta); }
+
+struct ChannelSseObserver {
+    tx: mpsc::Sender<StreamMsg>,
+}
+
+impl SseObserver for ChannelSseObserver {
+    fn on_text_delta(&mut self, delta: &str) {
+        let _ = self.tx.send(StreamMsg::Text(delta.to_owned()));
+    }
+    fn on_reasoning_delta(&mut self, delta: &str) {
+        let _ = self.tx.send(StreamMsg::Reasoning(delta.to_owned()));
+    }
 }
 
 fn is_plaintext_reasoning_item(item: &Value) -> bool {
@@ -219,7 +254,14 @@ pub struct ResponsesClient {
 
 impl ResponsesClient {
     pub fn new(config: GatewayConfig) -> Self {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(config.timeout_secs)).build();
+        let connect_secs = config.timeout_secs.clamp(1, MAX_CONNECT_TIMEOUT_SECS);
+        let write_secs = config.timeout_secs.clamp(1, MAX_WRITE_TIMEOUT_SECS);
+        let read_secs = config.timeout_secs.clamp(1, MAX_IDLE_READ_TIMEOUT_SECS);
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(connect_secs))
+            .timeout_write(Duration::from_secs(write_secs))
+            .timeout_read(Duration::from_secs(read_secs))
+            .build();
         Self {
             config,
             agent,
@@ -251,10 +293,15 @@ impl ResponsesClient {
         body
     }
 
-    pub(crate) fn send_turn(&self, body: &Value, observer: &mut dyn RunObserver) -> Result<ParsedResponse, TransportError> {
+    pub(crate) fn send_turn(
+        &self, body: &Value, observer: &mut dyn RunObserver, cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<ParsedResponse, TransportError> {
         let mut current = body.clone();
         for _ in 0..3 {
-            match self.send_once(&current, observer) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(TransportError::Cancelled);
+            }
+            match self.send_once(&current, observer, cancel) {
                 Err(TransportError::Http(detail)) if detail.starts_with("HTTP 400:") => {
                     let lower = detail.to_ascii_lowercase();
                     let has_plaintext = current
@@ -283,20 +330,52 @@ impl ResponsesClient {
                 other => return other,
             }
         }
-        self.send_once(&current, observer)
+        self.send_once(&current, observer, cancel)
     }
 
-    fn send_once(&self, body: &Value, observer: &mut dyn RunObserver) -> Result<ParsedResponse, TransportError> {
+    fn send_once(
+        &self, body: &Value, observer: &mut dyn RunObserver, cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<ParsedResponse, TransportError> {
         let url = format!("{}/responses", self.config.base_url.trim_end_matches('/'));
-        let resp = self.agent.post(&url)
-            .set("Authorization", &format!("Bearer {}", self.config.api_key))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string())
-            .map_err(|err| match err {
-                ureq::Error::Status(code, r) => TransportError::Http(format!("HTTP {code}: {}", r.into_string().unwrap_or_default())),
-                ureq::Error::Transport(t) => classify_ureq_transport(t),
-            })?;
-        parse_sse_stream_with_observer(BufReader::new(resp.into_reader()), &mut ObserverSseAdapter { inner: observer })
+        let auth = format!("Bearer {}", self.config.api_key);
+        let payload = body.to_string();
+        let agent = self.agent.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = agent
+                .post(&url)
+                .set("Authorization", &auth)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+                .map_err(|err| match err {
+                    ureq::Error::Status(code, r) => TransportError::Http(format!("HTTP {code}: {}", r.into_string().unwrap_or_default())),
+                    ureq::Error::Transport(t) => classify_ureq_transport(t),
+                })
+                .and_then(|resp| {
+                    let mut sse_obs = ChannelSseObserver { tx: tx.clone() };
+                    parse_sse_stream_with_observer(BufReader::new(resp.into_reader()), &mut sse_obs)
+                });
+            let _ = tx.send(StreamMsg::Done(result));
+        });
+
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(TransportError::Cancelled);
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(StreamMsg::Text(delta)) => observer.on_text_delta(&delta),
+                Ok(StreamMsg::Reasoning(delta)) => observer.on_reasoning_delta(&delta),
+                Ok(StreamMsg::Done(result)) => {
+                    let _ = worker.join();
+                    return result;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = worker.join();
+                    return Err(TransportError::Protocol("Transport worker terminated unexpectedly".to_owned()));
+                }
+            }
+        }
     }
 }
 
