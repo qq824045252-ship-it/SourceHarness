@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
@@ -262,7 +262,7 @@ fn spawn_stdio_process(
     match direct.spawn() {
         Ok(child) => Ok(child),
         #[cfg(windows)]
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut via_cmd = Command::new("cmd.exe");
             via_cmd
                 .args(["/D", "/C", cmd])
