@@ -366,9 +366,9 @@ fn render_tiered_lines(lines: &[&str], priority: &[bool], secondary: &[bool], bu
     }
     let reserved: usize = (0..lines.len()).filter(|&index| priority[index]).map(|index| lines[index].len() + 1).sum();
     if reserved > budget {
-        // The summary alone overflows: fall back to the flat renderer so the
-        // preview still starts at the first summary line.
-        return render_selected_lines(lines, priority, budget);
+        // The summary alone overflows: keep the newest rows, because the
+        // aggregate `test result:` / `===` line is the one worth preserving.
+        return render_priority_tail(lines, priority, budget);
     }
     let mut spare = budget - reserved;
     let mut out = String::new();
@@ -409,6 +409,47 @@ fn render_tiered_lines(lines: &[&str], priority: &[bool], secondary: &[bool], bu
         let marker = format!("[... {omitted} lines omitted ...]");
         if marker.len() <= spare {
             out.push_str(&marker);
+        }
+    }
+    let trimmed = out.trim_end_matches('\n').to_owned();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+/// Tail-anchored fallback for a mandatory set that alone exceeds the budget.
+///
+/// A workspace with hundreds of test binaries can emit more `test result:` rows
+/// than 8 KiB holds. Rendering from the first row would truncate exactly the
+/// aggregate line the model reruns a suite to see, so this keeps the newest rows
+/// and reports the gap; every emitted byte is accounted for, so the result stays
+/// within `budget`.
+fn render_priority_tail(lines: &[&str], priority: &[bool], budget: usize) -> Option<String> {
+    // Room for one `[... N lines omitted ...]` marker plus its newline.
+    const LEADING_MARKER_BYTES: usize = 40;
+    let mut kept_start = lines.len();
+    let mut used = 0usize;
+    for index in (0..lines.len()).rev() {
+        if !priority[index] {
+            continue;
+        }
+        let cost = lines[index].len() + 1;
+        if used + cost + LEADING_MARKER_BYTES > budget {
+            break;
+        }
+        used += cost;
+        kept_start = index;
+    }
+    if kept_start == lines.len() {
+        // Not even one summary row fits beside the marker.
+        return render_selected_lines(lines, priority, budget);
+    }
+    let mut out = String::new();
+    if kept_start > 0 {
+        out.push_str(&format!("[... {kept_start} lines omitted ...]\n"));
+    }
+    for (index, line) in lines.iter().enumerate().skip(kept_start) {
+        if priority[index] {
+            out.push_str(line);
+            out.push('\n');
         }
     }
     let trimmed = out.trim_end_matches('\n').to_owned();
@@ -811,5 +852,57 @@ mod tests {
             preview,
             "[... 199 lines omitted ...]\n   Compiling crate_199 v0.1.0 (https://example.com/crate_199)\n    Finished `test` profile in 0.1s\n     Running unittests src/lib.rs\ntest result: ok. 1 passed; 0 failed"
         );
+    }
+
+    /// Omission markers are charged to the spare budget after the summary is
+    /// reserved, so many gaps can never grow the preview past the budget or drop
+    /// a mandatory row on the way.
+    #[test]
+    fn tiered_rendering_stays_within_a_tight_budget_however_many_markers_appear() {
+        let owned: Vec<String> = (0..40)
+            .map(|i| match i {
+                0 => "test result: ok. 1 passed".to_owned(),
+                39 => "test result: ok. 40 passed".to_owned(),
+                _ => format!("warning: unused variable `v{i}` in a padded context line"),
+            })
+            .collect();
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let priority: Vec<bool> = (0..lines.len()).map(|i| i == 0 || i == 39).collect();
+        let secondary: Vec<bool> = (0..lines.len()).map(|i| i != 0 && i != 39).collect();
+
+        for budget in [140usize, 200, 400, 8192] {
+            let preview = render_tiered_lines(&lines, &priority, &secondary, budget)
+                .unwrap_or_else(|| panic!("budget {budget} dropped every line"));
+            assert!(preview.len() <= budget, "budget {budget} exceeded by {}: {preview}", preview.len());
+            assert!(preview.contains("test result: ok. 1 passed"), "budget {budget}: {preview}");
+            assert!(preview.contains("test result: ok. 40 passed"), "budget {budget}: {preview}");
+        }
+    }
+
+    /// Hundreds of test binaries emit more `test result:` rows than the budget
+    /// holds. The newest rows must survive rather than the oldest.
+    #[test]
+    fn oversized_summary_set_keeps_the_newest_rows_instead_of_truncating() {
+        let mut log = String::new();
+        let mut results = Vec::new();
+        for suite in 0..200 {
+            log.push_str(&format!("     Running unittests src/lib.rs (target/debug/deps/crate_{suite})\n"));
+            let row = format!(
+                "test result: ok. {} passed; 0 failed; 0 ignored; measured; finished in 0.{suite:03}s",
+                suite + 1
+            );
+            log.push_str(&row);
+            log.push('\n');
+            results.push(row);
+        }
+        let mandatory_bytes: usize = results.iter().map(|row| row.len() + 1).sum();
+        assert!(mandatory_bytes > SUCCESS_PREVIEW_BUDGET, "the summary set must overflow on its own: {mandatory_bytes}");
+
+        let (preview, clipped) = build_preview(&log, Some(0), false, ToolFamily::Cargo);
+        assert!(clipped);
+        assert!(preview.len() <= SUCCESS_PREVIEW_BUDGET, "preview grew to {} bytes", preview.len());
+        assert!(preview.ends_with(results.last().unwrap()), "the newest summary row must survive:\n{preview}");
+        assert!(!preview.contains(results[0].as_str()), "the oldest row cannot fit as well");
+        assert!(preview.starts_with("[... "), "the dropped prefix must be reported:\n{preview}");
     }
 }
