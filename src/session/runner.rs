@@ -993,6 +993,40 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("before_hang"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_background_grandchildren_in_the_same_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run(&mut RunSpec {
+            launch: Launch::Shell("sleep 30 & echo child=$!; sleep 30"),
+            cwd: dir.path(),
+            timeout: Duration::from_millis(500),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+            cancel: None,
+            on_progress: None,
+        })
+        .unwrap();
+        assert!(out.timed_out);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let child = text
+            .lines()
+            .find_map(|line| line.strip_prefix("child="))
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+            .expect("the shell reports the background child pid");
+        let mut alive = true;
+        for _ in 0..40 {
+            alive = unsafe { libc::kill(child, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive, "timeout must kill the whole process group, including background children");
+    }
+
     #[test]
     fn background_job_survives_the_start_call_and_reports_later_output() {
         let dir = tempfile::tempdir().unwrap();
