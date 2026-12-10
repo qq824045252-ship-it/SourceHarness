@@ -237,18 +237,27 @@ pub(super) fn is_read_only_command(command: &str) -> bool {
     let cleaned = strip_harmless_redirections(command);
     if cleaned.contains(['>', '<', '`']) || cleaned.contains("$(") { return false; }
     split_shell_segments(&cleaned).iter().all(|segment| {
-        let mut words = segment
-            .split_ascii_whitespace()
-            .filter(|w| !w.is_empty())
-            .skip_while(|t| {
-                t.contains('=')
-                    && !t.starts_with('=')
-                    && !t.starts_with('-')
-                    && !t.starts_with('"')
-                    && !t.starts_with('\'')
-            });
+        let mut words = command_tokens(segment);
         let Some(first) = words.next() else { return true; };
         is_read_only_program(first, words)
+    })
+}
+
+/// Skip leading shell structure (`do`, `then`, `{`, ...) and `VAR=value`
+/// assignments so the first token is the program the segment runs. Used by the
+/// read-only classifier and the ignored-directory scan guard alike; keeping one
+/// parser means a loop body cannot be classified one way and scanned another.
+fn command_tokens(segment: &str) -> impl Iterator<Item = &str> {
+    segment.split_ascii_whitespace().filter(|word| !word.is_empty()).skip_while(|token| {
+        matches!(
+            *token,
+            "do" | "then" | "else" | "elif" | "fi" | "done" | "esac" | "{" | "}" | "(" | ")" | "!"
+                | "time" | "command" | "exec" | "nohup"
+        ) || (token.contains('=')
+            && !token.starts_with('=')
+            && !token.starts_with('-')
+            && !token.starts_with('"')
+            && !token.starts_with('\''))
     })
 }
 
@@ -259,7 +268,7 @@ fn is_read_only_program<'a>(program: &str, args: impl Iterator<Item = &'a str>) 
         "cd" | "pwd" | "true" | "echo" | "printf" => args.iter().all(|arg| !arg.contains(['>', '<'])),
         "grep" | "egrep" | "fgrep" | "rg" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "df"
         | "stat" | "file" | "cut" | "tr" | "which" | "where"
-        | "realpath" | "readlink" | "basename" | "dirname" | "uname" => true,
+        | "realpath" | "readlink" | "basename" | "dirname" | "uname" | "paste" | "column" => true,
         "sort" => !args.iter().any(|arg| {
             *arg == "-o"
                 || *arg == "--output"
@@ -325,22 +334,119 @@ fn is_read_only_program<'a>(program: &str, args: impl Iterator<Item = &'a str>) 
         }
         "sed" => !args.iter().any(|arg| *arg == "-i" || arg.starts_with("--in-place")),
         "find" => !args.iter().any(|arg| matches!(*arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf")),
+        "xargs" => xargs_is_read_only(&args),
         "git" => {
             if args.iter().any(|arg| arg.starts_with("--output")) { return false; }
-            let mut iter = args.iter().copied();
-            while let Some(tok) = iter.next() {
-                let tok = tok.trim_matches(['"', '\'']);
+            let mut index = 0usize;
+            while index < args.len() {
+                let tok = args[index].trim_matches(['"', '\'']);
                 if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
-                    let _ = iter.next();
+                    index += 2;
                     continue;
                 }
-                if tok.starts_with('-') { continue; }
-                return matches!(tok, "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "grep" | "blame");
+                if tok.starts_with('-') { index += 1; continue; }
+                let rest = &args[index + 1..];
+                return match tok {
+                    "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "grep" | "blame" => true,
+                    "branch" => git_branch_is_read_only(rest),
+                    "tag" => git_tag_is_read_only(rest),
+                    _ => false,
+                };
             }
             false
         }
         _ => false,
     }
+}
+
+/// `xargs` recurses into the program it will run. Options that consume a value
+/// are skipped; `--` ends option parsing. With no program, xargs defaults to
+/// echoing its input, which is read-only.
+fn xargs_is_read_only(args: &[&str]) -> bool {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].trim_matches(['"', '\'']);
+        if arg == "--" { index += 1; break; }
+        if !arg.starts_with('-') || arg == "-" { break; }
+        match arg {
+            "-I" | "--replace" | "-n" | "--max-args" | "-P" | "--max-procs" | "-L" | "--max-lines"
+            | "-s" | "--max-chars" | "-E" | "--eof" | "-d" | "--delimiter" | "-a" | "--arg-file" => index += 2,
+            _ => index += 1,
+        }
+    }
+    match args.get(index) {
+        Some(program) => is_read_only_program(program, args[index + 1..].iter().copied()),
+        None => true,
+    }
+}
+
+fn git_branch_is_read_only(args: &[&str]) -> bool {
+    let (mut list_mode, mut positionals, mut skip_next) = (false, 0usize, false);
+    for raw in args {
+        let arg = raw.trim_matches(['"', '\'']);
+        if skip_next { skip_next = false; continue; }
+        if arg.is_empty() { continue; }
+        match arg {
+            "-l" | "--list" | "--show-current" => list_mode = true,
+            "--contains" | "--merged" | "--no-merged" | "--points-at" => { list_mode = true; skip_next = true; }
+            "--sort" | "--format" | "--abbrev" | "--color" | "--column" => skip_next = true,
+            "--all" | "--remotes" | "--verbose" | "--no-color" | "--no-column" | "--ignore-case" | "--omit-empty" => {}
+            _ if arg.starts_with("--") => {
+                if arg.starts_with("--contains=") || arg.starts_with("--merged=") || arg.starts_with("--no-merged=") || arg.starts_with("--points-at=") {
+                    list_mode = true;
+                } else if !(arg.starts_with("--sort=") || arg.starts_with("--format=") || arg.starts_with("--abbrev=")
+                    || arg.starts_with("--color=") || arg.starts_with("--column="))
+                {
+                    return false;
+                }
+            }
+            _ if arg.starts_with('-') => {
+                // Short flags that create, move, copy, delete, force, track, or
+                // change upstream all mutate refs or config.
+                if arg[1..].chars().any(|c| matches!(c, 'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f' | 't' | 'u')) {
+                    return false;
+                }
+            }
+            _ => positionals += 1,
+        }
+    }
+    list_mode || positionals == 0
+}
+
+fn git_tag_is_read_only(args: &[&str]) -> bool {
+    let (mut list_mode, mut positionals, mut skip_next) = (false, 0usize, false);
+    for raw in args {
+        let arg = raw.trim_matches(['"', '\'']);
+        if skip_next { skip_next = false; continue; }
+        if arg.is_empty() { continue; }
+        match arg {
+            "-l" | "--list" | "-v" | "--verify" => list_mode = true,
+            "--contains" | "--no-contains" | "--points-at" | "--merged" | "--no-merged" => { list_mode = true; skip_next = true; }
+            "--sort" | "--format" | "--color" | "--column" | "-n" => skip_next = true,
+            "--no-color" | "--no-column" | "--ignore-case" | "-i" | "--omit-empty" => {}
+            _ if arg.starts_with("--") => {
+                if arg.starts_with("--contains=") || arg.starts_with("--no-contains=") || arg.starts_with("--points-at=")
+                    || arg.starts_with("--merged=") || arg.starts_with("--no-merged=")
+                {
+                    list_mode = true;
+                } else if !(arg.starts_with("--sort=") || arg.starts_with("--format=")
+                    || arg.starts_with("--color=") || arg.starts_with("--column="))
+                {
+                    return false;
+                }
+            }
+            _ if arg.starts_with('-') => {
+                let short = &arg[1..];
+                if short.chars().all(|c| c.is_ascii_digit()) { continue; }
+                // -a/-s/-u/-f/-d/-m/-F/-e/-c all create, sign, delete, or edit tags.
+                if short.chars().any(|c| matches!(c, 'a' | 's' | 'u' | 'f' | 'd' | 'm' | 'F' | 'e' | 'c')) {
+                    return false;
+                }
+            }
+            _ => positionals += 1,
+        }
+    }
+    list_mode || positionals == 0
 }
 
 fn is_read_only_argv(program: &Path, args: &[String]) -> bool {
@@ -498,20 +604,18 @@ fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<String>
     let mut root_scans = Vec::new();
     if let Some(command) = args.command.as_deref() {
         for segment in split_shell_segments(command) {
-            let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
-            let Some(program) = words.next() else { continue; };
-            let rest: Vec<&str> = words.collect();
-            recursive |= check_scan_segment(program, &rest, &mut candidates, &mut root_scans);
+            let words: Vec<&str> = command_tokens(segment).collect();
+            let Some((program, rest)) = words.split_first() else { continue; };
+            recursive |= check_scan_segment(program, rest, &mut candidates, &mut root_scans);
         }
     } else if let Some(argv) = args.argv.as_deref() {
         if let Some(first) = argv.first() {
             let program = Path::new(first);
             if let Some(script) = super::runner::unwrap_posix_shell_launch(program, &argv[1..]) {
                 for segment in split_shell_segments(script) {
-                    let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
-                    let Some(prog) = words.next() else { continue; };
-                    let rest: Vec<&str> = words.collect();
-                    recursive |= check_scan_segment(prog, &rest, &mut candidates, &mut root_scans);
+                    let words: Vec<&str> = command_tokens(segment).collect();
+                    let Some((prog, rest)) = words.split_first() else { continue; };
+                    recursive |= check_scan_segment(prog, rest, &mut candidates, &mut root_scans);
                 }
             } else {
                 let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
@@ -761,6 +865,7 @@ pub(super) struct ParallelExec {
     argv: Option<Vec<String>>,
     stdin: Option<String>,
     timeout_secs: u64,
+    pub label: String,
     pub family: output::ToolFamily,
     pub is_search: bool,
 }
@@ -805,7 +910,11 @@ pub(super) fn prepare_parallel(ctx: &WorkspaceContext, args: &Value, limits: &Ru
     if !read_only || command.as_deref().is_some_and(|cmd| cmd.trim().is_empty()) || argv.as_ref().is_some_and(Vec::is_empty) {
         return Ok(None);
     }
-    Ok(Some(ParallelExec { command, argv, stdin: args.stdin, timeout_secs, family, is_search }))
+    let label = command.as_deref()
+        .map(|cmd| cmd.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim().to_owned())
+        .or_else(|| argv.as_ref().map(|args| args.join(" ")))
+        .unwrap_or_default();
+    Ok(Some(ParallelExec { command, argv, stdin: args.stdin, timeout_secs, label, family, is_search }))
 }
 
 pub(super) fn run_parallel(
@@ -816,10 +925,13 @@ pub(super) fn run_parallel(
         (None, Some(argv)) => super::runner::Launch::Direct { program: Path::new(&argv[0]), args: &argv[1..] },
         _ => return Err("Parallel exec has no command".to_owned()),
     };
+    // Concurrent `git status` / `git diff` calls refresh the index stat cache
+    // and race on .git/index.lock unless optional locks are disabled.
+    let env = [("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned())];
     super::runner::run(&mut super::runner::RunSpec {
         launch, cwd: ctx.root(), timeout: Duration::from_secs(prep.timeout_secs),
         poll_interval: Duration::from_millis(20), stdin: prep.stdin.as_deref().map(str::as_bytes),
-        stream_limit: limits.exec_stream_limit_bytes, env_overrides: &[], cancel, on_progress: None,
+        stream_limit: limits.exec_stream_limit_bytes, env_overrides: &env, cancel, on_progress: None,
     })
 }
 
@@ -960,6 +1072,50 @@ mod tests {
     }
 
     #[test]
+    fn read_only_classifier_extends_git_branch_tag_and_xargs_conservatively() {
+        for command in [
+            "git branch",
+            "git branch --show-current",
+            "git branch -a",
+            "git branch --list 'feat*'",
+            "git branch --contains HEAD",
+            "git branch -vv",
+            "git tag",
+            "git tag -l 'v*'",
+            "git tag -n5",
+            "git tag --points-at HEAD",
+            "git tag --sort=-version:refname",
+            "xargs grep -n foo",
+            "xargs -0 -n1 cat",
+            "xargs",
+            "time grep -n foo src/lib.rs",
+        ] {
+            assert!(is_read_only_command(command), "expected read-only: {command}");
+        }
+
+        for command in [
+            "git branch new-br",
+            "git branch -D old",
+            "git branch -m old new",
+            "git branch -c old new",
+            "git branch -u origin/main",
+            "git branch --set-upstream-to=origin/main",
+            "git branch --edit-description",
+            "git tag v9",
+            "git tag -d v1",
+            "git tag -a v1 -m msg",
+            "git tag -f v1",
+            "git tag -s v1",
+            "xargs rm",
+            "xargs -I{} sh -c 'echo > {}'",
+            "xargs -n1 sed -i 's/a/b/'",
+            "for f in a; do rm $f; done",
+        ] {
+            assert!(!is_read_only_command(command), "expected mutating: {command}");
+        }
+    }
+
+    #[test]
     fn recursive_ignored_scan_catches_argv_absolute_glob_and_root_scans() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("out")).unwrap();
@@ -987,6 +1143,11 @@ mod tests {
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("find . -name '*.rs'")).as_deref(), Some("out"));
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("grep -rn foo .")).as_deref(), Some("out"));
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg foo")).as_deref(), Some("out"));
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("for d in .; do grep -rn foo .; done")).as_deref(),
+            Some("out"),
+            "a loop body must not bypass the ignored-directory guard"
+        );
 
         // Bounded / excluded / scoped scans remain allowed.
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("find . -maxdepth 2 -name '*.rs'")), None);

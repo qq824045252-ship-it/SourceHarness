@@ -1000,6 +1000,39 @@ fn background_job_start_and_poll_roundtrip_through_the_session() {
 }
 
 #[test]
+fn finished_background_job_is_idempotent_and_survives_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (id, result_ref) = {
+        let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+        let started = session.start_background(1, "1.1.1", &json!({
+            "command": "echo durable-background-ok", "background": true
+        })).unwrap();
+        let id = started["job_id"].as_str().unwrap().to_owned();
+        let result = session.handle_job(1, &json!({
+            "action": "wait", "id": id, "timeout_seconds": 10
+        })).unwrap();
+        assert_eq!(result["status"], "ok", "{result}");
+        let reference = result["result_ref"].as_str().unwrap().to_owned();
+
+        let again = session.handle_job(1, &json!({"action": "poll", "id": id})).unwrap();
+        assert_eq!(again["code"], "JOB_ALREADY_FINISHED", "{again}");
+        assert_eq!(again["status"], "ok", "{again}");
+        assert_eq!(again["exit_code"], 0, "{again}");
+        assert_eq!(again["result_ref"], reference, "{again}");
+        (id, reference)
+    };
+
+    // The receipt lives in the journal, so a fresh Session must still answer.
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let after_reopen = session.handle_job(1, &json!({"action": "poll", "id": id})).unwrap();
+    assert_eq!(after_reopen["code"], "JOB_ALREADY_FINISHED", "{after_reopen}");
+    assert_eq!(after_reopen["status"], "ok", "{after_reopen}");
+    assert_eq!(after_reopen["result_ref"], result_ref, "{after_reopen}");
+    let presented = compact::present("job", &after_reopen, None);
+    assert!(presented.as_str().unwrap().contains("JOB_ALREADY_FINISHED"), "{presented}");
+}
+
+#[test]
 fn rollback_succeeds_after_read_only_exec_receipt() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("a.txt"), "before\n").unwrap();
@@ -1115,6 +1148,47 @@ fn unranged_read_folds_with_cfg_test_outline_while_ranged_read_and_batch_respect
     let batch = compact::read(&ctx, &mut journal, 1, &json!({"paths": ["lib.rs", "b.rs", "c.rs"]})).unwrap();
     let presented = compact::present("read", &batch, None).as_str().unwrap().to_owned();
     assert!(presented.len() <= 32_768, "batch len {} exceeded 32 KiB", presented.len());
+}
+
+#[test]
+fn batch_read_journals_delivered_ranges_end_to_end_through_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    for file in 0..4 {
+        let body = (0..500)
+            .map(|line| format!("file{file} line{line:03} payload padding data\n"))
+            .collect::<String>();
+        fs::write(root.path().join(format!("f{file}.txt")), body).unwrap();
+    }
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let call = |operation: &str, args: Value| super::Call {
+        operation: operation.to_owned(), call_id: format!("call-{operation}"),
+        name: "read".to_owned(), raw_args: args.to_string(),
+    };
+    let batch = call("1.1.1", json!({"paths": ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]}));
+    let (output, _) = session.execute(1, 1, &batch, &mut crate::transport::NoopRunObserver).unwrap();
+    assert!(output["output"].as_str().unwrap().contains("f0.txt"), "{output}");
+
+    let observed: Vec<(String, u64)> = session.journal.events.iter()
+        .find(|event| event.kind == "tool_result" && event.data["operation"] == "1.1.1")
+        .and_then(|event| event.data["live_observations"].as_array())
+        .expect("batch read must journal live observations")
+        .iter()
+        .map(|obs| {
+            let path = obs["path"].as_str().unwrap().to_owned();
+            let end = obs["read_range"][1].as_u64().unwrap_or(0);
+            (path, end)
+        })
+        .collect();
+    assert_eq!(observed.len(), 4, "{observed:?}");
+    assert!(observed.iter().all(|(_, end)| *end < 12_000), "journal claimed undelivered bytes: {observed:?}");
+
+    // The end-to-end path must not answer with a dedup pointer for bytes the
+    // first batch never rendered.
+    let tail = call("1.1.2", json!({"path": "f0.txt", "start_byte": 12_000, "end_byte": 14_000}));
+    let (output, _) = session.execute(1, 1, &tail, &mut crate::transport::NoopRunObserver).unwrap();
+    let text = output["output"].as_str().unwrap();
+    assert!(!text.contains("Unchanged since"), "{text}");
+    assert!(text.contains("file0 line"), "{text}");
 }
 
 #[test]

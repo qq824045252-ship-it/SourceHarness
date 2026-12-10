@@ -907,6 +907,11 @@ impl Session {
         let ctx = &self.ctx;
         let limits = &self.limits;
         let cancel = self.cancel.as_ref();
+        for slot in &prepared {
+            if let PreparedSlot::Exec(prep) = slot {
+                observer.on_tool_progress("exec", &prep.label, 0, "");
+            }
+        }
         let executed: Vec<ExecutedSlot> = std::thread::scope(|scope| {
             enum Handle<'a> {
                 Validate(std::thread::ScopedJoinHandle<'a, Result<Result<validation::ExecutedValidation, Value>, String>>),
@@ -1027,7 +1032,8 @@ impl Session {
         Ok(json!({
             "status": "ok", "code": "JOB_STARTED", "job_id": id, "timeout_seconds": timeout,
             "content": format!(
-                "Started background job {id}: {label}\nCollect its output with job(action=\"poll\", id=\"{id}\") (timeout {timeout}s). A long job keeps running between turns."
+                "Started background job {id}: {label}\nKeep working on independent steps; when this result is required, call job(action=\"wait\", id=\"{id}\", timeout_seconds={}) once instead of polling in a loop. A long job keeps running between turns.",
+                timeout.min(120)
             ),
         }))
     }
@@ -1117,16 +1123,41 @@ impl Session {
     }
 
     fn lost_job(&self, id: &str) -> Value {
-        let known = self.journal.events.iter().any(|event| {
-            event.kind == "job_started" && event.data["job_id"] == id
-                && !self.journal.events.iter().any(|done| {
-                    done.kind == "job_finished" && done.data["job_id"] == id && done.seq > event.seq
-                })
-        });
+        let mut started = false;
+        let mut finished = None;
+        for event in &self.journal.events {
+            if event.data["job_id"] != id { continue; }
+            match event.kind.as_str() {
+                "job_started" => started = true,
+                "job_finished" => finished = Some(event),
+                _ => {}
+            }
+        }
+        if let Some(done) = finished {
+            let operation = done.data["operation"].as_str().unwrap_or_default();
+            let receipt = self.journal.events.iter().rev()
+                .find(|event| event.kind == "exec_receipt" && event.data["operation"] == operation);
+            let mut result = json!({
+                "status": "ok",
+                "code": "JOB_ALREADY_FINISHED",
+                "job_id": id,
+                "job_status": done.data["status"],
+                "exit_code": done.data["exit_code"],
+                "timed_out": done.data["timed_out"],
+                "reason": "This background job already finished; its receipt is idempotent across session restarts.",
+            });
+            if let Some(receipt) = receipt {
+                for field in ["preview", "delivery", "result_ref", "total_bytes", "total_lines"] {
+                    if !receipt.data[field].is_null() { result[field] = receipt.data[field].clone(); }
+                }
+                if receipt.data["status"] == "error" { result["status"] = json!("error"); }
+            }
+            return result;
+        }
         json!({
             "status": "error",
-            "code": (if known { "JOB_LOST" } else { "JOB_NOT_FOUND" }),
-            "reason": (if known {
+            "code": (if started { "JOB_LOST" } else { "JOB_NOT_FOUND" }),
+            "reason": (if started {
                 "The background process did not survive the session restart. Re-run the command (background=true) if its result is still needed."
             } else {
                 "No such background job. Use job(action=\"list\") to see running jobs."
@@ -1221,7 +1252,8 @@ impl Session {
                     .map(|ws| guard::compact_signal(&self.journal, run, round, &call.name, raw_args, &result, &ws, guard_threshold))
             })
             .flatten();
-        let delivered = compact::present(&call.name, &result, signal.as_ref().filter(|s| s["state"] != "observe"));
+        let compact::Presented { text: delivered, shown_ranges } =
+            compact::present_with_ranges(&call.name, &result, signal.as_ref().filter(|s| s["state"] != "observe"));
         let output = self.journal.store_json(&result)?;
         let live_read = action_args.filter(|a| call.name == "read" && a["result_ref"].is_null()).and_then(|a| a["path"].as_str());
         let observed = result["status"] == "ok" && result["source"]["kind"] == "workspace"
@@ -1233,7 +1265,9 @@ impl Session {
             "revision": result["revision"], "result_ref": result["result_ref"], "elapsed_ms": elapsed,
             "live_observation": observed, "guard": signal,
         });
-        if let Some(files) = result["files"].as_array() { data["live_observations"] = json!(compact::batch_observations(files)); }
+        if let Some(files) = result["files"].as_array() {
+            data["live_observations"] = json!(compact::batch_observations(files, &shown_ranges));
+        }
         if call.name == "read" && observed && result["deduped"] != true {
             if let (Some(a), Some(b)) = (result["range"]["byte_start"].as_u64(), result["range"]["byte_end"].as_u64()) {
                 data["read_range"] = json!([a, b]);

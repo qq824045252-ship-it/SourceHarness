@@ -8,7 +8,9 @@ pub(super) fn compact_candidate(tool: &str, args: &Value, result: &Value) -> boo
     if tool == "validate" && result["passed"] == false {
         return result["workspace_changed_during_check"] != true && result["input_revisions_stable"] != false;
     }
-    result["status"] == "error" || (tool == "exec" && empty_lookup(args, result))
+    result["status"] == "error"
+        || result["code"] == "JOB_ALREADY_FINISHED"
+        || (tool == "exec" && empty_lookup(args, result))
 }
 
 fn empty_lookup(args: &Value, result: &Value) -> bool {
@@ -47,6 +49,7 @@ pub(super) fn compact_signal(
         "exec" if matches!(result["code"].as_str(), Some("EXEC_FAILED" | "EXEC_TIMEOUT")) || empty_lookup(args, result) => {
             Some("EXEC_WITHOUT_PROGRESS")
         }
+        "job" if result["code"] == "JOB_ALREADY_FINISHED" => Some("EXEC_WITHOUT_PROGRESS"),
         "edit" => Some("EDIT_ERROR_STREAK"),
         _ => None,
     };
@@ -76,7 +79,12 @@ pub(super) fn compact_signal(
     let (mut kind, mut count, mut state) = ("REPEATED_FAILURE", exact.len(), guard_state(exact.len(), pause_threshold));
     if let Some(stall) = stall {
         let exec_threshold = pause_threshold.saturating_mul(2);
-        let stalled_state = guard_state(stalled.len(), if tool == "exec" { exec_threshold } else { pause_threshold });
+        let threshold = match tool {
+            "exec" => exec_threshold,
+            "job" => pause_threshold.min(3),
+            _ => pause_threshold,
+        };
+        let stalled_state = guard_state(stalled.len(), threshold);
         if stalled_state > state {
             kind = stall;
             count = stalled.len();
@@ -216,6 +224,22 @@ mod tests {
             assert_eq!(signal["kind"], kind);
             assert_eq!(signal["state"], expected);
             journal.append(1, "tool_result", json!({"name":"edit","round":round,"guard":signal})).unwrap();
+        }
+    }
+
+    #[test]
+    fn compact_treats_repeated_finished_job_polls_as_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        let args = json!({"action":"poll","id":"b1"});
+        let result = json!({"status":"ok","code":"JOB_ALREADY_FINISHED","exit_code":0});
+        for (round, expected) in [(1, "observe"), (2, "warn"), (3, "pause")] {
+            let signal = compact_signal(&journal, 1, round, "job", &args, &result, "ws-1", 5);
+            assert_eq!(signal["state"], expected, "{signal}");
+            if expected != "observe" {
+                assert_eq!(signal["kind"], "EXEC_WITHOUT_PROGRESS", "{signal}");
+            }
+            journal.append(1, "tool_result", json!({"name":"job","round":round,"guard":signal})).unwrap();
         }
     }
 

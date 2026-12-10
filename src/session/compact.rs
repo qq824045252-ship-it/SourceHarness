@@ -81,6 +81,10 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
 #[derive(Deserialize)]
 struct ReadPaths { paths: Vec<String> }
 
+/// Options a batch read shares across every path. Byte offsets, search
+/// patterns, and history are single-target concerns and stay rejected.
+const BATCH_SHARED_OPTIONS: [&str; 4] = ["force", "start_line", "end_line", "line_count"];
+
 pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Value) -> Reply {
     if args["paths"].is_null() {
         if !args["history"].is_null() && args["history"].as_bool().is_none() {
@@ -91,15 +95,21 @@ pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ar
         }
         return read_one(ctx, journal, run, args);
     }
-    if ["path", "result_ref", "pattern", "regex", "ignore_case", "context_lines", "glob", "force", "history", "start_line", "end_line", "line_count", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
-        return Ok(rejected("INVALID_ARGUMENT", "Use paths alone. Range bounds apply to a single path or result_ref."));
+    if ["path", "result_ref", "pattern", "regex", "ignore_case", "context_lines", "glob", "history", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
+        return Ok(rejected("INVALID_ARGUMENT", "Use paths with only force and line bounds (start_line, end_line, line_count) shared across files; other read options apply to a single path."));
     }
     let batch: ReadPaths = match parse(args) { Ok(b) => b, Err(e) => return Ok(e) };
     if !(1..=MAX_READ_PATHS).contains(&batch.paths.len()) {
         return Ok(rejected("INVALID_ARGUMENT", &format!("Use paths with 1 to {MAX_READ_PATHS} workspace-relative paths.")));
     }
     let mut files = Vec::with_capacity(batch.paths.len());
-    for path in batch.paths { files.push(read_one(ctx, journal, run, &json!({"path":path}))?); }
+    for path in batch.paths {
+        let mut file_args = json!({"path": path});
+        for key in BATCH_SHARED_OPTIONS {
+            if !args[key].is_null() { file_args[key] = args[key].clone(); }
+        }
+        files.push(read_one(ctx, journal, run, &file_args)?);
+    }
     let mut result = if files.iter().any(|f| f["status"] == "ok") { json!({"status":"ok"}) }
         else { rejected("READ_BATCH_FAILED", "Could not read any of the requested files.") };
     result["files"] = json!(files);
@@ -121,11 +131,14 @@ fn read_one(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     Ok(result)
 }
 
-pub(super) fn batch_observations(files: &[Value]) -> Vec<Value> {
-    files.iter().filter_map(|file| {
+/// Build the journal observations for a batch read. `shown_ranges` carries the
+/// bytes actually rendered into the model-visible text for each file, so a
+/// later read never claims more of a file than the model really saw.
+pub(super) fn batch_observations(files: &[Value], shown_ranges: &[Option<(usize, usize)>]) -> Vec<Value> {
+    files.iter().enumerate().filter_map(|(index, file)| {
         if file["status"] == "ok" && file["source"]["kind"] == "workspace" {
             let mut obs = json!({"path":file["source"]["path"],"revision":file["revision"],"result_ref":file["result_ref"]});
-            if let (Some(a), Some(b)) = (file["range"]["byte_start"].as_u64(), file["range"]["byte_end"].as_u64()) {
+            if let Some((a, b)) = shown_ranges.get(index).copied().flatten().filter(|(a, b)| b > a) {
                 obs["read_range"] = json!([a, b]);
             }
             Some(obs)
@@ -245,7 +258,18 @@ pub(super) fn observed_revision(journal: &Journal, path: &str) -> Option<Option<
     None
 }
 
+/// A rendered tool result plus, for batch reads, the byte range actually
+/// delivered to the model for each file in `result["files"]`.
+pub(super) struct Presented {
+    pub text: Value,
+    pub shown_ranges: Vec<Option<(usize, usize)>>,
+}
+
 pub(super) fn present(tool: &str, result: &Value, warning: Option<&Value>) -> Value {
+    present_with_ranges(tool, result, warning).text
+}
+
+pub(super) fn present_with_ranges(tool: &str, result: &Value, warning: Option<&Value>) -> Presented {
     let mut footer = String::new();
     if let Some(w) = warning {
         let kind = w["kind"].as_str().unwrap_or("LOOP_WARNING");
@@ -263,28 +287,40 @@ pub(super) fn present(tool: &str, result: &Value, warning: Option<&Value>) -> Va
         }
     }
     let budget = MAX_RESPONSE_BYTES.saturating_sub(footer.len());
+    let mut shown_ranges = Vec::new();
     let text = if let Some(files) = result["files"].as_array().filter(|_| tool == "read") {
         let batch_budget = budget.min(32_768);
         let mut text = String::new();
+        shown_ranges.reserve(files.len());
         for (i, file) in files.iter().enumerate() {
             if i > 0 { text.push_str("\n\n"); }
             let bytes = batch_budget.saturating_sub(text.len() + 2 * (files.len() - 1 - i)) / (files.len() - i);
-            text.push_str(&result_text(tool, file, bytes));
+            let (part, delivered) = result_text(tool, file, bytes);
+            let eligible = file["status"] == "ok" && file["source"]["kind"] == "workspace";
+            let start = file["range"]["byte_start"].as_u64().unwrap_or(0) as usize;
+            shown_ranges.push(delivered.filter(|&n| n > 0).filter(|_| eligible).map(|n| (start, start + n)));
+            text.push_str(&part);
         }
         text
     } else {
-        result_text(tool, result, budget)
+        result_text(tool, result, budget).0
     };
-    json!(format!("{text}{footer}"))
+    Presented { text: json!(format!("{text}{footer}")), shown_ranges }
 }
 
-fn result_text(tool: &str, result: &Value, budget: usize) -> String {
+/// Render one tool result. The second value is the number of content bytes
+/// actually included for a live read source, so callers can record exactly
+/// what the model saw instead of the range that was merely requested.
+fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usize>) {
     let status = result["status"].as_str().unwrap_or("error");
     let path = result["source"]["path"].as_str().or_else(|| result["path"].as_str());
     let preview = result["preview"].as_str().unwrap_or("");
-    let text = match (tool, status) {
-        ("read", "ok") if result["deduped"] == true => result["content"].as_str().unwrap_or("").to_owned(),
-        ("read", "ok") if result["content"].is_string() => numbered_text(result, budget),
+    let (text, delivered) = match (tool, status) {
+        ("read", "ok") if result["deduped"] == true => (result["content"].as_str().unwrap_or("").to_owned(), None),
+        ("read", "ok") if result["content"].is_string() => {
+            let (text, consumed) = numbered_text(result, budget);
+            (text, Some(consumed))
+        }
         ("edit", "ok") if result["files"].is_array() => {
             let files = result["files"].as_array().unwrap();
             let tx = result["tx_id"].as_str().unwrap_or("");
@@ -300,7 +336,7 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                 parts.push(format!("{p} ({lines} lines, {bytes}B, {eol}{no_nl})"));
             }
             let warn = if dropped_any { " WARNING: dropped existing trailing newline." } else { "" };
-            format!("Edited {} files (tx {tx}): {}.{warn}", files.len(), parts.join(", "))
+            (format!("Edited {} files (tx {tx}): {}.{warn}", files.len(), parts.join(", ")), None)
         }
         ("edit" | "write", "ok") => {
             let verb = if tool == "edit" { "Edited" } else { "Wrote" };
@@ -309,19 +345,19 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                 let lines = result["lines"].as_u64().unwrap_or(0);
                 let no_nl = if bytes > 0 && result["trailing_newline"] == false { ", no-trailing-newline" } else { "" };
                 let warn = if result["dropped_trailing_newline"] == true { " WARNING: dropped existing trailing newline." } else { "" };
-                format!("{verb} {target}. ({lines} lines, {bytes}B, {eol}{no_nl}){warn}")
+                (format!("{verb} {target}. ({lines} lines, {bytes}B, {eol}{no_nl}){warn}"), None)
             } else {
-                format!("{verb} {target}.")
+                (format!("{verb} {target}."), None)
             }
         }
-        ("rollback", "ok") if result["dry_run"] == true => format!(
+        ("rollback", "ok") if result["dry_run"] == true => (format!(
             "Dry-run rollback to event {} ({} files):\n{}",
             result["checkpoint_event"], result["paths"].as_array().map_or(0, Vec::len), preview
-        ),
-        ("rollback", "ok") => format!("Restored {} files to the checkpoint.", result["paths"].as_array().map_or(0, Vec::len)),
+        ), None),
+        ("rollback", "ok") => (format!("Restored {} files to the checkpoint.", result["paths"].as_array().map_or(0, Vec::len)), None),
         ("validate", "ok") => {
             let check = result["check"].as_str().unwrap_or("check");
-            if result["passed"] == true && result["workspace_changed_during_check"] == false {
+            let text = if result["passed"] == true && result["workspace_changed_during_check"] == false {
                 format!("PASS {check}. This revision is verified. Re-run validate after any edit.")
             } else if result["passed"] == true {
                 format!("PASS {check} on the tested snapshot. Workspace changed during validation. Run the check again.")
@@ -337,11 +373,16 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                     if let Some(r) = result["result_ref"].as_str() { let _ = write!(text, "\nFull output: read(result_ref={r:?})."); }
                 }
                 text
-            }
+            };
+            (text, None)
         }
         ("exec", _) | ("job", _) if result.get("exit_code").is_some() => {
             let mut text = if status == "ok" {
-                if preview.is_empty() { "Exit 0.".to_owned() } else { preview.to_owned() }
+                let body = if preview.is_empty() { "Exit 0.".to_owned() } else { preview.to_owned() };
+                match result["code"].as_str() {
+                    Some(code) => format!("{code}\n{body}"),
+                    None => body,
+                }
             } else {
                 format!("{}: {} (exit {})\n{preview}", result["code"].as_str().unwrap_or("EXEC_FAILED"),
                     result["reason"].as_str().unwrap_or("Command did not complete."), result["exit_code"])
@@ -371,7 +412,7 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                     let _ = write!(text, "\nWorkspace changed: {}.", shown.join(", "));
                 }
             }
-            text
+            (text, None)
         }
         (_, "ok") if result["content"].is_string() => {
             let mut text = result["content"].as_str().unwrap_or("").to_owned();
@@ -380,7 +421,7 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                     let _ = write!(text, "\nMore output: read(result_ref={r:?}).");
                 }
             }
-            text
+            (text, None)
         }
         _ => {
             let code = result["code"].as_str().unwrap_or("TOOL_ERROR");
@@ -404,13 +445,13 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
             if let Some(r) = result["diff_ref"].as_str().or_else(|| result["planned_to_current"]["result_ref"].as_str()) {
                 let _ = write!(text, "\nFull diff: read(result_ref={r:?}).");
             }
-            text
+            (text, None)
         }
     };
-    truncate_utf8_bytes(&text, budget).0.to_owned()
+    (truncate_utf8_bytes(&text, budget).0.to_owned(), delivered)
 }
 
-fn numbered_text(result: &Value, budget: usize) -> String {
+fn numbered_text(result: &Value, budget: usize) -> (String, usize) {
     let label = result["source"]["path"]
         .as_str()
         .or_else(|| (result["source"]["kind"] == "history_index").then_some("history"))
@@ -479,7 +520,7 @@ fn numbered_text(result: &Value, budget: usize) -> String {
     if !outline_block.is_empty() && text.len() + outline_block.len() <= budget {
         text.push_str(&outline_block);
     }
-    text
+    (text, consumed)
 }
 
 #[cfg(test)]
@@ -560,5 +601,61 @@ mod tests {
         let props = &read_def["parameters"]["properties"];
         assert!(props.get("line_count").is_some());
         assert!(props.get("glob").is_some());
+    }
+
+    #[test]
+    fn batch_read_records_only_the_bytes_it_actually_shows() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        for file in 0..4 {
+            let body = (0..500)
+                .map(|line| format!("file{file} line{line:03} payload padding data\n"))
+                .collect::<String>();
+            fs::write(dir.path().join(format!("f{file}.txt")), body).unwrap();
+        }
+        let batch = read(&ctx, &mut journal, 1, &json!({
+            "paths": ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]
+        })).unwrap();
+        assert_eq!(batch["status"], "ok", "{batch}");
+        let presentation = present_with_ranges("read", &batch, None);
+        let files = batch["files"].as_array().unwrap();
+        let observations = batch_observations(files, &presentation.shown_ranges);
+        assert_eq!(observations.len(), 4, "{observations:?}");
+        for (index, observation) in observations.iter().enumerate() {
+            let end = observation["read_range"][1].as_u64().unwrap();
+            assert!(end < 12_000, "file {index} claimed bytes it never rendered: {observation}");
+        }
+        journal.append(1, "tool_result", json!({
+            "name": "read", "status": "ok", "live_observations": observations,
+        })).unwrap();
+
+        // The rendered share ends well before byte 12,000; a later single read
+        // of [12_000, 14_000) was never in context and must return content.
+        let tail = read(&ctx, &mut journal, 1, &json!({
+            "path": "f0.txt", "start_byte": 12_000, "end_byte": 14_000
+        })).unwrap();
+        assert_ne!(tail["deduped"], true, "unrendered bytes must not dedup: {tail}");
+        assert!(!tail["content"].as_str().unwrap_or("").is_empty(), "{tail}");
+    }
+
+    #[test]
+    fn batch_read_shares_line_bounds_across_files() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::write(dir.path().join("a.txt"), "a1\na2\na3\na4\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "b1\nb2\nb3\nb4\n").unwrap();
+        let batch = read(&ctx, &mut journal, 1, &json!({
+            "paths": ["a.txt", "b.txt"], "start_line": 2, "line_count": 2
+        })).unwrap();
+        assert_eq!(batch["status"], "ok", "{batch}");
+        let files = batch["files"].as_array().unwrap();
+        assert_eq!(files[0]["range"]["start_line"], 2, "{files:?}");
+        assert_eq!(files[0]["range"]["end_line"], 3, "{files:?}");
+        let text = files[0]["content"].as_str().unwrap();
+        assert!(text.contains("a2") && text.contains("a3"), "{text}");
+        assert!(!text.contains("a1") && !text.contains("a4"), "{text}");
+
+        let rejected = read(&ctx, &mut journal, 1, &json!({
+            "paths": ["a.txt"], "pattern": "a2"
+        })).unwrap();
+        assert_eq!(rejected["code"], "INVALID_ARGUMENT", "{rejected}");
     }
 }
