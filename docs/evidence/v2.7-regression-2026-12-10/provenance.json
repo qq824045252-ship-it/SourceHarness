@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-10T04:34:11Z",
+  "generated_at": "2026-12-10T04:53:00Z",
   "version": "2.7.0",
   "branch": "v2.5-serve-and-tui",
-  "source_commit": "c37ea3f85d94cb64315a29eabd02204eec646a6c",
+  "source_commit": "84368a57df806751638184da0d20c42962a446f9",
   "toolchain": {
     "rustc": "1.100.1 (20ddd0171 2026-11-25)",
     "python": "3.14.5"
@@ -68,6 +68,13 @@
       "corpus_sha256": "5380cbef475628f0a22a6252e8fc726080c39a215b9c41f34efdd0123f1de9df",
       "passed": 1000,
       "total": 1000
+    },
+    "ci": {
+      "provider": "github-actions",
+      "run_id": 48473693591,
+      "head_sha": "84368a57df806751638184da0d20c42962a446f9",
+      "conclusion": "success",
+      "platforms": ["windows-latest", "ubuntu-latest", "macos-latest"]
     }
   }
 }

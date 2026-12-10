@@ -47,6 +47,7 @@ Gate: pass rate must stay within -0.5 pp and effective cost within +2%.
 | `python -B scripts/check_repo_invariants.py` | `repo invariants: ok` |
 | `python -B scripts/eval_tool_event_tree.py --workers 8` | **1000/1000** with timeline assertions |
 | `python -B -m unittest discover -s scripts -p "test_*.py"` | 35 tests pass (6 skipped) |
+| GitHub Actions `48473693591` | Windows, Ubuntu, macOS all `success` |
 
 The corpus `results.json` is committed as `corpus-results.json`.
 

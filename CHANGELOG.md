@@ -22,6 +22,9 @@
   with the ignored-directory scan.
 - Parallel read-only exec sets `GIT_OPTIONAL_LOCKS=0` so concurrent
   `git status` / `git diff` calls do not race on `.git/index.lock`.
+- Linux and macOS builds no longer fail on an unused Windows-only `io::self`
+  import in the MCP spawn fallback, and the orchestrate mock gateway restores
+  blocking mode on accepted sockets on Windows.
 
 ### Changed
 
