@@ -1,5 +1,6 @@
-use super::journal::{atomic_write_durable, revision, Journal};
-use crate::budget::{json_byte_len, truncate_head_tail_utf8, MAX_RESPONSE_BYTES};
+use super::journal::{atomic_write_durable, persist_temp_file, remove_file_retry, revision, Journal};
+use super::output;
+use crate::budget::{json_byte_len, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -9,6 +10,48 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 type InputRevisions = BTreeMap<PathBuf, String>;
+
+/// Content-addressed snapshot blobs are for diff/rollback of source files.
+/// Retaining a multi-hundred-MB executable buys nothing: it cannot be shown to
+/// the model and rollback rarely needs it. Larger files still get a stable
+/// metadata hash so change detection works, but their bytes stay on disk once.
+pub(super) const MAX_RETAINED_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(super) fn metadata_revision(name: &str, meta: &fs::Metadata) -> String {
+    let mtime_ns = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    revision(format!("{name}\0{}\0{mtime_ns}", meta.len()).as_bytes())
+}
+
+pub(super) fn current_manifest_hash(name: &str, path: &Path, meta: &fs::Metadata) -> Result<String, String> {
+    if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+        Ok(metadata_revision(name, meta))
+    } else {
+        Ok(revision(&fs::read(path).map_err(|e| e.to_string())?))
+    }
+}
+
+fn manifest_file_revision(name: &str, path: &Path, meta: &fs::Metadata, journal: &Journal, retain: bool) -> Result<String, String> {
+    if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+        Ok(metadata_revision(name, meta))
+    } else {
+        journal.hash_cached_file(path, meta, retain)
+    }
+}
+
+fn copy_large_file_durable(src: &Path, dest: &Path, perms: fs::Permissions) -> Result<(), String> {
+    let parent = dest.parent().ok_or("Missing snapshot parent")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut reader = fs::File::open(src).map_err(|e| e.to_string())?;
+    std::io::copy(&mut reader, temp.as_file_mut()).map_err(|e| e.to_string())?;
+    temp.as_file().set_permissions(perms).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    persist_temp_file(temp, dest, false).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,8 +89,8 @@ impl Validation {
 
 impl Commands {
     pub fn from_compact_file(path: &Path, workspace: &Path) -> Result<Self, String> {
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
-        let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
+        let path = crate::workspace::canonicalize_clean(path).map_err(|e| e.to_string())?;
+        let workspace = crate::workspace::canonicalize_clean(workspace).map_err(|e| e.to_string())?;
         if path.starts_with(workspace) { return Err("Place the checks file outside the workspace.".to_owned()); }
         Self::from_file(&path)
     }
@@ -68,19 +111,19 @@ impl Commands {
                 }
                 if value.contains('\0') { return Err(format!("{name} env values must not contain NUL bytes")); }
             }
-            if !matches!(cmd.timeout_seconds.unwrap_or(120), 1..=900) { return Err(format!("{name} timeout_seconds must be in 1..=900")); }
+            if !matches!(cmd.timeout_seconds.unwrap_or(180), 1..=1800) { return Err(format!("{name} timeout_seconds must be in 1..=1800")); }
         }
         Ok(commands)
     }
 
     pub(super) fn check_exec_boundary(&self, workspace: &Path) -> Result<(), String> {
         for (check, cmd) in &self.0 {
-            if cmd.program.canonicalize().map_err(|e| e.to_string())?.starts_with(workspace) {
+            if crate::workspace::canonicalize_clean(&cmd.program).map_err(|e| e.to_string())?.starts_with(workspace) {
                 return Err(format!("Validation program for {check} must be outside the workspace."));
             }
             let arg_files = cmd.args.iter().map(Path::new).filter(|p| p.is_absolute() && p.is_file());
             for input in cmd.inputs.iter().map(PathBuf::as_path).chain(arg_files) {
-                if input.canonicalize().map_err(|e| e.to_string())?.starts_with(workspace) {
+                if crate::workspace::canonicalize_clean(input).map_err(|e| e.to_string())?.starts_with(workspace) {
                     return Err(format!("Validation input for {check} must be outside the workspace."));
                 }
             }
@@ -104,25 +147,42 @@ impl Commands {
 fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool) -> Result<String, String> {
     let ignore = super::ignore::Ignore::read(ctx.root());
     let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
-    if !all { return Err("Workspace exceeds validation manifest file limit".to_owned()); }
+    if !all { return Err(format!("Workspace exceeds validation manifest file limit ({} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)", ctx.config().max_list_entries, ctx.root().display())); }
     let mut entries = BTreeMap::new();
+    let mut verified_dirs = std::collections::HashSet::new();
+    verified_dirs.insert(ctx.root().to_path_buf());
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
-        if path.canonicalize().map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
+        if !super::tools::permitted(rel) {
             return Err("Workspace snapshot path changed or is unavailable".to_owned());
         }
-        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
-        if !meta.is_file() { return Err("Workspace snapshot requires regular files".to_owned()); }
+        if let Some(parent) = path.parent() {
+            if !verified_dirs.contains(parent) {
+                if crate::workspace::canonicalize_clean(parent).map_err(|e| e.to_string())? != parent {
+                    return Err("Workspace snapshot path changed or is unavailable".to_owned());
+                }
+                verified_dirs.insert(parent.to_path_buf());
+            }
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.file_type().is_file() {
+            return Err("Workspace snapshot requires regular files".to_owned());
+        }
         let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
         let hash = if let Some(copy) = copy {
-            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
             let dest = copy.join(&name);
-            fs::create_dir_all(dest.parent().ok_or("Missing snapshot parent")?).map_err(|e| e.to_string())?;
-            atomic_write_durable(&dest, &bytes)?;
-            fs::set_permissions(dest, meta.permissions()).map_err(|e| e.to_string())?;
-            if retain { journal.put(&bytes)? } else { revision(&bytes) }
+            if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+                copy_large_file_durable(&path, &dest, meta.permissions())?;
+                metadata_revision(&name, &meta)
+            } else {
+                let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                fs::create_dir_all(dest.parent().ok_or("Missing snapshot parent")?).map_err(|e| e.to_string())?;
+                atomic_write_durable(&dest, &bytes)?;
+                fs::set_permissions(dest, meta.permissions()).map_err(|e| e.to_string())?;
+                if retain { journal.put(&bytes)? } else { revision(&bytes) }
+            }
         } else {
-            journal.hash_cached_file(&path, &meta, retain)?
+            manifest_file_revision(&name, &path, &meta, journal, retain)?
         };
         entries.insert(name, hash);
     }
@@ -200,23 +260,24 @@ pub(super) struct ExecutedValidation {
 
 pub(super) fn run_check_in_dir(dir: &Path, config: &Validation) -> Result<(bool, Option<i32>, bool, String), String> {
     let env = env_pairs(&config.env);
-    let outcome = super::runner::run(&super::runner::RunSpec {
+    let outcome = super::runner::run(&mut super::runner::RunSpec {
         launch: super::runner::Launch::Direct { program: &config.program, args: &config.args },
         cwd: dir,
-        timeout: Duration::from_secs(config.timeout_seconds.unwrap_or(120)),
+        timeout: Duration::from_secs(config.timeout_seconds.unwrap_or(180)),
         poll_interval: Duration::from_millis(40),
         stdin: None,
-        stream_limit: 64 * 1024,
+        stream_limit: 512 * 1024,
         env_overrides: &env,
+        cancel: None,
+        on_progress: None,
     })?;
-    let mut out = outcome.stdout;
-    out.extend_from_slice(&outcome.stderr);
-    let mut text = String::from_utf8_lossy(&out).into_owned();
+    let mut text = output::merge_clean_streams(&outcome.stdout, &outcome.stderr, false);
     if let Some(error) = outcome.launch_error {
         if !text.is_empty() { text.push('\n'); }
         text.push_str(&error);
     }
-    let (preview, _) = truncate_head_tail_utf8(&text, 2048, 512);
+    let family = output::detect_tool_from_program(&config.program, &config.args);
+    let (preview, _) = output::build_preview(&text, outcome.exit_code, outcome.timed_out, family);
     Ok((outcome.exit_code == Some(0), outcome.exit_code, outcome.timed_out, preview))
 }
 
@@ -231,17 +292,29 @@ fn snapshot_dir_name(check: &str) -> String {
 fn snapshot_manifest(ctx: &WorkspaceContext, journal: &Journal) -> Result<BTreeMap<String, String>, String> {
     let ignore = super::ignore::Ignore::read(ctx.root());
     let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
-    if !all { return Err("Workspace exceeds validation manifest file limit".to_owned()); }
+    if !all { return Err(format!("Workspace exceeds validation manifest file limit ({} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)", ctx.config().max_list_entries, ctx.root().display())); }
     let mut entries = BTreeMap::new();
+    let mut verified_dirs = std::collections::HashSet::new();
+    verified_dirs.insert(ctx.root().to_path_buf());
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
-        if path.canonicalize().map_err(|e| e.to_string())? != path || !super::tools::permitted(rel) {
+        if !super::tools::permitted(rel) {
             return Err("Workspace snapshot path changed or is unavailable".to_owned());
         }
-        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
-        if !meta.is_file() { return Err("Workspace snapshot requires regular files".to_owned()); }
+        if let Some(parent) = path.parent() {
+            if !verified_dirs.contains(parent) {
+                if crate::workspace::canonicalize_clean(parent).map_err(|e| e.to_string())? != parent {
+                    return Err("Workspace snapshot path changed or is unavailable".to_owned());
+                }
+                verified_dirs.insert(parent.to_path_buf());
+            }
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.file_type().is_file() {
+            return Err("Workspace snapshot requires regular files".to_owned());
+        }
         let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
-        entries.insert(name, journal.hash_cached_file(&path, &meta, true)?);
+        entries.insert(name.clone(), manifest_file_revision(&name, &path, &meta, journal, true)?);
     }
     Ok(entries)
 }
@@ -270,7 +343,7 @@ fn snapshot_file_is_intact(dest: &Path, prev: &SnapshotFile) -> bool {
         None => true,
         Some(stamp) => now_ns().saturating_sub(stamp) < RACY_WINDOW_NS,
     };
-    if !recent {
+    if !recent || meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
         return true;
     }
     fs::read(dest).map(|bytes| revision(&bytes) == prev.hash).unwrap_or(false)
@@ -289,7 +362,7 @@ fn write_snapshot_record(record: &Path, entries: &BTreeMap<String, SnapshotFile>
     use std::io::Write;
     temp.write_all(&serde_json::to_vec(entries).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    temp.persist(record).map_err(|e| e.error.to_string())?;
+    persist_temp_file(temp, record, false).map_err(|e| e.error.to_string())?;
     Ok(())
 }
 
@@ -305,7 +378,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for name in previous.keys().filter(|name| !entries.contains_key(*name)) {
         let path = dir.join(name);
-        if path.is_file() { fs::remove_file(&path).map_err(|e| e.to_string())?; }
+        if path.is_file() { remove_file_retry(&path).map_err(|e| e.to_string())?; }
     }
     // A previous check may have left files behind: build caches are allowed only
     // under ignored paths, anything else must not leak into the next run.
@@ -315,7 +388,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
     for path in existing {
         let rel = path.strip_prefix(dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
         if entries.contains_key(&rel) { continue; }
-        fs::remove_file(&path).map_err(|e| e.to_string())?;
+        remove_file_retry(&path).map_err(|e| e.to_string())?;
     }
     let mut written = BTreeMap::new();
     for (name, hash) in &entries {
@@ -325,9 +398,15 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
             _ => false,
         };
         if !intact {
-            let bytes = journal.get(hash)?;
-            if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-            atomic_write_durable(&dest, &bytes)?;
+            let src = ctx.root().join(name);
+            let src_meta = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+            if src_meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+                copy_large_file_durable(&src, &dest, src_meta.permissions())?;
+            } else {
+                let bytes = journal.get(hash)?;
+                if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+                atomic_write_durable(&dest, &bytes)?;
+            }
         }
         let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
         written.insert(name.clone(), SnapshotFile { hash: hash.clone(), len: meta.len(), modified: modified_ns(&dest) });
@@ -357,6 +436,10 @@ pub(super) fn prepare_detached(
     let record = state.join(format!("check-{}.json", snapshot_dir_name(check)));
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(state.join(format!("check-{}.lock", snapshot_dir_name(check)))).map_err(|e| e.to_string())?;
+    // Deliberately a bare `try_lock`, unlike every other lock in this layer:
+    // "busy" is not an error here but a routing decision. A second concurrent
+    // run of the same check falls back to a private temp copy of the workspace
+    // instead of queuing, so the two checks do not serialize.
     let (snapshot, _temporary, before) = match lock.try_lock() {
         Ok(()) => { let before = sync_snapshot(ctx, journal, &folder, &record)?; (folder, None, before) }
         Err(_) => {
@@ -386,19 +469,21 @@ pub(super) fn execute_prepared(prep: PreparedValidation) -> Result<ExecutedValid
         let _ = fs::remove_dir_all(&path);
     }
     let env = env_pairs(&prep.config.env);
-    let outcome = super::runner::run(&super::runner::RunSpec {
+    let outcome = super::runner::run(&mut super::runner::RunSpec {
         launch: super::runner::Launch::Direct { program: &prep.config.program, args: &prep.config.args },
         cwd: &prep.snapshot,
-        timeout: Duration::from_secs(prep.config.timeout_seconds.unwrap_or(120)),
+        timeout: Duration::from_secs(prep.config.timeout_seconds.unwrap_or(180)),
         poll_interval: Duration::from_millis(40),
         stdin: None,
         stream_limit: 8 * 1024 * 1024,
         env_overrides: &env,
+        cancel: None,
+        on_progress: None,
     })?;
     let input_revisions_after = prep.config.input_revisions();
     let mut artifact_files = BTreeMap::new();
     for rel in &prep.config.artifacts {
-        if let Ok(path) = prep.snapshot.join(rel).canonicalize() {
+        if let Ok(path) = crate::workspace::canonicalize_clean(&prep.snapshot.join(rel)) {
             if path.starts_with(&prep.snapshot) && path.is_file() {
                 artifact_files.insert(rel.clone(), fs::read(path).map_err(|e| e.to_string())?);
             }
@@ -421,22 +506,20 @@ pub(super) fn finalize_executed(ctx: &WorkspaceContext, journal: &mut Journal, r
         journal.append(run, "validation_intent", intent)?;
     }
     let input_revisions_stable = matches!(&input_revisions_after, Ok(after) if *after == input_revisions);
-    let mut bytes = Vec::with_capacity(stdout_bytes.len() + stderr_bytes.len());
-    bytes.extend_from_slice(&stdout_bytes);
-    bytes.extend_from_slice(&stderr_bytes);
     let mut streams = BTreeMap::new();
     streams.insert("stdout", journal.put(&stdout_bytes)?);
     streams.insert("stderr", journal.put(&stderr_bytes)?);
 
-    let output = String::from_utf8_lossy(&bytes);
-    let report = journal.artifact(run, json!({"kind": "validation", "check": check, "workspace_revision": before, "operation": operation}), output.as_bytes())?;
+    let cleaned = output::merge_clean_streams(&stdout_bytes, &stderr_bytes, false);
+    let report = journal.artifact(run, json!({"kind": "validation", "check": check, "workspace_revision": before, "operation": operation}), cleaned.as_bytes())?;
     let after = workspace_version(ctx, journal)?;
     let mut artifacts = BTreeMap::new();
     for (rel, data) in artifact_files {
         artifacts.insert(rel, journal.put(&data)?);
     }
 
-    let (preview, preview_clipped) = truncate_head_tail_utf8(&output, 2048, 512);
+    let family = output::detect_tool_from_program(&config.program, &config.args);
+    let (preview, preview_clipped) = output::build_preview(&cleaned, status, timed_out, family);
     let mut result = json!({
         "status": "ok", "check": check, "operation": operation, "passed": status == Some(0) && input_revisions_stable,
         "exit_code": status, "timed_out": timed_out, "launch_error": launch_error,

@@ -1,4 +1,4 @@
-use super::journal::{revision, sync_dir, Artifact, Journal};
+use super::journal::{persist_temp_file, remove_file_retry, revision, sync_dir, Artifact, Journal};
 use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_HIT_TEXT_BYTES, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -25,6 +25,10 @@ struct ReadArgs {
     result_ref: Option<String>,
     pattern: Option<String>,
     regex: Option<bool>,
+    ignore_case: Option<bool>,
+    context_lines: Option<usize>,
+    glob: Option<String>,
+    force: Option<bool>,
     start_line: Option<usize>,
     end_line: Option<usize>,
     line_count: Option<usize>,
@@ -96,10 +100,10 @@ pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePa
     }
     let candidate = ctx.root().join(requested);
     let canonical = match fs::symlink_metadata(&candidate) {
-        Ok(_) => candidate.canonicalize(),
+        Ok(_) => crate::workspace::canonicalize_clean(&candidate),
         Err(err) if mode != ResolvePath::Existing && err.kind() == io::ErrorKind::NotFound => {
             let parent = candidate.parent().ok_or_else(|| rejected("INVALID_PATH", "Missing parent"))?;
-            let resolved = if mode == ResolvePath::MissingParents { resolve_missing_parent(parent) } else { parent.canonicalize() };
+            let resolved = if mode == ResolvePath::MissingParents { resolve_missing_parent(parent) } else { crate::workspace::canonicalize_clean(parent) };
             resolved.map(|p| p.join(candidate.file_name().unwrap_or_default()))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -120,7 +124,7 @@ fn resolve_missing_parent(mut parent: &Path) -> io::Result<PathBuf> {
     loop {
         match fs::symlink_metadata(parent) {
             Ok(_) => {
-                let mut dir = parent.canonicalize()?;
+                let mut dir = crate::workspace::canonicalize_clean(parent)?;
                 if !fs::metadata(&dir)?.is_dir() { return Err(io::ErrorKind::NotADirectory.into()); }
                 dir.extend(missing.into_iter().rev());
                 return Ok(dir);
@@ -135,7 +139,7 @@ fn resolve_missing_parent(mut parent: &Path) -> io::Result<PathBuf> {
 }
 
 fn verify_parent(path: &Path) -> Result<(), Value> {
-    let canonical = path.canonicalize().map_err(|e| rejected("PATH_UNAVAILABLE", &e.to_string()))?;
+    let canonical = crate::workspace::canonicalize_clean(path).map_err(|e| rejected("PATH_UNAVAILABLE", &e.to_string()))?;
     if canonical != path { return Err(rejected("PATH_CHANGED", "A parent directory resolved to a different location.")); }
     if !canonical.is_dir() { return Err(rejected("PATH_UNAVAILABLE", "Expected a parent directory.")); }
     Ok(())
@@ -158,8 +162,12 @@ fn create_parents(ctx: &WorkspaceContext, parent: &Path) -> Result<(), Value> {
 }
 
 pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ignore) -> Result<(Vec<PathBuf>, bool), String> {
-    if root.is_file() { return Ok((vec![root.to_path_buf()], true)); }
-    let (mut files, mut pending) = (Vec::new(), vec![root.to_path_buf()]);
+    walk_in(root, root, limit, ignore)
+}
+
+fn walk_in(base: &Path, start: &Path, limit: usize, ignore: &super::ignore::Ignore) -> Result<(Vec<PathBuf>, bool), String> {
+    if start.is_file() { return Ok((vec![start.to_path_buf()], true)); }
+    let (mut files, mut pending) = (Vec::new(), vec![start.to_path_buf()]);
     while let Some(dir) = pending.pop() {
         let mut children = fs::read_dir(dir).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         children.sort_by_key(|e| e.file_name());
@@ -167,7 +175,7 @@ pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ig
             let name = entry.file_name().to_string_lossy().into_owned();
             if walk_ignored(&name) { continue; }
             let path = entry.path();
-            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            let rel = path.strip_prefix(base).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
             let kind = entry.file_type().map_err(|e| e.to_string())?;
             if kind.is_dir() {
                 if ignore.ignored(&rel, true) { continue; }
@@ -183,27 +191,21 @@ pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ig
     Ok((files, true))
 }
 
-pub(crate) fn walk(root: &Path, limit: usize) -> Result<(Vec<PathBuf>, bool), String> {
-    if root.is_file() { return Ok((vec![root.to_path_buf()], true)); }
-    let (mut files, mut pending) = (Vec::new(), vec![root.to_path_buf()]);
-    while let Some(dir) = pending.pop() {
-        let mut children = fs::read_dir(dir).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-        children.sort_by_key(|e| e.file_name());
-        for entry in children {
-            if walk_ignored(&entry.file_name().to_string_lossy()) { continue; }
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            if kind.is_dir() { pending.push(entry.path()); }
-            else if kind.is_file() {
-                if files.len() >= limit { return Ok((files, false)); }
-                files.push(entry.path());
-            }
-        }
+fn glob_filter_matches(pattern: &str, rel: &str) -> bool {
+    let target = if pattern.contains('/') { rel } else { rel.rsplit('/').next().unwrap_or(rel) };
+    let (pat, txt): (Vec<char>, Vec<char>) = (pattern.chars().collect(), target.chars().collect());
+    let (mut p, mut t, mut star, mut mt) = (0usize, 0usize, None, 0usize);
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) { p += 1; t += 1; }
+        else if p < pat.len() && pat[p] == '*' { star = Some(p); mt = t; p += 1; }
+        else if let Some(s) = star { p = s + 1; mt += 1; t = mt; }
+        else { return false; }
     }
-    files.sort();
-    Ok((files, true))
+    while p < pat.len() && pat[p] == '*' { p += 1; }
+    p == pat.len()
 }
 
-pub(super) fn file_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Value> {
+fn file_bytes_raw(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Value> {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -213,10 +215,47 @@ pub(super) fn file_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, V
         return Err(rejected("FILE_LIMIT", "Expected a regular file within the workspace file size limit."));
     }
     let bytes = fs::read(path).map_err(|err| rejected("READ_ERROR", &err.to_string()))?;
+    Ok(Some(bytes))
+}
+
+pub(super) fn file_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Value> {
+    let bytes = match file_bytes_raw(path, limit)? { Some(bytes) => bytes, None => return Ok(None) };
     if bytes.len() > limit || std::str::from_utf8(&bytes).is_err() {
         return Err(rejected("UNSUPPORTED_CONTENT", "Expected a UTF-8 file within the workspace file size limit."));
     }
     Ok(Some(bytes))
+}
+
+/// Read text even when it is not valid UTF-8; invalid sequences become U+FFFD.
+pub(super) fn file_text_lossy(path: &Path, limit: usize) -> Result<Option<(Vec<u8>, usize)>, Value> {
+    let Some(bytes) = file_bytes_raw(path, limit)? else { return Ok(None) };
+    let (text, replacements) = match String::from_utf8(bytes) {
+        Ok(text) => (text, 0),
+        Err(err) => {
+            let text = String::from_utf8_lossy(err.as_bytes()).into_owned();
+            let replacements = text.matches('\u{FFFD}').count();
+            (text, replacements)
+        }
+    };
+    Ok(Some((text.into_bytes(), replacements)))
+}
+
+/// Relative paths and absolute paths inside the workspace stay workspace-scoped;
+/// absolute paths outside the workspace are read-only external documents.
+pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf, String, bool), Value> {
+    if !Path::new(path).is_absolute() {
+        let (file, label) = workspace_path(ctx, path, ResolvePath::Existing)?;
+        return Ok((file, label, false));
+    }
+    let canonical = crate::workspace::canonicalize_clean(Path::new(path))
+        .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?;
+    if let Ok(rel) = canonical.strip_prefix(ctx.root()) {
+        let rel_str = if rel.as_os_str().is_empty() { ".".to_owned() } else { rel.to_string_lossy().replace('\\', "/") };
+        let (file, label) = workspace_path(ctx, &rel_str, ResolvePath::Existing)?;
+        return Ok((file, label, false));
+    }
+    if !canonical.is_file() { return Err(rejected("INVALID_PATH", "External reads require a regular file.")); }
+    Ok((canonical, path.to_owned(), true))
 }
 
 fn source(path: &str) -> Value { json!({"kind": "workspace", "path": path}) }
@@ -232,6 +271,34 @@ pub(super) fn workspace_revision(ctx: &WorkspaceContext, path: &str) -> Option<V
         Err(_) => return None,
     };
     file_bytes(&file, ctx.config().max_file_bytes).ok().map(|b| json!(b.as_deref().map(revision)))
+}
+
+/// Paths whose content differs between two stored workspace manifests.
+///
+/// Returns every path; callers decide how much to show so an overflow can be
+/// reported rather than silently cut.
+pub(super) fn changed_paths(journal: &Journal, before: &str, after: &str) -> Vec<String> {
+    if before == after {
+        return Vec::new();
+    }
+    let load = |hash: &str| {
+        journal
+            .get(hash)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+    };
+    let (Some(before_map), Some(after_map)) = (load(before), load(after)) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = before_map
+        .keys()
+        .chain(after_map.keys())
+        .filter(|path| before_map.get(*path) != after_map.get(*path))
+        .cloned()
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
 }
 
 fn detect_eol(text: &str) -> &'static str {
@@ -272,6 +339,7 @@ fn is_outline_line(ext: &str, line: &str) -> bool {
     match ext {
         "rs" => {
             if indent > 4 { return false; }
+            if indent == 0 && trimmed.starts_with("#[cfg(test)]") { return true; }
             let rest = strip_rust_vis(trimmed);
             let is_fn = rest.starts_with("fn ")
                 || rest.starts_with("async fn ")
@@ -356,7 +424,30 @@ fn extract_outline(path: &str, text: &str, after_line: usize, max_entries: usize
     out
 }
 
-fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs) -> Reply {
+fn prior_identical_read(journal: &Journal, path: &str, rev: &str, start: usize, stop: usize) -> Option<String> {
+    let covers = |r: &Value| {
+        matches!(r.as_array().map(|a| a.as_slice()), Some([a, b]) if a.as_u64().is_some_and(|s| s <= start as u64) && b.as_u64().is_some_and(|e| e >= stop as u64))
+    };
+    for event in journal.events.iter().rev() {
+        if event.kind == "handoff" { break; }
+        if event.kind != "tool_result" || event.data["name"] != "read" || event.data["status"] != "ok" { continue; }
+        if event.data["live_observation"] == true
+            && event.data["source"]["path"] == path
+            && event.data["revision"] == rev
+            && covers(&event.data["read_range"])
+        {
+            return event.data["result_ref"].as_str().map(str::to_owned);
+        }
+        if let Some(obs) = event.data["live_observations"].as_array() {
+            if let Some(hit) = obs.iter().find(|x| x["path"] == path && x["revision"] == rev && covers(&x["read_range"])) {
+                return hit["result_ref"].as_str().map(str::to_owned);
+            }
+        }
+    }
+    None
+}
+
+fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs, journal: &Journal) -> Reply {
     let text = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
     let lines = line_offsets(text);
     let count = lines.len() - 1;
@@ -382,19 +473,43 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs) -> Reply {
         return Ok(error);
     };
     let (eol, trailing_newline) = (detect_eol(text), text.ends_with('\n'));
+    let has_explicit_range = args.start_line.is_some()
+        || args.end_line.is_some()
+        || args.line_count.is_some()
+        || args.start_byte.is_some()
+        || args.end_byte.is_some();
     let is_full_workspace_read = artifact.source["kind"] == "workspace"
         && start == 0
-        && args.start_line.is_none()
-        && args.end_line.is_none()
-        && args.line_count.is_none()
-        && args.start_byte.is_none()
-        && args.end_byte.is_none();
+        && !has_explicit_range;
     let outline_path = is_full_workspace_read
         .then(|| artifact.source["path"].as_str())
         .flatten();
-    let mut content = truncate_utf8_bytes(&text[start..end], 6144).0;
+    let page_limit = if is_full_workspace_read { 16_384 } else { 49_152 };
+    let mut content = truncate_utf8_bytes(&text[start..end], page_limit).0;
     if start + content.len() < end && outline_path.is_some() {
-        content = truncate_utf8_bytes(&text[start..end], 5120).0;
+        content = truncate_utf8_bytes(&text[start..end], 14_336).0;
+    }
+    let stop_preview = start + content.len();
+    if artifact.source["kind"] == "workspace"
+        && args.result_ref.is_none()
+        && args.force != Some(true)
+        && content.len() >= 1024
+    {
+        if let Some(path) = artifact.source["path"].as_str() {
+            if let Some(prev_ref) = prior_identical_read(journal, path, &artifact.revision, start, stop_preview) {
+                let start_l = line_location(&lines, start);
+                let end_l = line_location(&lines, stop_preview.saturating_sub(1).max(start));
+                let short_rev = &artifact.revision[..artifact.revision.len().min(12)];
+                return Ok(json!({
+                    "status": "ok", "delivery": "inline", "deduped": true,
+                    "source": artifact.source, "result_ref": prev_ref, "revision": artifact.revision,
+                    "total_bytes": text.len(), "total_lines": count, "eol": eol, "trailing_newline": trailing_newline,
+                    "range": {"byte_start": start, "byte_end": stop_preview, "start_line": start_l, "end_line": end_l},
+                    "coverage": {"requested_bytes": end - start, "returned_bytes": 0, "complete": stop_preview == end},
+                    "content": format!("Unchanged since {prev_ref} ({path:?}, lines {start_l}-{end_l}/{count}, rev {short_rev}; already in context above). Pass force=true to re-read verbatim.")
+                }));
+            }
+        }
     }
     loop {
         let stop = start + content.len();
@@ -413,7 +528,7 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs) -> Reply {
         if stop < end {
             result["next"] = json!({"result_ref": artifact.result_ref, "start_byte": stop, "end_byte": end});
             if let Some(path) = outline_path {
-                let outline = extract_outline(path, text, end_line, 32, 1024);
+                let outline = extract_outline(path, text, end_line, 128, 4096);
                 if !outline.is_empty() {
                     result["outline"] = json!(outline);
                 }
@@ -425,28 +540,95 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs) -> Reply {
     }
 }
 
+fn format_directory_listing(ctx: &WorkspaceContext, dir: &Path, entries: &[PathBuf]) -> String {
+    const COMPACT_MIN_FILES: usize = 60;
+    const SUBTREE_EXPAND_MAX: usize = 25;
+    const DIRECT_PREVIEW: usize = 10;
+    if entries.is_empty() {
+        return "(empty directory)\n".to_owned();
+    }
+    if entries.len() <= COMPACT_MIN_FILES {
+        let mut out = entries.iter().map(|p| ctx.relative_display(p)).collect::<Vec<_>>().join("\n");
+        out.push('\n');
+        return out;
+    }
+    let dir_prefix = ctx.relative_display(dir);
+    let join_prefix = |sub: &str| {
+        if dir_prefix == "." { sub.to_owned() } else { format!("{dir_prefix}/{sub}") }
+    };
+    let mut direct: Vec<String> = Vec::new();
+    let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for p in entries {
+        let disp = ctx.relative_display(p);
+        let rel = p.strip_prefix(dir).unwrap_or(p).to_string_lossy().replace('\\', "/");
+        match rel.split_once('/') {
+            None => direct.push(disp),
+            Some((top, rest)) => groups.entry(top.to_owned()).or_default().push((rest.to_owned(), disp)),
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let push_slice = |out: &mut Vec<String>, items: &[String], label: &str| {
+        if items.len() <= SUBTREE_EXPAND_MAX {
+            out.extend(items.iter().cloned());
+        } else {
+            out.extend(items.iter().take(DIRECT_PREVIEW).cloned());
+            out.push(format!("{label}/ (+{} more files — use read(path={label:?}) to list all)", items.len() - DIRECT_PREVIEW));
+        }
+    };
+    push_slice(&mut lines, &direct, &dir_prefix);
+    for (top, items) in groups {
+        let top_disp = join_prefix(&top);
+        if items.len() <= SUBTREE_EXPAND_MAX {
+            lines.extend(items.into_iter().map(|(_, disp)| disp));
+            continue;
+        }
+        let mut sub_direct: Vec<String> = Vec::new();
+        let mut sub_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (rest, disp) in items {
+            match rest.split_once('/') {
+                None => sub_direct.push(disp),
+                Some((sub, _)) => sub_groups.entry(sub.to_owned()).or_default().push(disp),
+            }
+        }
+        push_slice(&mut lines, &sub_direct, &top_disp);
+        for (sub, files) in sub_groups {
+            let sub_disp = format!("{top_disp}/{sub}");
+            if files.len() <= SUBTREE_EXPAND_MAX {
+                lines.extend(files);
+            } else {
+                lines.push(format!("{sub_disp}/ ({} files — use read(path={sub_disp:?}) to expand)", files.len()));
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Value) -> Reply {
     let args: ReadArgs = match parse(args) { Ok(v) => v, Err(err) => return Ok(err) };
     if args.pattern.is_some() { return read_search(ctx, journal, run, &args); }
     let mut dir_meta = None;
+    let mut lossy_replacements = None;
     let artifact = match (&args.path, &args.result_ref) {
         (Some(path), None) => {
-            let (file, path) = match workspace_path(ctx, path, ResolvePath::Existing) { Ok(p) => p, Err(e) => return Ok(e) };
+            let (file, path, external) = match read_target(ctx, path) { Ok(p) => p, Err(e) => return Ok(e) };
             if file.is_dir() {
-                let (entries, complete) = walk(&file, ctx.config().max_list_entries)?;
+                let ignore = super::ignore::Ignore::read(ctx.root());
+                let (entries, complete) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
                 dir_meta = Some((entries.len(), complete));
-                let mut listing = entries.iter().map(|p| ctx.relative_display(p)).collect::<Vec<_>>().join("\n");
-                if listing.is_empty() { listing.push_str("(empty directory)"); }
-                listing.push('\n');
+                let mut listing = format_directory_listing(ctx, &file, &entries);
                 if !complete { listing.push_str("... (truncated at file limit)\n"); }
                 journal.artifact(run, json!({"kind": "directory", "path": path}), listing.as_bytes())?
             } else {
-                let bytes = match file_bytes(&file, ctx.config().max_file_bytes) {
-                    Ok(Some(bytes)) => bytes,
+                let (bytes, replacements) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
+                    Ok(Some(read)) => read,
                     Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")),
                     Err(e) => return Ok(e),
                 };
-                file_snapshot(journal, run, &path, &bytes)?
+                if replacements > 0 { lossy_replacements = Some(replacements); }
+                let source = if external { json!({"kind": "external", "path": path}) } else { source(&path) };
+                journal.artifact(run, source, &bytes)?
             }
         }
         (path, Some(reference)) => match journal.resolve(reference) {
@@ -456,43 +638,84 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
         },
         _ => return Ok(rejected("INVALID_ARGUMENT", "Supply either path or result_ref.")),
     };
-    let mut res = read_page(&journal.get(&artifact.revision)?, &artifact, &args)?;
+    let mut res = read_page(&journal.get(&artifact.revision)?, &artifact, &args, journal)?;
     if let Some((n, complete)) = dir_meta {
         res["directory_entries"] = json!(n);
         res["directory_complete"] = json!(complete);
     }
+    if let Some(replacements) = lossy_replacements {
+        res["encoding"] = json!("utf-8-lossy");
+        res["replacement_chars"] = json!(replacements);
+    }
     Ok(res)
 }
 
-const MAX_SEARCH_HITS: usize = 100;
-const MAX_HITS_PER_FILE_IN_DIR: usize = 20;
-const MAX_DISTRIBUTION_FILES: usize = 20;
+const MAX_SEARCH_HITS: usize = 500;
+const MAX_HITS_PER_FILE_IN_DIR: usize = 100;
+const MAX_DISTRIBUTION_FILES: usize = 100;
 
 fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &ReadArgs) -> Reply {
     let pat = args.pattern.as_deref().unwrap_or("");
     if pat.is_empty() { return Ok(rejected("INVALID_ARGUMENT", "pattern must be nonempty.")); }
+    let ignore_case = args.ignore_case == Some(true);
+    let ctx_lines = args.context_lines.unwrap_or(0).min(5);
     let re = if args.regex == Some(true) {
-        Some(match regex::Regex::new(pat) { Ok(r) => r, Err(e) => return Ok(rejected("INVALID_ARGUMENT", &e.to_string())) })
+        Some(match regex::RegexBuilder::new(pat).case_insensitive(ignore_case).build() {
+            Ok(r) => r, Err(e) => return Ok(rejected("INVALID_ARGUMENT", &e.to_string())),
+        })
     } else { None };
-    let matches_line = |line: &str| re.as_ref().map_or_else(|| line.contains(pat), |r| r.is_match(line));
+    let pat_lower = ignore_case.then(|| pat.to_lowercase());
+    let matches_line = |line: &str| match (&re, &pat_lower) {
+        (Some(r), _) => r.is_match(line),
+        (None, Some(low)) => line.to_lowercase().contains(low),
+        (None, None) => line.contains(pat),
+    };
     let (mut total, mut hits) = (0usize, Vec::new());
     let mut file_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut per_file_capped = false;
+    let format_line = |label: &str, sep: char, ln: usize, line: &str| {
+        let (snippet, clipped) = truncate_utf8_bytes(line, MAX_HIT_TEXT_BYTES);
+        if clipped { format!("{label}{sep}{ln}\t{snippet}...") } else { format!("{label}{sep}{ln}\t{snippet}") }
+    };
     let mut scan_text = |label: &str, text: &str, per_file_limit: usize| {
         let mut file_hits = 0usize;
-        for (i, line) in text.lines().enumerate() {
-            if matches_line(line) {
-                total += 1;
-                file_hits += 1;
-                if file_hits <= per_file_limit && hits.len() < MAX_SEARCH_HITS {
-                    let (snippet, clipped) = truncate_utf8_bytes(line, MAX_HIT_TEXT_BYTES);
-                    if clipped {
-                        hits.push(format!("{label}:{}\t{snippet}...", i + 1));
-                    } else {
-                        hits.push(format!("{label}:{}\t{snippet}", i + 1));
+        if ctx_lines == 0 {
+            for (i, line) in text.lines().enumerate() {
+                if matches_line(line) {
+                    total += 1;
+                    file_hits += 1;
+                    if file_hits <= per_file_limit && hits.len() < MAX_SEARCH_HITS {
+                        hits.push(format_line(label, ':', i + 1, line));
+                    } else if file_hits > per_file_limit {
+                        per_file_capped = true;
                     }
-                } else if file_hits > per_file_limit {
-                    per_file_capped = true;
+                }
+            }
+        } else {
+            let lines: Vec<&str> = text.lines().collect();
+            let mut matched = Vec::new();
+            for (i, line) in lines.iter().enumerate() {
+                if matches_line(line) {
+                    total += 1;
+                    file_hits += 1;
+                    if file_hits <= per_file_limit && hits.len() + matched.len() < MAX_SEARCH_HITS {
+                        matched.push(i);
+                    } else if file_hits > per_file_limit {
+                        per_file_capped = true;
+                    }
+                }
+            }
+            let mut last_emitted: Option<usize> = None;
+            let matched_set: HashSet<usize> = matched.iter().copied().collect();
+            for m in matched {
+                let lo = m.saturating_sub(ctx_lines);
+                let hi = (m + ctx_lines).min(lines.len().saturating_sub(1));
+                if last_emitted.is_some_and(|prev| lo > prev + 1) { hits.push("--".to_owned()); }
+                for (idx, line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
+                    if last_emitted.is_some_and(|prev| idx <= prev) { continue; }
+                    let sep = if matched_set.contains(&idx) { ':' } else { '-' };
+                    hits.push(format_line(label, sep, idx + 1, line));
+                    last_emitted = Some(idx);
                 }
             }
         }
@@ -502,21 +725,28 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
     };
     let label = match (&args.path, &args.result_ref) {
         (Some(p), None) => {
-            let (file, rel) = match workspace_path(ctx, p, ResolvePath::Existing) { Ok(v) => v, Err(e) => return Ok(e) };
+            let (file, rel, _) = match read_target(ctx, p) { Ok(v) => v, Err(e) => return Ok(e) };
             if file.is_dir() {
-                let (files, _) = walk(&file, ctx.config().max_list_entries)?;
+                let ignore = super::ignore::Ignore::read(ctx.root());
+                let (files, _) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
+                let glob_pat = args.glob.as_deref().map(str::trim).filter(|g| !g.is_empty());
                 for f in files {
+                    let disp = ctx.relative_display(&f);
+                    if let Some(gp) = glob_pat {
+                        if !glob_filter_matches(gp, &disp) { continue; }
+                    }
                     if let Ok(Some(bytes)) = file_bytes(&f, ctx.config().max_file_bytes) {
                         if let Ok(s) = std::str::from_utf8(&bytes) {
-                            scan_text(&ctx.relative_display(&f), s, MAX_HITS_PER_FILE_IN_DIR);
+                            scan_text(&disp, s, MAX_HITS_PER_FILE_IN_DIR);
                         }
                     }
                 }
             } else {
-                let bytes = match file_bytes(&file, ctx.config().max_file_bytes) {
+                let (bytes, _) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
                     Ok(Some(b)) => b, Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")), Err(e) => return Ok(e),
                 };
-                scan_text(&rel, std::str::from_utf8(&bytes).map_err(|e| e.to_string())?, MAX_SEARCH_HITS);
+                let text = std::str::from_utf8(&bytes).unwrap_or_default();
+                scan_text(&rel, text, MAX_SEARCH_HITS);
             }
             rel
         }
@@ -533,7 +763,17 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
         _ => return Ok(rejected("INVALID_ARGUMENT", "Supply either path or result_ref with pattern.")),
     };
     let mut header = if hits.is_empty() {
-        format!("No matches for {pat:?}.\n")
+        let looks_like_regex = re.is_none()
+            && (pat.contains('|')
+                || pat.contains(".*")
+                || pat.contains(".+")
+                || pat.starts_with('^')
+                || pat.ends_with('$'));
+        if looks_like_regex {
+            format!("No literal matches for {pat:?} (pass regex=true for regex matching).\n")
+        } else {
+            format!("No matches for {pat:?}.\n")
+        }
     } else if total > hits.len() {
         let cap_note = if per_file_capped { format!(", up to {MAX_HITS_PER_FILE_IN_DIR}/file") } else { String::new() };
         format!("{total} matches across {} file(s) (showing {}{cap_note}):\n", file_counts.len(), hits.len())
@@ -562,9 +802,10 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
     };
     let art = journal.artifact(run, json!({"kind": "search", "path": label, "pattern": pat}), body.as_bytes())?;
     let mut res = read_page(body.as_bytes(), &art, &ReadArgs {
-        path: None, result_ref: None, pattern: None, regex: None,
+        path: None, result_ref: None, pattern: None, regex: None, ignore_case: None,
+        context_lines: None, glob: None, force: None,
         start_line: None, end_line: None, line_count: None, start_byte: None, end_byte: None,
-    })?;
+    }, journal)?;
     res["total_matches"] = json!(total);
     res["files_matched"] = json!(file_counts.len());
     Ok(res)
@@ -627,13 +868,10 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
                 }
                 "exec_receipt" => {
                     let ch = match (e.data["before_workspace_revision"].as_str(), e.data["workspace_revision"].as_str()) {
-                        (Some(bh), Some(ah)) if bh != ah => {
-                            let load = |h| journal.get(h).and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).map_err(|err| err.to_string()));
-                            if let (Ok(bm), Ok(am)) = (load(bh), load(ah)) {
-                                let mut p: Vec<&str> = bm.keys().chain(am.keys()).filter(|k| bm.get(*k) != am.get(*k)).map(String::as_str).collect();
-                                p.sort_unstable(); p.dedup(); p.truncate(6);
-                                if p.is_empty() { String::new() } else { format!(" changed={p:?}") }
-                            } else { String::new() }
+                        (Some(bh), Some(ah)) => {
+                            let mut paths = changed_paths(journal, bh, ah);
+                            paths.truncate(6);
+                            if paths.is_empty() { String::new() } else { format!(" changed={paths:?}") }
                         }
                         _ => String::new(),
                     };
@@ -654,7 +892,7 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
         else if filter_path.is_some() { "\nUse read(result_ref=\"...\") to inspect a historical snapshot; cite result_ref (e.g. r5) or event number when reporting a snapshot source.\n" }
         else { "\nUse read(result_ref=\"...\") for snapshots/outputs (cite result_ref or event number as source), or rollback(to_event=..., paths=[...], dry_run=true).\n" });
     let artifact = journal.artifact(run, json!({"kind": "history_index", "path": filter_path}), text.as_bytes())?;
-    read_page(text.as_bytes(), &artifact, &args)
+    read_page(text.as_bytes(), &artifact, &args, journal)
 }
 
 pub(super) fn inspect_artifact_content(artifact: &Artifact, load: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<String, String> {
@@ -672,10 +910,10 @@ fn conflict(journal: &mut Journal, run: usize, path: &str, before: &Option<Strin
         error["revision"] = json!(artifact.revision);
         error["current_revision"] = json!(artifact.revision);
         error["result_ref"] = json!(artifact.result_ref);
-        error["preview"] = json!(truncate_utf8_bytes(content, 512).0);
+        error["preview"] = json!(truncate_utf8_bytes(content, 4096).0);
     } else {
         error["current_revision"] = Value::Null;
-        error["reason"] = json!("The file is absent. Use write if the task calls for creating it.");
+        error["reason"] = json!("The live file is absent. Read the path to confirm before recreating it.");
     }
     Ok(error)
 }
@@ -687,7 +925,7 @@ pub(super) fn add_conflict_diff(journal: &mut Journal, run: usize, result: &mut 
         std::str::from_utf8(&prev).map_err(|e| e.to_string())?,
         std::str::from_utf8(&curr).map_err(|e| e.to_string())?,
     ).to_string();
-    let (preview, clipped) = truncate_utf8_bytes(&diff, 1024);
+    let (preview, clipped) = truncate_utf8_bytes(&diff, 8192);
     let artifact = journal.artifact(run, json!({"kind": "diff", "path": result["path"], "before": before, "after": after}), diff.as_bytes())?;
     result["diff"] = json!(preview);
     if clipped { result["diff_ref"] = json!(artifact.result_ref); }
@@ -1031,30 +1269,124 @@ pub(super) fn resume_changesets(ctx: &WorkspaceContext, journal: &mut Journal) -
 pub(super) fn restore_file(
     ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, path: &str, before: Option<&str>, after: Option<&str>,
 ) -> Reply {
+    let (target, name) = match workspace_path(ctx, path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
+    if name != path { return Ok(rejected("PATH_CHANGED", "The rollback path resolves to another file.")); }
+    let current_hash = match fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.is_file() => return Ok(rejected("FILE_LIMIT", "Expected a regular file to restore.")),
+        Ok(meta) => Some(super::validation::current_manifest_hash(path, &target, &meta)?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Ok(rejected("PATH_UNAVAILABLE", &err.to_string())),
+    };
     if let Some(after) = after {
         if journal.events.iter().any(|e| e.kind == "edit_receipt" && e.data["operation"] == operation) {
-            return Ok(if workspace_revision(ctx, path).as_ref().and_then(Value::as_str) == Some(after) {
+            return Ok(if current_hash.as_deref() == Some(after) {
                 json!({"status": "ok"})
             } else { rejected("REVISION_CONFLICT", "A restored file changed before rollback completed.") });
         }
-        return commit(ctx, journal, run, &Intent {
-            operation: operation.to_owned(), path: path.to_owned(), before: before.map(str::to_owned), after: after.to_owned(), tx_id: None
-        }, true);
+        let next = match journal.get(after) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let mut err = rejected(
+                    "SNAPSHOT_BLOB_MISSING",
+                    &format!(
+                        "Baseline content for {path} was not retained in snapshot blobs (exceeds {} MiB limit).",
+                        super::validation::MAX_RETAINED_SNAPSHOT_BYTES / (1024 * 1024)
+                    ),
+                );
+                err["path"] = json!(path);
+                return Ok(err);
+            }
+        };
+        let disposition = if current_hash.as_deref() == Some(after) {
+            "observed_target_on_recovery"
+        } else if current_hash.as_deref() != before {
+            let mut err = rejected("REVISION_CONFLICT", "A file changed before rollback completed.");
+            err["path"] = json!(path);
+            err["expected_revision"] = json!(before);
+            err["current_revision"] = json!(current_hash);
+            return Ok(err);
+        } else {
+            let creating = current_hash.is_none();
+            let parent = target.parent().ok_or("Missing target parent")?;
+            if creating { if let Err(err) = create_parents(ctx, parent) { return Ok(err); } }
+            if let Err(err) = verify_parent(parent) { return Ok(err); }
+            let mut temp = tempfile::Builder::new().prefix(".sourceharness-write-").tempfile_in(parent).map_err(|e| e.to_string())?;
+            temp.write_all(&next).map_err(|e| e.to_string())?;
+            if !creating {
+                temp.as_file().set_permissions(fs::metadata(&target).map_err(|e| e.to_string())?.permissions()).map_err(|e| e.to_string())?;
+            }
+            temp.as_file().sync_all().map_err(|e| e.to_string())?;
+            if let Err(err) = verify_parent(parent) { return Ok(err); }
+            let latest = match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_file() => Some(super::validation::current_manifest_hash(path, &target, &meta)?),
+                Ok(_) => return Ok(rejected("FILE_LIMIT", "Expected a regular file to restore.")),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Ok(rejected("PATH_UNAVAILABLE", &err.to_string())),
+            };
+            if latest.as_deref() != before {
+                let mut err = rejected("REVISION_CONFLICT", "A file changed before rollback completed.");
+                err["path"] = json!(path);
+                err["expected_revision"] = json!(before);
+                err["current_revision"] = json!(latest);
+                return Ok(err);
+            }
+            let persisted = persist_temp_file(temp, &target, creating);
+            if let Err(err) = persisted {
+                if err.error.kind() == io::ErrorKind::AlreadyExists {
+                    let mut err = rejected("REVISION_CONFLICT", "A file appeared before rollback completed.");
+                    err["path"] = json!(path);
+                    return Ok(err);
+                }
+                return Ok(rejected("WRITE_ERROR", &err.error.to_string()));
+            }
+            let _ = sync_dir(parent);
+            let observed = fs::symlink_metadata(&target)
+                .map_err(|e| e.to_string())
+                .and_then(|meta| super::validation::current_manifest_hash(path, &target, &meta))?;
+            if observed != after {
+                let mut err = rejected("REVISION_CONFLICT", "A restored file changed immediately after rollback write.");
+                err["path"] = json!(path);
+                err["expected_revision"] = json!(after);
+                err["current_revision"] = json!(observed);
+                return Ok(err);
+            }
+            "committed"
+        };
+        let original = before.and_then(|h| journal.get(h).ok()).unwrap_or_default();
+        let mut receipt = match (std::str::from_utf8(&original), std::str::from_utf8(&next)) {
+            (Ok(orig_str), Ok(next_str)) => {
+                let dropped_trailing_newline = original.ends_with(b"\n") && !next.is_empty() && !next.ends_with(b"\n");
+                let delta = diffy::create_patch(orig_str, next_str).to_string();
+                let (preview, clipped) = truncate_utf8_bytes(&delta, 1024);
+                let diff = journal.artifact(run, json!({"kind":"diff","path":path,"before":before,"after":after}), delta.as_bytes())?;
+                let mut rec = json!({
+                    "status": "ok", "outcome": disposition, "operation": operation, "source": source(path),
+                    "before_revision": before, "revision": after, "bytes": next.len(),
+                    "lines": line_offsets(next_str).len().saturating_sub(1), "eol": detect_eol(next_str),
+                    "trailing_newline": next_str.ends_with('\n'), "diff": preview, "diff_complete": !clipped
+                });
+                if dropped_trailing_newline { rec["dropped_trailing_newline"] = json!(true); }
+                if clipped { rec["diff_ref"] = json!(diff.result_ref); }
+                rec
+            }
+            _ => json!({
+                "status": "ok", "outcome": disposition, "operation": operation, "source": source(path),
+                "before_revision": before, "revision": after, "bytes": next.len(),
+                "binary": true, "diff": "(binary change)\n", "diff_complete": true
+            }),
+        };
+        receipt["rollback"] = json!(true);
+        journal.append(run, "edit_receipt", receipt.clone())?;
+        return Ok(receipt);
     }
-    let (target, name) = match workspace_path(ctx, path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
-    if name != path { return Ok(rejected("PATH_CHANGED", "The rollback path resolves to another file.")); }
-    match fs::symlink_metadata(&target) {
-        Ok(meta) if !meta.is_file() => return Ok(rejected("FILE_LIMIT", "Expected a regular file to remove.")),
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(json!({"status": "ok"})),
-        Err(err) => return Ok(rejected("PATH_UNAVAILABLE", &err.to_string())),
+    if current_hash.is_none() {
+        return Ok(json!({"status": "ok"}));
     }
-    let bytes = fs::read(&target).map_err(|e| e.to_string())?;
-    if before.is_some_and(|expected| revision(&bytes) != expected) {
+    if before.is_some_and(|expected| current_hash.as_deref() != Some(expected)) {
         return Ok(rejected("REVISION_CONFLICT", "The created file has changed."));
     }
     if let Err(err) = verify_parent(target.parent().ok_or("Missing rollback parent")?) { return Ok(err); }
-    fs::remove_file(target).map_err(|e| e.to_string())?;
+    remove_file_retry(&target).map_err(|e| e.to_string())?;
     Ok(json!({"status": "ok"}))
 }
 
@@ -1098,7 +1430,7 @@ fn commit(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, intent: &In
         if let Err(err) = verify_parent(parent) { return Ok(err); }
         let latest = match file_bytes(&target, ctx.config().max_file_bytes) { Ok(v) => v, Err(e) => return Ok(e) };
         if latest.as_deref().map(revision) != intent.before { return conflict(journal, run, &path, &intent.before, latest.as_deref()); }
-        let persisted = if before.is_some() { temp.persist(&target) } else { temp.persist_noclobber(&target) };
+        let persisted = persist_temp_file(temp, &target, before.is_none());
         if let Err(err) = persisted {
             if err.error.kind() == io::ErrorKind::AlreadyExists {
                 let now = match file_bytes(&target, ctx.config().max_file_bytes) { Ok(v) => v, Err(e) => return Ok(e) };

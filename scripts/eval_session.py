@@ -535,7 +535,7 @@ def main():
         ],
         default="selected",
     )
-    parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "auto/deepseek-v4.1-flash-1017"))
+    parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "openkodo/deepseek-v4.1-flash-1017"))
     parser.add_argument("--effort", default="low")
     args = parser.parse_args()
     if args.repeats < 1 or args.workers < 1:

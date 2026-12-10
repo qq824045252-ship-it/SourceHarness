@@ -7,6 +7,26 @@ use super::journal::Journal;
 use serde_json::{json, Value};
 use std::fs;
 
+/// The bounded wait must not turn "workspace busy" into "workspace free".
+/// A guard that a live session is still holding has to be refused; only a
+/// guard that was just dropped may be waited out.
+#[test]
+fn a_live_session_still_blocks_a_second_open_of_the_same_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let held = Session::open(root.path(), "work", Options::default()).unwrap();
+    let error = Session::open(root.path(), "other", Options::default())
+        .err()
+        .expect("a second session on a held workspace must be refused");
+    assert!(error.starts_with("Workspace already has an open SourceHarness session:"), "{error}");
+    drop(held);
+
+    // Once the first session drops, the same call succeeds without any retry
+    // loop above the API: the lock is released synchronously by the drop.
+    let reopened = Session::open(root.path(), "other", Options::default())
+        .expect("a dropped session must free the workspace immediately");
+    drop(reopened);
+}
+
 #[test]
 fn restores_receipts_by_operation_in_recorded_completion_order() {
     let root = tempfile::tempdir().unwrap();
@@ -49,7 +69,7 @@ fn overlapping_matches_need_unique_context() {
 fn pages_an_oversized_utf8_line_after_the_live_file_changes() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("output.txt");
-    let long = format!("{}\r\n", "字\"".repeat(3400));
+    let long = format!("{}\r\n", "字\"".repeat(36_000));
     fs::write(&path, format!("start\r\n{long}end\r\n")).unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
@@ -60,7 +80,7 @@ fn pages_an_oversized_utf8_line_after_the_live_file_changes() {
     let mut got = String::new();
     for _ in 0..16 {
         assert_eq!(reply["revision"], rev);
-        assert!(json_byte_len(&reply) <= 8192);
+        assert!(json_byte_len(&reply) <= crate::budget::MAX_RESPONSE_BYTES);
         got.push_str(reply["content"].as_str().unwrap());
         if reply["coverage"]["complete"] == true { break; }
         reply = read(&ctx, &mut journal, 1, &reply["next"]).unwrap();
@@ -179,14 +199,15 @@ fn exec_supports_stdin_without_workspace_pollution() {
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
     let cmd = if cfg!(windows) { "findstr \".*\"" } else { "cat" };
-    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "stdin": "alpha\nbeta\n"})).unwrap();
+    let limits = crate::config::RuntimeLimits::default();
+    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "stdin": "alpha\nbeta\n"}), &mut crate::transport::NoopRunObserver, None, &limits).unwrap();
     assert_eq!(res["status"], "ok", "{res}");
     assert!(res["preview"].as_str().unwrap().contains("alpha"), "{res}");
     assert!(res["preview"].as_str().unwrap().contains("beta"), "{res}");
     assert_eq!(res["before_workspace_revision"], res["workspace_revision"]);
 
     let too_big = "x".repeat(super::exec::MAX_STDIN_BYTES + 1);
-    let rej = super::exec::run(&ctx, &mut journal, 1, "1.2.1", &json!({"command": cmd, "stdin": too_big})).unwrap();
+    let rej = super::exec::run(&ctx, &mut journal, 1, "1.2.1", &json!({"command": cmd, "stdin": too_big}), &mut crate::transport::NoopRunObserver, None, &limits).unwrap();
     assert_eq!(rej["code"], "INVALID_ARGUMENT", "{rej}");
 }
 
@@ -197,7 +218,7 @@ fn exec_timeout_kills_descendant_process_tree() {
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
     let cmd = if cfg!(windows) { "cmd /c ping -n 20 127.0.0.1 > nul" } else { "sh -c 'sleep 20'" };
     let started = std::time::Instant::now();
-    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "timeout_seconds": 1})).unwrap();
+    let res = super::exec::run(&ctx, &mut journal, 1, "1.1.1", &json!({"command": cmd, "timeout_seconds": 1}), &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default()).unwrap();
     assert_eq!(res["code"], "EXEC_TIMEOUT", "{res}");
     assert_eq!(res["timed_out"], true, "{res}");
     assert!(started.elapsed().as_secs_f32() < 5.0, "elapsed={:?}", started.elapsed());
@@ -515,7 +536,7 @@ fn head_tail_truncation_preserves_head_and_tail_within_budget_and_utf8() {
 fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
     let root = tempfile::tempdir().unwrap();
     let mut src = String::from("pub fn first_fn() {\n");
-    for i in 0..220 {
+    for i in 0..1200 {
         src.push_str(&format!("    let _x_{i} = {i}; // padding comment to force folding across page boundary\n"));
     }
     src.push_str("}\n\npub(crate) struct HiddenState {\n    pub count: usize,\n}\n\nimpl HiddenState {\n    pub fn tail_helper(&self) -> usize { self.count }\n}\n");
@@ -525,7 +546,7 @@ fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
 
     let full = read(&ctx, &mut journal, 1, &json!({"path": "big.rs"})).unwrap();
     assert_eq!(full["delivery"], "folded");
-    assert!(json_byte_len(&full) <= 8192);
+    assert!(json_byte_len(&full) <= crate::budget::MAX_RESPONSE_BYTES);
     let outline = full["outline"].as_array().expect("expected outline array");
     let joined = outline.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
     assert!(joined.contains("pub(crate) struct HiddenState"), "{joined}");
@@ -533,7 +554,7 @@ fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
     assert!(!joined.contains("pub fn first_fn"), "visible head symbol should not be duplicated: {joined}");
 
     let rendered = compact::present("read", &full, None).as_str().unwrap().to_owned();
-    assert!(rendered.len() <= 8192);
+    assert!(rendered.len() <= crate::budget::MAX_RESPONSE_BYTES);
     assert!(rendered.contains("Outline (remaining symbols):"), "{rendered}");
     assert!(rendered.contains("HiddenState"), "{rendered}");
 
@@ -547,7 +568,7 @@ fn search_truncates_long_lines_and_reports_per_file_distribution_without_starvat
     let root = tempfile::tempdir().unwrap();
     let mut noisy = String::new();
     for i in 0..35 {
-        noisy.push_str(&format!("needle_{i} {}\n", "x".repeat(400)));
+        noisy.push_str(&format!("needle_{i} {}\n", "x".repeat(700)));
     }
     fs::write(root.path().join("a_noisy.txt"), &noisy).unwrap();
     fs::write(root.path().join("z_target.txt"), "needle_important_hit\n").unwrap();
@@ -561,4 +582,769 @@ fn search_truncates_long_lines_and_reports_per_file_distribution_without_starvat
     assert!(content.contains("Files: a_noisy.txt (35), z_target.txt (1)"), "{content}");
     assert!(content.contains("z_target.txt:1\tneedle_important_hit"), "{content}");
     assert!(content.contains("..."), "expected long hit line truncation: {content}");
+}
+
+#[test]
+fn definitions_omit_validate_when_no_checks_are_configured_and_reflect_runtime_limits() {
+    let default_limits = crate::config::RuntimeLimits::default();
+    let without = compact::definitions(false, &default_limits);
+    let names_without: Vec<&str> = without.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names_without.contains(&"validate"), "{names_without:?}");
+    assert!(names_without.contains(&"exec"));
+    assert!(names_without.contains(&"read"));
+
+    let exec_schema = without.iter().find(|t| t["name"] == "exec").unwrap();
+    let timeout_prop = &exec_schema["parameters"]["properties"]["timeout_seconds"];
+    assert_eq!(timeout_prop["default"], default_limits.exec_default_timeout_seconds);
+    assert_eq!(timeout_prop["maximum"], default_limits.exec_max_timeout_seconds);
+
+    let custom_limits = crate::config::RuntimeLimits {
+        exec_default_timeout_seconds: 90,
+        exec_max_timeout_seconds: 45,
+        ..default_limits
+    };
+    let with = compact::definitions(true, &custom_limits);
+    let names_with: Vec<&str> = with.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names_with.contains(&"validate"), "{names_with:?}");
+    let custom_exec = with.iter().find(|t| t["name"] == "exec").unwrap();
+    assert_eq!(custom_exec["parameters"]["properties"]["timeout_seconds"]["maximum"], 45);
+    assert_eq!(custom_exec["parameters"]["properties"]["timeout_seconds"]["default"], 45);
+}
+
+#[test]
+fn exec_search_no_match_is_ok_and_errors_still_fail() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let script_path = {
+        let p = root.path().join("grep.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\nif \"%1\"==\"-c\" (\r\n  echo 0\r\n  exit /b 1\r\n)\r\nif \"%1\"==\"--bad-regex\" (\r\n  echo grep: invalid regex 1>&2\r\n  exit /b 2\r\n)\r\nif \"%1\"==\"--err1\" (\r\n  echo grep: permission denied 1>&2\r\n  exit /b 1\r\n)\r\nexit /b 1\r\n",
+        )
+        .unwrap();
+        "./grep.cmd"
+    };
+    #[cfg(not(windows))]
+    let script_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = root.path().join("grep");
+        fs::write(
+            &p,
+            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then\n  echo 0\n  exit 1\nfi\nif [ \"$1\" = \"--bad-regex\" ]; then\n  echo 'grep: invalid regex' >&2\n  exit 2\nfi\nif [ \"$1\" = \"--err1\" ]; then\n  echo 'grep: permission denied' >&2\n  exit 1\nfi\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        "./grep"
+    };
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/grep")).unwrap();
+    let limits = crate::config::RuntimeLimits::default();
+
+    // Plain no-match: exit 1 with empty stderr -> status ok, clear preview, not loop-guarded.
+    let args_nomatch = json!({"command": format!("{script_path} needle file.txt")});
+    let res_nomatch = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &args_nomatch,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res_nomatch["status"], "ok", "{res_nomatch}");
+    assert_eq!(res_nomatch["exit_code"], 1, "{res_nomatch}");
+    assert!(res_nomatch["code"].is_null(), "{res_nomatch}");
+    assert_eq!(res_nomatch["preview"], "No matches (exit 1).");
+    assert_eq!(compact::present("exec", &res_nomatch, None), "No matches (exit 1).");
+    assert!(!super::guard::compact_candidate("exec", &args_nomatch, &res_nomatch));
+
+    // `grep -c` no-match: preserves stdout ("0") with status ok.
+    let args_count = json!({"command": format!("{script_path} -c needle file.txt")});
+    let res_count = super::exec::run(
+        &ctx, &mut journal, 1, "1.2.1", &args_count,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res_count["status"], "ok", "{res_count}");
+    assert_eq!(res_count["exit_code"], 1, "{res_count}");
+    assert_eq!(res_count["preview"].as_str().unwrap().trim(), "0");
+    assert!(!super::guard::compact_candidate("exec", &args_count, &res_count));
+
+    // Real regex error (exit 2 + stderr): still EXEC_FAILED and loop-guard eligible.
+    let args_bad = json!({"command": format!("{script_path} --bad-regex")});
+    let res_bad = super::exec::run(
+        &ctx, &mut journal, 1, "1.3.1", &args_bad,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res_bad["status"], "error", "{res_bad}");
+    assert_eq!(res_bad["code"], "EXEC_FAILED", "{res_bad}");
+    assert_eq!(res_bad["exit_code"], 2, "{res_bad}");
+    assert!(super::guard::compact_candidate("exec", &args_bad, &res_bad));
+
+    // Exit 1 with non-empty stderr: still EXEC_FAILED.
+    let args_err1 = json!({"command": format!("{script_path} --err1")});
+    let res_err1 = super::exec::run(
+        &ctx, &mut journal, 1, "1.4.1", &args_err1,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res_err1["status"], "error", "{res_err1}");
+    assert_eq!(res_err1["code"], "EXEC_FAILED", "{res_err1}");
+    assert_eq!(res_err1["exit_code"], 1, "{res_err1}");
+}
+
+#[test]
+fn session_instructions_include_static_workspace_root() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "ws-root", Options::default()).unwrap();
+    let first = session.instructions();
+    let second = session.instructions();
+    assert_eq!(first, second);
+    let defs_first = session.tool_definitions();
+    let defs_second = session.tool_definitions();
+    assert_eq!(defs_first, defs_second);
+    let canonical = crate::workspace::canonicalize_clean(root.path()).unwrap();
+    assert!(
+        first.contains(&format!("Workspace root (already cwd): {}.", canonical.display())),
+        "instructions missing workspace root: {first}"
+    );
+    drop(session);
+    let reopened = Session::open(root.path(), "ws-root", Options::default()).unwrap();
+    assert_eq!(reopened.instructions(), first);
+    assert_eq!(reopened.tool_definitions(), defs_first);
+}
+
+#[test]
+fn model_facing_tools_remain_permissive_to_unknown_arguments() {
+    let limits = crate::config::RuntimeLimits::default();
+    let defs = compact::definitions(true, &limits);
+    for def in &defs {
+        assert_eq!(
+            def["parameters"]["additionalProperties"],
+            json!(true),
+            "tool schema must keep additionalProperties=true: {}",
+            def["name"]
+        );
+    }
+    assert_eq!(
+        crate::skills::SkillRegistry::tool_definition()["parameters"]["additionalProperties"],
+        json!(true),
+        "skill tool schema must keep additionalProperties=true"
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("demo.txt"), "hello\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/perm")).unwrap();
+
+    for read_args in [
+        json!({"path": "demo.txt", "_unknown_extra": true}),
+        json!({"path": "demo.txt", "pattern": "hello", "_unknown_extra": 99}),
+        json!({"paths": ["demo.txt"], "_unknown_extra": "ignored"}),
+        json!({"history": true, "_unknown_extra": 1}),
+    ] {
+        let read_res = compact::read(&ctx, &mut journal, 1, &read_args).unwrap();
+        assert_eq!(read_res["status"], "ok", "args={read_args} res={read_res}");
+    }
+
+    let edit_res = compact::modify(
+        &ctx,
+        &mut journal,
+        1,
+        "1.1.1",
+        "edit",
+        &json!({
+            "path": "demo.txt",
+            "changes": [{"old_text": "hello", "new_text": "world", "_extra": 1}],
+            "_unknown_extra": "ignored"
+        }),
+    )
+    .unwrap();
+    assert_eq!(edit_res["status"], "ok", "{edit_res}");
+
+    let write_res = compact::modify(
+        &ctx,
+        &mut journal,
+        1,
+        "1.2.1",
+        "write",
+        &json!({"path": "new.txt", "content": "ok\n", "_unknown_extra": [1, 2]}),
+    )
+    .unwrap();
+    assert_eq!(write_res["status"], "ok", "{write_res}");
+
+    let exec_res = super::exec::run(
+        &ctx,
+        &mut journal,
+        1,
+        "1.3.1",
+        &json!({"command": "echo hi", "_unknown_extra": "ok"}),
+        &mut crate::transport::NoopRunObserver,
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(exec_res["status"], "ok", "{exec_res}");
+
+    let rb_res = super::rollback::run(
+        &ctx,
+        &mut journal,
+        1,
+        "1.4.1",
+        &json!({"dry_run": true, "_unknown_extra": 42}),
+    )
+    .unwrap();
+    assert_ne!(rb_res["code"], "INVALID_ARGUMENT", "{rb_res}");
+
+    let val_res = compact::validate(
+        &ctx,
+        &mut journal,
+        1,
+        "1.5.1",
+        &super::Commands::default(),
+        &json!({"_unknown_extra": "ok"}),
+    )
+    .unwrap();
+    assert_eq!(val_res["code"], "NO_CHECKS", "{val_res}");
+}
+
+#[test]
+fn read_search_hints_regex_when_literal_pattern_looks_like_regex() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("sample.rs"), "fn alpha() {}
+fn beta() {}
+").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/re")).unwrap();
+
+    let res = compact::read(&ctx, &mut journal, 1, &json!({"path": "sample.rs", "pattern": "alpha|beta"})).unwrap();
+    let content = res["content"].as_str().unwrap();
+    assert!(content.contains("pass regex=true"), "{content}");
+
+    let plain = compact::read(&ctx, &mut journal, 1, &json!({"path": "sample.rs", "pattern": "gamma"})).unwrap();
+    let plain_content = plain["content"].as_str().unwrap();
+    assert!(!plain_content.contains("pass regex=true"), "{plain_content}");
+}
+
+#[test]
+fn exec_cancel_flag_aborts_and_records_cancelled_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/cancel")).unwrap();
+    let cmd = if cfg!(windows) { "ping -n 20 127.0.0.1 > nul" } else { "sleep 20" };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trigger = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        trigger.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let res = super::exec::run(
+        &ctx,
+        &mut journal,
+        1,
+        "1.1.1",
+        &json!({"command": cmd, "timeout_seconds": 10}),
+        &mut crate::transport::NoopRunObserver,
+        Some(cancel.as_ref()),
+        &crate::config::RuntimeLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(res["status"], "error", "{res}");
+    assert_eq!(res["code"], "EXEC_CANCELLED", "{res}");
+    assert_eq!(res["timed_out"], false, "{res}");
+}
+
+#[test]
+fn replay_filter_keeps_reasoning_summaries_and_drops_only_empty_items() {
+    let plaintext = json!({
+        "id": "rs_1", "type": "reasoning", "status": "completed",
+        "summary": [{"type": "summary_text", "text": "long chain of thought"}]
+    });
+    let empty_enc = json!({
+        "id": "rs_2", "type": "reasoning", "encrypted_content": "",
+        "summary": []
+    });
+    let encrypted = json!({
+        "id": "rs_3", "type": "reasoning", "encrypted_content": "gAAAAA_opaque_token",
+        "summary": []
+    });
+    let call = json!({"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"});
+    let msg = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]});
+
+    // A gateway that does not return encrypted tokens still gives the model its
+    // prior checkpoint back through the summary; dropping it loses the plan.
+    assert!(super::should_replay_output_item(&plaintext));
+    assert!(!super::should_replay_output_item(&empty_enc));
+    assert!(super::should_replay_output_item(&encrypted));
+    assert!(super::should_replay_output_item(&call));
+    assert!(super::should_replay_output_item(&msg));
+
+    // Verify checkpoint replay keeps summary reasoning while dropping empty items.
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "reason-replay", Options::default()).unwrap();
+    let ws = super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
+    session.journal.append(1, "user", json!({
+        "text": "hello", "profile": {}, "workspace_revision_at_start": ws
+    })).unwrap();
+    let out_blob = session.journal.store_json(&json!([plaintext, encrypted, msg])).unwrap();
+    session.journal.append(1, "model_response", json!({
+        "request": 1, "round": 1, "output": out_blob, "raw_response": out_blob,
+        "response_id": "resp_1", "usage": null, "elapsed_ms": 10, "final_text": "ok"
+    })).unwrap();
+
+    let cp = session.checkpoint().unwrap();
+    assert_eq!(cp.input.len(), 4, "expected user + summary reasoning + encrypted reasoning + message: {:?}", cp.input);
+    assert_eq!(cp.input[1]["id"], "rs_1");
+    assert_eq!(cp.input[2]["id"], "rs_3");
+    assert_eq!(cp.input[3]["type"], "message");
+}
+
+#[test]
+fn read_returns_lossy_text_for_non_utf8_logs_instead_of_failing_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("mixed.log"), [b"ok\n".as_slice(), &[0xff, 0xfe], b"\nafter\n"].concat()).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let result = read(&ctx, &mut journal, 1, &json!({"path": "mixed.log"})).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["encoding"], "utf-8-lossy", "{result}");
+    assert!(result["replacement_chars"].as_u64().unwrap() >= 1);
+    assert!(result["content"].as_str().unwrap().contains("ok"));
+    assert!(result["content"].as_str().unwrap().contains("after"));
+}
+
+#[test]
+fn read_accepts_an_absolute_file_outside_the_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let path = external.path().join("history.log");
+    fs::write(&path, "external evidence\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let result = read(&ctx, &mut journal, 1, &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["source"]["kind"], "external", "{result}");
+    assert!(result["content"].as_str().unwrap().contains("external evidence"));
+}
+
+#[test]
+fn read_only_exec_skips_workspace_snapshots_and_reports_no_change() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "alpha\nbeta\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let result = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &json!({"command": "sed -n 1p a.txt"}),
+        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
+    ).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["read_only"], true, "{result}");
+    assert_eq!(result["before_workspace_revision"], "", "{result}");
+    assert_eq!(result["workspace_revision"], "", "{result}");
+    assert_eq!(result["changed"], json!([]), "{result}");
+}
+
+#[test]
+fn exec_rejects_recursive_scan_of_an_ignored_build_directory() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("out")).unwrap();
+    fs::write(root.path().join("out/big.bin"), "junk").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let result = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &json!({"command": "du -sh out"}),
+        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
+    ).unwrap();
+    assert_eq!(result["code"], "EXEC_IGNORED_DIRECTORY", "{result}");
+    assert_eq!(result["directory"], "out");
+}
+
+#[test]
+fn parallel_scheduler_batches_read_only_execs_without_validation_checks() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let call = |operation: &str, name: &str, args: Value| super::Call {
+        operation: operation.to_owned(), call_id: format!("call-{operation}"),
+        name: name.to_owned(), raw_args: args.to_string(),
+    };
+    let mut pending = std::collections::VecDeque::from(vec![
+        call("1.1.1", "exec", json!({"command": "grep -n fn src/main.rs"})),
+        call("1.1.2", "exec", json!({"command": "sed -n 1,5p README.md"})),
+    ]);
+    assert_eq!(session.parallel_prefix_len(&pending), 2, "two read-only execs must form a batch even with no validate tool");
+    pending.push_back(call("1.1.3", "exec", json!({"command": "cargo test"})));
+    assert_eq!(session.parallel_prefix_len(&pending), 2, "a mutating command ends the parallel prefix");
+}
+
+#[test]
+fn background_job_start_and_poll_roundtrip_through_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let started = session.start_background(1, "1.1.1", &json!({"command": "echo background-ok", "background": true})).unwrap();
+    assert_eq!(started["code"], "JOB_STARTED", "{started}");
+    let id = started["job_id"].as_str().unwrap().to_owned();
+    let result = session.handle_job(1, &json!({"action": "wait", "id": id, "timeout_seconds": 10})).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert!(result["preview"].as_str().unwrap().contains("background-ok"), "{result}");
+    let presented = compact::present("job", &result, None);
+    assert!(presented.as_str().unwrap().contains("background-ok"), "{presented}");
+    assert!(session.jobs.is_empty());
+
+    // Failed finished background job must preserve exit code, preview, and result_ref.
+    let failed_receipt = json!({
+        "status": "error", "code": "EXEC_FAILED", "reason": "Command failed.",
+        "exit_code": 1, "timed_out": false, "preview": "FAIL test_widget",
+        "delivery": "folded", "result_ref": "r9", "total_bytes": 4096, "total_lines": 80,
+    });
+    let presented_fail = compact::present("job", &failed_receipt, None);
+    let fail_text = presented_fail.as_str().unwrap();
+    assert!(fail_text.contains("FAIL test_widget"), "{fail_text}");
+    assert!(fail_text.contains("exit 1"), "{fail_text}");
+    assert!(fail_text.contains("r9"), "{fail_text}");
+
+    let bad_action = session.handle_job(1, &json!({"action": "bogus", "id": "b1"})).unwrap();
+    assert_eq!(bad_action["code"], "INVALID_ARGUMENT", "{bad_action}");
+}
+
+#[test]
+fn finished_background_job_is_idempotent_and_survives_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (id, result_ref) = {
+        let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+        let started = session.start_background(1, "1.1.1", &json!({
+            "command": "echo durable-background-ok", "background": true
+        })).unwrap();
+        let id = started["job_id"].as_str().unwrap().to_owned();
+        let result = session.handle_job(1, &json!({
+            "action": "wait", "id": id, "timeout_seconds": 10
+        })).unwrap();
+        assert_eq!(result["status"], "ok", "{result}");
+        let reference = result["result_ref"].as_str().unwrap().to_owned();
+
+        let again = session.handle_job(1, &json!({"action": "poll", "id": id})).unwrap();
+        assert_eq!(again["code"], "JOB_ALREADY_FINISHED", "{again}");
+        assert_eq!(again["status"], "ok", "{again}");
+        assert_eq!(again["exit_code"], 0, "{again}");
+        assert_eq!(again["result_ref"], reference, "{again}");
+        (id, reference)
+    };
+
+    // The receipt lives in the journal, so a fresh Session must still answer.
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let after_reopen = session.handle_job(1, &json!({"action": "poll", "id": id})).unwrap();
+    assert_eq!(after_reopen["code"], "JOB_ALREADY_FINISHED", "{after_reopen}");
+    assert_eq!(after_reopen["status"], "ok", "{after_reopen}");
+    assert_eq!(after_reopen["result_ref"], result_ref, "{after_reopen}");
+    let presented = compact::present("job", &after_reopen, None);
+    assert!(presented.as_str().unwrap().contains("JOB_ALREADY_FINISHED"), "{presented}");
+}
+
+#[test]
+fn rollback_succeeds_after_read_only_exec_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "before\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/rb-ro")).unwrap();
+    let start_ws = super::validation::save_workspace(&ctx, &journal).unwrap();
+    journal.append(1, "user", json!({"text": "edit then inspect", "workspace_revision_at_start": start_ws})).unwrap();
+
+    let edit = compact::modify(&ctx, &mut journal, 1, "1.1.1", "edit", &json!({
+        "path": "a.txt", "changes": [{"old_text": "before", "new_text": "after"}]
+    })).unwrap();
+    assert_eq!(edit["status"], "ok", "{edit}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "after\n");
+
+    let ro = super::exec::run(
+        &ctx, &mut journal, 1, "1.2.1", &json!({"command": "echo hi"}),
+        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
+    ).unwrap();
+    assert_eq!(ro["read_only"], true, "{ro}");
+    assert_eq!(ro["workspace_revision"], "", "{ro}");
+
+    // Second edit after the read-only exec so `rollback(to_event=...)` must walk
+    // across the empty-revision `exec_receipt` in `reconstruct_manifest_at`.
+    let edit2 = compact::modify(&ctx, &mut journal, 1, "1.2.2", "edit", &json!({
+        "path": "a.txt", "changes": [{"old_text": "after", "new_text": "third"}]
+    })).unwrap();
+    assert_eq!(edit2["status"], "ok", "{edit2}");
+    let edit2_seq = journal.events.iter().rev().find(|e| e.kind == "edit_receipt").unwrap().seq;
+    let rb_to = super::rollback::run(&ctx, &mut journal, 1, "1.2.3", &json!({"to_event": edit2_seq})).unwrap();
+    assert_eq!(rb_to["status"], "ok", "{rb_to}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "after\n");
+
+    let rb = super::rollback::run(&ctx, &mut journal, 1, "1.3.1", &json!({})).unwrap();
+    assert_eq!(rb["status"], "ok", "{rb}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "before\n");
+}
+
+#[test]
+fn read_absolute_path_inside_workspace_stays_workspace_scoped() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("sub")).unwrap();
+    fs::write(root.path().join("sub/file.txt"), "inside\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/abs")).unwrap();
+
+    let abs_file = ctx.root().join("sub/file.txt").display().to_string();
+    let res = compact::read(&ctx, &mut journal, 1, &json!({"path": abs_file})).unwrap();
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["source"]["kind"], "workspace", "{res}");
+    assert_eq!(res["source"]["path"], "sub/file.txt", "{res}");
+
+    let abs_dir = ctx.root().join("sub").display().to_string();
+    let dir_res = compact::read(&ctx, &mut journal, 1, &json!({"path": abs_dir})).unwrap();
+    assert_eq!(dir_res["status"], "ok", "{dir_res}");
+    assert_eq!(dir_res["source"]["kind"], "directory", "{dir_res}");
+}
+
+#[test]
+fn progress_nudge_fires_after_a_read_only_streak_even_after_earlier_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    session.journal.append(1, "user", json!({"text": "Assess this.", "profile": {}})).unwrap();
+    let resp_out = session.journal.store_json(&json!([])).unwrap();
+    session.journal.append(1, "model_response", json!({"request":1,"round":1,"output":resp_out,"raw_response":resp_out,"final_text":null})).unwrap();
+    // Simulate a real edit_receipt (note: edit_receipt carries no "round" field).
+    session.journal.append(1, "edit_receipt", json!({"status":"ok","source":{"path":"a.txt"}})).unwrap();
+    let mut cp = session.checkpoint().unwrap();
+    cp.round = 21;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    assert!(cp.input.last().unwrap()["content"].as_str().unwrap().contains("Progress check"));
+    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
+
+    // Next round immediately after nudge must not re-fire.
+    cp.round = 22;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
+
+    // Immediately after a handoff at round 25, round 26 must NOT spuriously nudge.
+    cp.last_handoff_round = 25;
+    cp.epoch_start_event = session.journal.events.len();
+    cp.round = 26;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
+}
+
+#[test]
+fn unranged_read_folds_with_cfg_test_outline_while_ranged_read_and_batch_respect_tiers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut src = String::from("pub fn core_fn() {\n");
+    for i in 0..320 {
+        src.push_str(&format!("    let _v_{i} = {i}; // padding line to exceed 16 KiB unranged cap\n"));
+    }
+    src.push_str("}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn sample() {}\n}\n");
+    assert!(src.len() > 18_000 && src.len() < 40_000, "size={}", src.len());
+    fs::write(root.path().join("lib.rs"), &src).unwrap();
+    fs::write(root.path().join("b.rs"), &src).unwrap();
+    fs::write(root.path().join("c.rs"), &src).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    // Unranged browse folds at ~14-16 KiB and includes #[cfg(test)] in outline.
+    let browse = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs"})).unwrap();
+    assert_eq!(browse["delivery"], "folded");
+    let outline = browse["outline"].as_array().expect("outline expected");
+    let outline_text = outline.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(outline_text.contains("#[cfg(test)]"), "{outline_text}");
+
+    // Explicit line range read returns the full ~20 KiB inline without folding.
+    let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "line_count": 400})).unwrap();
+    assert_eq!(ranged["delivery"], "inline");
+
+    // Batch read presentation caps combined response to 32 KiB.
+    let batch = compact::read(&ctx, &mut journal, 1, &json!({"paths": ["lib.rs", "b.rs", "c.rs"]})).unwrap();
+    let presented = compact::present("read", &batch, None).as_str().unwrap().to_owned();
+    assert!(presented.len() <= 32_768, "batch len {} exceeded 32 KiB", presented.len());
+}
+
+#[test]
+fn batch_read_journals_delivered_ranges_end_to_end_through_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    for file in 0..4 {
+        let body = (0..500)
+            .map(|line| format!("file{file} line{line:03} payload padding data\n"))
+            .collect::<String>();
+        fs::write(root.path().join(format!("f{file}.txt")), body).unwrap();
+    }
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let call = |operation: &str, args: Value| super::Call {
+        operation: operation.to_owned(), call_id: format!("call-{operation}"),
+        name: "read".to_owned(), raw_args: args.to_string(),
+    };
+    let batch = call("1.1.1", json!({"paths": ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]}));
+    let (output, _) = session.execute(1, 1, &batch, &mut crate::transport::NoopRunObserver).unwrap();
+    assert!(output["output"].as_str().unwrap().contains("f0.txt"), "{output}");
+
+    let observed: Vec<(String, u64)> = session.journal.events.iter()
+        .find(|event| event.kind == "tool_result" && event.data["operation"] == "1.1.1")
+        .and_then(|event| event.data["live_observations"].as_array())
+        .expect("batch read must journal live observations")
+        .iter()
+        .map(|obs| {
+            let path = obs["path"].as_str().unwrap().to_owned();
+            let end = obs["read_range"][1].as_u64().unwrap_or(0);
+            (path, end)
+        })
+        .collect();
+    assert_eq!(observed.len(), 4, "{observed:?}");
+    assert!(observed.iter().all(|(_, end)| *end < 12_000), "journal claimed undelivered bytes: {observed:?}");
+
+    // The end-to-end path must not answer with a dedup pointer for bytes the
+    // first batch never rendered.
+    let tail = call("1.1.2", json!({"path": "f0.txt", "start_byte": 12_000, "end_byte": 14_000}));
+    let (output, _) = session.execute(1, 1, &tail, &mut crate::transport::NoopRunObserver).unwrap();
+    let text = output["output"].as_str().unwrap();
+    assert!(!text.contains("Unchanged since"), "{text}");
+    assert!(text.contains("file0 line"), "{text}");
+}
+
+#[test]
+fn directory_listing_collapses_high_density_subtrees_and_expands_on_direct_read() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("src/session")).unwrap();
+    fs::create_dir_all(root.path().join("docs/evidence/run1")).unwrap();
+    fs::create_dir_all(root.path().join("scripts")).unwrap();
+    for i in 0..8 {
+        fs::write(root.path().join(format!("src/session/m{i}.rs")), "fn f() {}\n").unwrap();
+    }
+    for i in 0..40 {
+        fs::write(root.path().join(format!("docs/evidence/run1/case_{i:02}.json")), "{}\n").unwrap();
+    }
+    for i in 0..30 {
+        fs::write(root.path().join(format!("scripts/tool_{i:02}.py")), "pass\n").unwrap();
+    }
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let top = read(&ctx, &mut journal, 1, &json!({"path": "."})).unwrap();
+    let listing = top["content"].as_str().unwrap();
+    assert!(listing.contains("src/session/m0.rs"), "small code dir must stay expanded: {listing}");
+    assert!(listing.contains("docs/evidence/ (40 files"), "dense subtree must collapse: {listing}");
+    assert!(!listing.contains("case_39.json"), "collapsed subtree files must not flood top listing: {listing}");
+    assert!(listing.contains("scripts/ (+20 more files"), "dense direct dir must summarize overflow: {listing}");
+
+    // Direct read on the collapsed subtree lists all 40 files verbatim (<= 60).
+    let expanded = read(&ctx, &mut journal, 1, &json!({"path": "docs/evidence"})).unwrap();
+    let exp_listing = expanded["content"].as_str().unwrap();
+    assert!(exp_listing.contains("docs/evidence/run1/case_39.json"), "{exp_listing}");
+}
+
+#[test]
+fn unchanged_live_read_in_same_epoch_dedupes_until_edit_or_force_or_handoff() {
+    let root = tempfile::tempdir().unwrap();
+    let body = (0..60).map(|i| format!("let line_{i:02} = \"payload_data_padding_{i:02}\";\n")).collect::<String>();
+    assert!(body.len() > 1500);
+    fs::write(root.path().join("mod.rs"), &body).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let first = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs"})).unwrap();
+    assert_ne!(first["deduped"], true);
+    let rref = first["result_ref"].as_str().unwrap().to_owned();
+    journal.append(1, "tool_result", json!({
+        "name": "read", "status": "ok", "live_observation": true,
+        "source": first["source"], "revision": first["revision"], "result_ref": rref,
+        "read_range": [first["range"]["byte_start"], first["range"]["byte_end"]],
+    })).unwrap();
+
+    // Second identical read in the same epoch collapses to a 1-line pointer.
+    let second = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs"})).unwrap();
+    assert_eq!(second["deduped"], true, "{second}");
+    let presented = compact::present("read", &second, None).as_str().unwrap().to_owned();
+    assert!(presented.contains(&format!("Unchanged since {rref}")), "{presented}");
+    assert!(presented.len() < 256);
+
+    // force=true bypasses deduplication and returns full content.
+    let forced = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs", "force": true})).unwrap();
+    assert_ne!(forced["deduped"], true);
+    assert!(forced["content"].as_str().unwrap().contains("let line_59"));
+
+    // After a file change, revision differs so dedup does not trigger.
+    fs::write(root.path().join("mod.rs"), format!("{body}// changed\n")).unwrap();
+    let after_edit = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs"})).unwrap();
+    assert_ne!(after_edit["deduped"], true);
+    assert!(after_edit["content"].as_str().unwrap().contains("// changed"));
+
+    // After a handoff boundary, an unchanged read returns full content again.
+    journal.append(1, "tool_result", json!({
+        "name": "read", "status": "ok", "live_observation": true,
+        "source": after_edit["source"], "revision": after_edit["revision"], "result_ref": after_edit["result_ref"],
+        "read_range": [after_edit["range"]["byte_start"], after_edit["range"]["byte_end"]],
+    })).unwrap();
+    journal.append(1, "handoff", json!({"epoch": 1})).unwrap();
+    let post_handoff = read(&ctx, &mut journal, 1, &json!({"path": "mod.rs"})).unwrap();
+    assert_ne!(post_handoff["deduped"], true);
+}
+
+#[test]
+fn read_search_supports_ignore_case_and_context_lines() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("demo.rs"),
+        "line1\nline2\nfn HandleToken() {}\nline4\nline5\nline6\nline7\nlet handle_token = 1;\nline9\n",
+    )
+    .unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let ci = read(&ctx, &mut journal, 1, &json!({
+        "path": "demo.rs", "pattern": "handletoken", "ignore_case": true, "context_lines": 1
+    })).unwrap();
+    assert_eq!(ci["total_matches"], 1, "{ci}");
+    let body = ci["content"].as_str().unwrap();
+    assert!(body.contains("demo.rs-2\tline2"), "{body}");
+    assert!(body.contains("demo.rs:3\tfn HandleToken() {}"), "{body}");
+    assert!(body.contains("demo.rs-4\tline4"), "{body}");
+
+    let rx = read(&ctx, &mut journal, 1, &json!({
+        "path": "demo.rs", "pattern": "handle_?token", "regex": true, "ignore_case": true, "context_lines": 1
+    })).unwrap();
+    assert_eq!(rx["total_matches"], 2, "{rx}");
+    let rx_body = rx["content"].as_str().unwrap();
+    assert!(rx_body.contains("--\n"), "expected hunk separator between distant matches: {rx_body}");
+    assert!(rx_body.contains("demo.rs:8\tlet handle_token = 1;"), "{rx_body}");
+}
+
+#[test]
+fn validate_with_large_unignored_file_reports_unchanged_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let check_dir = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    let large_size = super::validation::MAX_RETAINED_SNAPSHOT_BYTES + 2048;
+    fs::File::create(root.path().join("model.bin")).unwrap().set_len(large_size).unwrap();
+
+    // Create a trivial passing check executable outside the workspace.
+    #[cfg(windows)]
+    let (program, args) = {
+        let cmd_exe = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        (cmd_exe, vec!["/C".to_owned(), "echo ok".to_owned()])
+    };
+    #[cfg(not(windows))]
+    let (program, args) = (std::path::PathBuf::from("/bin/sh"), vec!["-c".to_owned(), "echo ok".to_owned()]);
+    let _ = check_dir;
+
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("unit".to_owned(), super::validation::Validation {
+        program,
+        args,
+        description: "trivial pass".to_owned(),
+        artifacts: vec![],
+        inputs: vec![],
+        env: std::collections::BTreeMap::new(),
+        timeout_seconds: Some(30),
+    });
+    let commands = super::validation::Commands(map);
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/val-large")).unwrap();
+    let start_ws = super::validation::save_workspace(&ctx, &journal).unwrap();
+    journal.append(1, "user", json!({"text": "validate", "workspace_revision_at_start": start_ws})).unwrap();
+
+    // First run goes through sync_snapshot; second concurrent prep goes through copy_workspace.
+    let res = super::validation::run(&ctx, &mut journal, 1, "1.1.1", &commands, &json!({"check": "unit"})).unwrap();
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["passed"], true, "{res}");
+    assert_eq!(res["workspace_changed_during_check"], false, "large >8 MiB file must not cause false workspace change: {res}");
+
+    let prep1 = super::validation::prepare_detached(&ctx, &journal, "1.2.1", &commands, "unit").unwrap().unwrap();
+    let prep2 = super::validation::prepare_detached(&ctx, &journal, "1.2.2", &commands, "unit").unwrap().unwrap();
+    let exec2 = super::validation::execute_prepared(prep2).unwrap();
+    let (res2, _) = super::validation::finalize_executed(&ctx, &mut journal, 1, exec2, true).unwrap();
+    drop(prep1);
+    assert_eq!(res2["passed"], true, "{res2}");
+    assert_eq!(res2["workspace_changed_during_check"], false, "concurrent copy_workspace must also agree with workspace_version: {res2}");
 }

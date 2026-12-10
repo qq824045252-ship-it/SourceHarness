@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-10T04:53:00Z",
+  "version": "2.7.0",
+  "branch": "v2.5-serve-and-tui",
+  "source_commit": "84368a57df806751638184da0d20c42962a446f9",
+  "toolchain": {
+    "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+    "python": "3.14.5"
+  },
+  "gateway": {
+    "base_url": "http://127.0.0.1:3425/v1",
+    "model": "auto/deepseek-v4.1-flash-1017"
+  },
+  "phase3": {
+    "commit": "99a98e7",
+    "baseline": {
+      "commit": "01bfdb3",
+      "exe_sha256": "6ae4a6f29a629824f8b3125aa4a69014aefd790fe9c328853892a173e84ffe38"
+    },
+    "candidate": {
+      "commit": "99a98e7",
+      "exe_sha256": "bd130716623afa10e29ec89943fcc382655e7907b8479f90154ae7bd11f09ae6"
+    },
+    "corpus": {
+      "path": "scripts/live_tasks.jsonl",
+      "sha256": "26e9216bbb9e6477e3006d7ae0ac7a81d2524287247da1ba189e44263ed21518",
+      "selected": 100,
+      "selection": "every 10th task",
+      "tasks_sha256": "ab-prefix-selected.json"
+    },
+    "result": {
+      "baseline_pass": "100/100",
+      "candidate_pass": "100/100",
+      "pass_delta_pp": 0.0,
+      "mean_turns_baseline": 3.72,
+      "mean_turns_candidate": 3.68,
+      "effective_cost_baseline": 456798.0,
+      "effective_cost_candidate": 442147.2,
+      "effective_cost_delta_pct": -3.21,
+      "wall_ms_baseline": 1074353,
+      "wall_ms_candidate": 1046018,
+      "decision": "keep"
+    },
+    "summary_sha256": "70115189e49bd3566991feea6b00948e9505ae55fa8d9e3511e58c530a203634"
+  },
+  "phase4": {
+    "handoff": {
+      "commit": "6f06ac1",
+      "merge_commit": "c37ea3f",
+      "layout": "src/session/handoff/{mod,ledger,seed,gc}.rs"
+    },
+    "mini_shell": {
+      "commit": "b9d78fa",
+      "merge_commit": "c9f0f12",
+      "layout": "src/session/mini_shell/{mod,parser,eval}.rs"
+    }
+  },
+  "gates": {
+    "clippy": "pass",
+    "cargo_test": "pass",
+    "repo_invariants": "pass",
+    "script_unittests": "35 pass (6 skipped)",
+    "scripted_corpus": {
+      "path": "docs/evidence/v2.7-regression-2026-12-10/corpus-results.json",
+      "sha256": "105584e4fd03e03d8736aa550112d52391fe50fe06ed6c46ac04211e37d24c86",
+      "corpus": "scripts/harness_tasks.jsonl",
+      "corpus_sha256": "5380cbef475628f0a22a6252e8fc726080c39a215b9c41f34efdd0123f1de9df",
+      "passed": 1000,
+      "total": 1000
+    },
+    "ci": {
+      "provider": "github-actions",
+      "run_id": 48473693591,
+      "head_sha": "84368a57df806751638184da0d20c42962a446f9",
+      "conclusion": "success",
+      "platforms": ["windows-latest", "ubuntu-latest", "macos-latest"]
+    }
+  }
+}

@@ -81,6 +81,26 @@ fn create_and_resume_reject_nested_directories_redirected_outside_workspace() {
     fs::remove_file(link).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn read_and_write_reject_a_file_symlink_that_leaves_the_workspace() {
+    let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let secret = outside.path().join("secret.txt");
+    fs::write(&secret, "outside\n").unwrap();
+    std::os::unix::fs::symlink(&secret, root.path().join("link.txt")).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let read = compact::read(&ctx, &mut journal, 1, &json!({"path": "link.txt"})).unwrap();
+    assert_eq!(read["code"], "INVALID_PATH", "{read}");
+
+    let edit = write(&ctx, &mut journal, "1.1.1", json!({
+        "path": "link.txt", "content": "changed\n"
+    }));
+    assert_eq!(edit["code"], "INVALID_PATH", "{edit}");
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "outside\n");
+}
+
 #[test]
 fn edit_text_auto_preserves_crlf_diagnoses_anchors_and_warns_dropped_newline() {
     let root = tempfile::tempdir().unwrap();

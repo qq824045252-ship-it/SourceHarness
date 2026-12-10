@@ -17,9 +17,13 @@ struct Rule {
     directory_only: bool,
 }
 
-const BUILT_IN: [&str; 16] = [
+const BUILT_IN: [&str; 22] = [
     ".git", ".sourceharness", "target", ".env", ".env.local", "node_modules", "__pycache__", ".venv", "venv", "dist", "build",
     ".pytest_cache", ".mypy_cache", ".next", "coverage", ".idea",
+    // Production/build trees seen in real workspaces. Without these every exec
+    // snapshot hashed and retained multi-GB output directories (out/ alone was
+    // 229 GB in the evaluated workspace), and directory scans timed out at 303 s.
+    "out", "release", "vendor", "artifacts", ".cache", ".turbo",
 ];
 
 impl Ignore {
@@ -37,6 +41,11 @@ impl Ignore {
         if relative.split('/').any(|part| BUILT_IN.iter().any(|reserved| part.eq_ignore_ascii_case(reserved))) {
             return true;
         }
+        self.ignored_by_gitignore(relative, directory)
+    }
+
+    /// True when `.gitignore` rules alone exclude this path (excluding `BUILT_IN`).
+    pub(super) fn ignored_by_gitignore(&self, relative: &str, directory: bool) -> bool {
         let mut ignored = false;
         for rule in &self.rules {
             if rule.matches(relative, directory) { ignored = !rule.negated; }

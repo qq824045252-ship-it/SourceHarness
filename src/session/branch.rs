@@ -5,7 +5,7 @@ use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +34,32 @@ pub fn branch_session(
     lesson: Option<&str>,
     restore_workspace: bool,
 ) -> Result<BranchInfo, String> {
+    branch_session_locked(root, from_session, to_session, to_event, lesson, restore_workspace, true)
+}
+
+/// Fork inside a process that already holds the workspace lock (the `serve` loop keeps it for the
+/// lifetime of the session). The lock is not re-acquired, so an interactive branch can restore the
+/// workspace without fighting the session that requested it; no other process can race it.
+pub(crate) fn branch_session_with_held_lock(
+    root: &Path,
+    from_session: &str,
+    to_session: &str,
+    to_event: usize,
+    lesson: Option<&str>,
+    restore_workspace: bool,
+) -> Result<BranchInfo, String> {
+    branch_session_locked(root, from_session, to_session, to_event, lesson, restore_workspace, false)
+}
+
+fn branch_session_locked(
+    root: &Path,
+    from_session: &str,
+    to_session: &str,
+    to_event: usize,
+    lesson: Option<&str>,
+    restore_workspace: bool,
+    acquire_workspace_lock: bool,
+) -> Result<BranchInfo, String> {
     if from_session == to_session {
         return Err("Target branch session name must differ from the source session.".to_owned());
     }
@@ -46,11 +72,10 @@ pub fn branch_session(
     if to_dir.exists() {
         return Err(format!("Target branch session `{to_session}` already exists."));
     }
-    let _ws_lock = if restore_workspace {
+    let _ws_lock = if restore_workspace && acquire_workspace_lock {
         fs::create_dir_all(ctx.root().join(".sourceharness")).map_err(|e| e.to_string())?;
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(ctx.root().join(".sourceharness/workspace.lock")).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| format!("Workspace already has an open SourceHarness session: {e}"))?;
+        let lock = super::lock::acquire(&ctx.root().join(".sourceharness/workspace.lock"), super::lock::SESSION_WAIT)
+            .map_err(|e| format!("Workspace already has an open SourceHarness session: {}", e.describe()))?;
         Some(lock)
     } else {
         None
@@ -89,7 +114,8 @@ pub fn branch_session(
     }
 
     if restore_workspace {
-        let (files, all) = tools::walk(ctx.root(), ctx.config().max_list_entries)?;
+        let ignore = super::ignore::Ignore::read(ctx.root());
+        let (files, all) = tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
         if !all { return Err("Workspace exceeds snapshot file limit".to_owned()); }
         let mut live = BTreeSet::new();
         for path in files {

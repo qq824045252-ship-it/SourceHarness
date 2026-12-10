@@ -1,0 +1,673 @@
+use super::text::*;
+use super::*;
+use crate::protocol::WireEvent;
+use crate::state::{ConversationEntry, FocusPane, HitTarget, TextSelection};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+fn sample_state() -> AppState {
+    let mut state = AppState::new();
+    state.apply_wire(WireEvent::SessionReady {
+        session: "render-test".to_owned(),
+        cwd: "C:/repo".to_owned(),
+        model: "stub-model".to_owned(),
+        context_window: 128_000,
+        max_turns: 50,
+        rot_gc_pct: 40,
+        title: None,
+        parent_session: None,
+        renamed_from: None,
+    });
+    state.apply_wire(WireEvent::TurnStart { turn: 1 });
+    state.apply_wire(WireEvent::ReasoningDelta { delta: "weighing the options".to_owned() });
+    state.apply_wire(WireEvent::TextDelta {
+        delta: "Answer with **bold**, `code`, and a trailing 🚀".to_owned(),
+    });
+    state.apply_wire(WireEvent::ToolCall {
+        turn: 1,
+        event_seq: 10,
+        checkpoint_seq: None,
+        workspace_changed: false,
+        name: "read".to_owned(),
+        arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
+        status: "ok".to_owned(),
+        delivery: Some("folded".to_owned()),
+        result_ref: Some("r1".to_owned()),
+        error_code: None,
+        response_bytes: 2048,
+        duration_ms: 12,
+    });
+    state.apply_wire(WireEvent::ToolCall {
+        turn: 1,
+        event_seq: 12,
+        checkpoint_seq: Some(11),
+        workspace_changed: false,
+        name: "validate".to_owned(),
+        arguments: r#"{"check":"unit"}"#.to_owned(),
+        status: "failed".to_owned(),
+        delivery: None,
+        result_ref: Some("r2".to_owned()),
+        error_code: Some("FAILED".to_owned()),
+        response_bytes: 64,
+        duration_ms: 120,
+    });
+    state.apply_wire(WireEvent::TurnComplete {
+        input_tokens: 10_000,
+        cached_input_tokens: 8_500,
+        output_tokens: 200,
+        latency_ms: 2_500,
+    });
+    state.apply_wire(WireEvent::Handoff {
+        epoch: 1,
+        trigger: "manual".to_owned(),
+        degraded: false,
+        seed_bytes: 900,
+        ledger_tag: Some("D1/X0".to_owned()),
+    });
+    state.apply_wire(WireEvent::InspectResult {
+        result_ref: "r1".to_owned(),
+        status: "ok".to_owned(),
+        content: Some("  1 | fn main() {}".to_owned()),
+        error: None,
+        truncated: false,
+    });
+    state.apply_wire(WireEvent::RunEnd {
+        status: "ok".to_owned(),
+        reason: None,
+        wall_ms: 1_200,
+    });
+    state
+}
+
+fn render_at(width: u16, height: u16, state: &mut AppState) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| draw(frame, state)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area();
+    let mut out = String::new();
+    for y in 0..area.height {
+        for x in 0..area.width {
+            out.push_str(buffer[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn draws_all_panes_at_common_and_tiny_sizes() {
+    let mut state = sample_state();
+    let wide = render_at(120, 36, &mut state);
+    assert!(wide.contains("SourceHarness"));
+    assert!(wide.contains("DONE"));
+    assert!(wide.contains("Timeline"));
+    assert!(wide.contains("Prompt"));
+    assert!(wide.contains("stub-model"));
+
+    // Sidebar open but too narrow: conversation must reclaim the full width.
+    state.sidebar_open = true;
+    let narrow = render_at(60, 20, &mut state);
+    assert!(narrow.contains("SourceHarness"));
+    let tiny = render_at(40, 12, &mut state);
+    assert!(!tiny.trim().is_empty());
+
+    // Focused timeline pane with an expanded tool detail.
+    state.focus = FocusPane::Timeline;
+    let _ = state.toggle_selected_tool_detail();
+    let focused = render_at(100, 30, &mut state);
+    assert!(focused.contains("Timeline"));
+}
+
+#[test]
+fn inline_spans_survive_unbalanced_markup() {
+    let spans = parse_inline_spans("`open **bold** tail **unclosed");
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    assert!(text.contains("tail"));
+    let spans = parse_inline_spans("plain `code` **bold** end");
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    assert!(text.contains("code") && text.contains("bold") && text.contains("end"));
+}
+
+fn rendered_with_activity(activity: ActivityMode, outcome: Option<RunOutcome>) -> String {
+    let mut state = sample_state();
+    state.activity = activity;
+    state.last_run_outcome = outcome;
+    render_at(160, 36, &mut state)
+}
+
+#[test]
+fn top_bar_badge_names_the_run_state() {
+    let running = rendered_with_activity(ActivityMode::Thinking, None);
+    assert!(running.contains("RUNNING"), "no RUNNING badge:\n{running}");
+    let streaming = rendered_with_activity(ActivityMode::Streaming, None);
+    assert!(streaming.contains("STREAMING"), "no STREAMING badge:\n{streaming}");
+    let exited = rendered_with_activity(ActivityMode::Exited, None);
+    assert!(exited.contains("DISCONNECTED"), "no DISCONNECTED badge:\n{exited}");
+    let idle = rendered_with_activity(ActivityMode::Idle, None);
+    assert!(idle.contains("IDLE"), "no IDLE badge:\n{idle}");
+
+    let done = rendered_with_activity(
+        ActivityMode::Idle,
+        Some(RunOutcome::Done { wall_ms: 1_200, turns: 2, steps: 5 }),
+    );
+    assert!(done.contains("DONE 1.2s"), "no DONE badge with duration:\n{done}");
+    assert!(
+        done.contains("Finished in 1.2s (2T · 5S)"),
+        "done line should report turns and steps:\n{done}"
+    );
+
+    let failed = rendered_with_activity(ActivityMode::Idle, Some(RunOutcome::Failed { wall_ms: 900 }));
+    assert!(failed.contains("FAILED 0.9s"), "no FAILED badge with duration:\n{failed}");
+    assert!(
+        failed.contains("Last run failed"),
+        "failed line missing:\n{failed}"
+    );
+
+    let paused = rendered_with_activity(ActivityMode::Idle, Some(RunOutcome::Paused { round: 3 }));
+    assert!(paused.contains("PAUSED"), "no PAUSED badge:\n{paused}");
+    assert!(paused.contains("Paused at T3"), "paused line missing round:\n{paused}");
+}
+
+#[test]
+fn wrap_lines_exact_never_exceeds_viewport_width_and_keeps_tail() {
+    let lines = vec![
+        Line::raw(""),
+        Line::from("杭州今天天气晴朗温度二十二度湿度百分之四十七风速八公里每小时"),
+    ];
+    let wrapped = wrap_lines_exact(lines, 20);
+    // 28 CJK chars = 56 cols; at width 20 -> 3 visual rows + 1 empty line = 4 rows.
+    assert_eq!(wrapped.len(), 4);
+    assert!(wrapped.iter().all(|l| l.width() <= 20));
+    assert!(wrapped.last().unwrap().to_string().ends_with("每小时"));
+}
+
+#[test]
+fn conversation_pane_scrolls_between_the_true_head_and_tail() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    for i in 0..40 {
+        state.entries.push(ConversationEntry::Assistant {
+            text: format!("L{i:02} 杭州今天天气晴朗温度二十二度湿度百分之四十七风速八公里每小时"),
+            streaming: false,
+        });
+    }
+
+    state.scroll_from_bottom = 0;
+    let tail = render_at(60, 20, &mut state);
+    assert!(tail.contains("L39"), "tail of the log must stay visible");
+
+    state.scroll_from_bottom = u16::MAX;
+    let head = render_at(60, 20, &mut state);
+    assert!(head.contains("L00"), "scrolling up must reach the first line");
+    assert!(!head.contains("L39"));
+}
+
+#[test]
+fn sidebar_scrolls_to_latest_nodes_when_unfocused() {
+    let mut state = sample_state();
+    for i in 1..=30 {
+        state.apply_wire(WireEvent::ToolCall {
+            turn: 2,
+            event_seq: 100 + i * 2,
+            checkpoint_seq: Some(99 + i * 2),
+            workspace_changed: true,
+            name: "edit".to_owned(),
+            arguments: format!(r#"{{"path":"src/file_{i:02}.rs"}}"#),
+            status: "ok".to_owned(),
+            delivery: None,
+            result_ref: None,
+            error_code: None,
+            response_bytes: 32,
+            duration_ms: 4,
+        });
+    }
+    let rendered = render_at(110, 22, &mut state);
+    assert!(rendered.contains("file_30.rs"), "latest timeline node must stay visible");
+
+    // Scrolling timeline up must reach earlier nodes independently of selection/focus.
+    state.scroll_timeline(100);
+    let top_view = render_at(110, 22, &mut state);
+    assert!(top_view.contains("E0"), "scrolling timeline up must reach the top epoch");
+    assert!(!top_view.contains("file_30.rs"));
+
+    // Scrolling back down must immediately return toward the latest nodes.
+    state.scroll_timeline(-100);
+    let bottom_view = render_at(110, 22, &mut state);
+    assert!(bottom_view.contains("file_30.rs"));
+}
+
+#[test]
+fn mouse_hit_maps_cover_tool_groups_timeline_nodes_and_selection_copy() {
+    let mut state = sample_state();
+    let _ = render_at(120, 36, &mut state);
+
+    // Conversation hit map must expose the ToolGroup header and allow expanding it.
+    let tg_hit = state
+        .convo_hits
+        .iter()
+        .flatten()
+        .copied()
+        .find(|h| matches!(h, HitTarget::ToolGroupHeader(_)));
+    let Some(HitTarget::ToolGroupHeader(entry_idx)) = tg_hit else {
+        panic!("expected ToolGroupHeader in convo_hits");
+    };
+    state.toggle_tool_group_at(entry_idx);
+    let _ = render_at(120, 36, &mut state);
+    let tool_hit = state
+        .convo_hits
+        .iter()
+        .flatten()
+        .copied()
+        .find(|h| matches!(h, HitTarget::ToolItem { .. }));
+    assert!(tool_hit.is_some(), "expanded tool group must expose ToolItem hit targets");
+
+    // Timeline hit map must expose Epoch and Node targets and expand node details on click.
+    let node_hit = state
+        .sidebar_hits
+        .iter()
+        .flatten()
+        .copied()
+        .find(|h| matches!(h, HitTarget::TimelineNode(_)));
+    let Some(HitTarget::TimelineNode(flat_idx)) = node_hit else {
+        panic!("expected TimelineNode in sidebar_hits");
+    };
+    state.click_timeline_node(flat_idx);
+    let expanded_view = render_at(120, 36, &mut state);
+    assert!(expanded_view.contains("[r] rollback"), "clicked timeline node must expand inline");
+
+    // Selection over a rendered conversation line must extract exact text.
+    let answer_row = state
+        .convo_lines
+        .iter()
+        .position(|l| l.contains("Answer with"))
+        .expect("answer row visible");
+    state.selection = Some(TextSelection {
+        anchor: (1, answer_row),
+        cursor: (12, answer_row),
+        dragging: false,
+    });
+    let copied = state.extract_selection_text().expect("selection text");
+    assert_eq!(copied, "Answer with");
+}
+
+#[test]
+fn cjk_cursor_uses_display_width() {
+    assert_eq!(Span::raw("没看懂啊为什么").width(), 14);
+    assert_eq!(Span::raw(" Prompt ▸ ").width(), 10);
+}
+
+#[test]
+fn selection_ending_at_the_next_rows_start_drops_the_empty_tail() {
+    let mut state = sample_state();
+    state.convo_lines = vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()];
+
+    // Released at column 0 of the row after the selection: no trailing newline.
+    state.selection = Some(TextSelection {
+        anchor: (2, 0),
+        cursor: (0, 2),
+        dragging: false,
+    });
+    assert_eq!(state.extract_selection_text().as_deref(), Some("pha\nbeta"));
+
+    // Released below the last rendered row: that row stays whole instead of ending early.
+    state.selection = Some(TextSelection {
+        anchor: (1, 0),
+        cursor: (9, 3),
+        dragging: false,
+    });
+    assert_eq!(
+        state.extract_selection_text().as_deref(),
+        Some("lpha\nbeta\ngamma")
+    );
+}
+
+#[test]
+fn selection_persists_across_scroll_and_extracts_offscreen_lines() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    state.entries.push(ConversationEntry::Assistant {
+        text: (1..=40)
+            .map(|i| format!("line-{i:02} payload"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        streaming: false,
+    });
+    let _ = render_at(100, 20, &mut state);
+    assert!(state.convo_max_scroll > 5, "fixture must overflow the viewport");
+
+    let bottom_row = state.convo_lines.len() - 1;
+    state.selection = Some(TextSelection {
+        anchor: (20, bottom_row),
+        cursor: (20, bottom_row),
+        dragging: true,
+    });
+
+    // Scroll up while dragging: the anchor row leaves the viewport, the cursor follows the pointer.
+    state.scroll_convo(12);
+    let top_in_view = state.convo_scroll_start;
+    if let Some(sel) = &mut state.selection {
+        sel.cursor = (0, top_in_view);
+        sel.dragging = false;
+    }
+
+    let _ = render_at(100, 20, &mut state);
+    assert!(state.selection.is_some(), "scrolling must not clear the selection");
+    let copied = state.extract_selection_text().expect("cross-page text");
+    assert!(
+        copied.contains("line-40 payload"),
+        "must include the off-screen anchor row"
+    );
+    assert!(
+        copied.lines().count() > state.convo_area.height as usize,
+        "selection must span more lines than a single viewport"
+    );
+}
+
+#[test]
+fn pointer_rows_translate_into_pane_hit_targets() {
+    use crate::state::PointerPane;
+
+    let mut state = sample_state();
+    let _ = render_at(120, 36, &mut state);
+
+    let sidebar_col = state.sidebar_area.x + 1;
+    for offset in [0usize, 1, 2] {
+        let row = state.sidebar_area.y + offset as u16;
+        assert_eq!(state.pointer_pane(sidebar_col, row), PointerPane::Sidebar);
+        assert_eq!(
+            state.hit_at(sidebar_col, row),
+            state.sidebar_hits.get(offset).copied().flatten()
+        );
+    }
+    assert!(state
+        .sidebar_hits
+        .iter()
+        .flatten()
+        .any(|h| matches!(h, HitTarget::TimelineEpoch(_))));
+
+    let convo_col = state.convo_area.x + 1;
+    let convo_row = state.convo_area.y + 2;
+    assert_eq!(
+        state.pointer_pane(convo_col, convo_row),
+        PointerPane::Conversation
+    );
+    assert_eq!(
+        state.hit_at(convo_col, convo_row),
+        state.convo_hits.get(2).copied().flatten()
+    );
+
+    // Rows past the frame belong to neither pane, so they resolve to no target.
+    assert_eq!(state.pointer_pane(convo_col, 200), PointerPane::Outside);
+    assert_eq!(state.hit_at(convo_col, 200), None);
+}
+
+#[test]
+fn renders_session_picker_modal_and_top_bar_session_pill() {
+    use crate::state::{PointerPane, SessionModalMode};
+    use source_harness::session::{SessionStatus, SessionSummary};
+
+    let mut state = sample_state();
+    state.metrics.parent_session = Some("main".to_owned());
+    let top_screen = render_at(120, 36, &mut state);
+    assert!(top_screen.contains("render-test"));
+    assert!(top_screen.contains("⎇ main"));
+    assert!(top_screen.contains("[Ctrl+S]"));
+    assert!(state.top_session_pill_area.width > 0);
+    assert_eq!(
+        state.pointer_pane(state.top_session_pill_area.x, state.top_session_pill_area.y),
+        PointerPane::TopBar
+    );
+
+    // Populate sessions and open the Session Picker modal
+    state.apply_wire(WireEvent::SessionList {
+        active: "render-test".to_owned(),
+        sessions: vec![
+            SessionSummary {
+                name: "main".to_owned(),
+                title: Some("Primary work".to_owned()),
+                auto_title: None,
+                display_title: "Primary work".to_owned(),
+                status: SessionStatus::Done,
+                pause_reason: None,
+                pinned: true,
+                archived: false,
+                is_current: false,
+                is_locked: false,
+                created_ms: 1000,
+                updated_ms: 2000,
+                event_count: 10,
+                run_count: 2,
+                epoch_count: 1,
+                last_model: Some("stub-model".to_owned()),
+                disk_bytes: 4096,
+                branch: None,
+                children: vec!["render-test".to_owned()],
+            },
+            SessionSummary {
+                name: "render-test".to_owned(),
+                title: None,
+                auto_title: Some("Render experiment".to_owned()),
+                display_title: "Render experiment".to_owned(),
+                status: SessionStatus::Running,
+                pause_reason: None,
+                pinned: false,
+                archived: false,
+                is_current: true,
+                is_locked: true,
+                created_ms: 1500,
+                updated_ms: 2500,
+                event_count: 4,
+                run_count: 1,
+                epoch_count: 1,
+                last_model: Some("stub-model".to_owned()),
+                disk_bytes: 2048,
+                branch: None,
+                children: Vec::new(),
+            },
+        ],
+    });
+    state.focus = FocusPane::Sessions;
+    let modal_screen = render_at(120, 36, &mut state);
+    assert!(modal_screen.contains("Sessions (2)"));
+    assert!(modal_screen.contains("Primary work"));
+    assert!(modal_screen.contains("render-test"));
+    assert_eq!(state.session_picker.row_hits.len(), 2);
+
+    state.session_picker.mode = SessionModalMode::ConfirmDelete {
+        target: "main".to_owned(),
+    };
+    let confirm_screen = render_at(120, 36, &mut state);
+    assert!(confirm_screen.contains("Delete `main`?"));
+}
+
+/// Renders and keeps the buffer so cell backgrounds can be inspected.
+fn render_buffer(width: u16, height: u16, state: &mut AppState) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| draw(frame, state)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+#[test]
+fn own_prompt_is_a_full_width_band_that_answers_do_not_share() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    state.entries.push(ConversationEntry::User {
+        text: "rebuild the binary please".to_owned(),
+    });
+    state.entries.push(ConversationEntry::Assistant {
+        text: "Done, the release binary is rebuilt.".to_owned(),
+        streaming: false,
+    });
+    let buffer = render_buffer(80, 18, &mut state);
+
+    let convo = state.convo_area;
+    let band_right = convo.x + convo.width - 1;
+    // Locate the prompt row and check the band spans the pane instead of just the text.
+    let mut prompt_row = None;
+    for y in convo.y..convo.y + convo.height {
+        let mut row = String::new();
+        for x in convo.x..band_right {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        if row.contains("you") {
+            prompt_row = Some(y);
+            break;
+        }
+    }
+    let prompt_row = prompt_row.expect("prompt band header must be visible");
+
+    let left_cell = &buffer[(convo.x, prompt_row)];
+    let far_right = &buffer[(band_right - 1, prompt_row)];
+    assert_eq!(
+        left_cell.bg, far_right.bg,
+        "band must fill the whole row, not stop at the text"
+    );
+    assert_ne!(left_cell.bg, ratatui::style::Color::Rgb(11, 14, 20), "band needs its own background");
+
+    // The answer must stay on the plain log background so the two are unmistakable.
+    let answer_row = (prompt_row + 2..convo.y + convo.height)
+        .find(|&y| {
+            let mut row = String::new();
+            for x in convo.x..band_right {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            row.contains("rebuilt")
+        })
+        .expect("answer line must be visible");
+    assert_ne!(
+        buffer[(convo.x + 2, answer_row)].bg,
+        left_cell.bg,
+        "assistant text must not share the prompt band background"
+    );
+}
+
+#[test]
+fn scroll_column_appears_only_when_the_log_overflows() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    let fits = render_buffer(80, 18, &mut state);
+    let track_x = state.convo_area.x + state.convo_area.width - 1;
+    let fits_col: String = (state.convo_area.y..state.convo_area.y + state.convo_area.height)
+        .map(|y| fits[(track_x, y)].symbol().to_owned())
+        .collect();
+    assert!(
+        !fits_col.contains('█'),
+        "no scroll thumb when everything fits: {fits_col:?}"
+    );
+
+    state.entries.push(ConversationEntry::Assistant {
+        text: (1..=40).map(|i| format!("overflow-{i:02}")).collect::<Vec<_>>().join("\n"),
+        streaming: false,
+    });
+    let tall = render_buffer(80, 18, &mut state);
+    let tall_col: String = (state.convo_area.y..state.convo_area.y + state.convo_area.height)
+        .map(|y| tall[(track_x, y)].symbol().to_owned())
+        .collect();
+    assert!(
+        tall_col.contains('█'),
+        "overflowing log needs a visible thumb: {tall_col:?}"
+    );
+}
+
+#[test]
+fn prompt_jumps_walk_backwards_and_forwards_between_prompts() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    for i in 0..6 {
+        state.entries.push(ConversationEntry::User { text: format!("prompt-{i}") });
+        state.entries.push(ConversationEntry::Assistant {
+            text: (0..8).map(|j| format!("answer-{i}-{j}")).collect::<Vec<_>>().join("\n"),
+            streaming: false,
+        });
+    }
+    let _ = render_at(80, 18, &mut state);
+    assert_eq!(state.convo_user_rows.len(), 6, "every prompt needs a jump target");
+    assert!(state.convo_max_scroll > 0, "fixture must overflow");
+
+    // From the tail, walking backwards must visit strictly earlier prompts.
+    let tail_start = state.convo_scroll_start;
+    state.jump_to_prompt(-1);
+    let first_jump = state.convo_scroll_start;
+    assert!(first_jump < tail_start, "Ctrl+Up must move towards the head");
+    state.jump_to_prompt(-1);
+    assert!(state.convo_scroll_start < first_jump, "each Ctrl+Up must advance further");
+
+    // And walking forwards returns towards the tail.
+    let before = state.convo_scroll_start;
+    state.jump_to_prompt(1);
+    assert!(state.convo_scroll_start > before, "Ctrl+Down must move towards the tail");
+}
+
+/// Cells whose background must equal `want`, skipping the trailing half of a wide glyph:
+/// ratatui's backend diff never writes those cells, so only the leading cell carries style.
+fn band_cells(buf: &ratatui::buffer::Buffer, y: u16, x0: u16, x1: u16) -> Vec<ratatui::style::Color> {
+    let mut out = Vec::new();
+    let mut x = x0;
+    while x < x1 {
+        let sym = buf[(x, y)].symbol().to_owned();
+        let w = ratatui::text::Line::raw(sym.as_str()).width().max(1);
+        out.push(buf[(x, y)].bg);
+        x = x.saturating_add(w as u16);
+    }
+    out
+}
+
+#[test]
+fn own_prompt_band_covers_the_whole_row_including_a_cjk_prompt() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    state.entries.push(ConversationEntry::User {
+        text: "我发的内容几乎无法辨认 能否做个明显的区分".to_owned(),
+    });
+    state.entries.push(ConversationEntry::Assistant {
+        text: "已经改好了".to_owned(),
+        streaming: false,
+    });
+    let buffer = render_buffer(80, 18, &mut state);
+    let convo = state.convo_area;
+    let band_w = convo.width.saturating_sub(1);
+
+    let mut text_row = None;
+    for y in convo.y..convo.y + convo.height {
+        let mut row = String::new();
+        for x in convo.x..convo.x + band_w {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        if row.replace(' ', "").contains("无法辨认") {
+            text_row = Some(y);
+            break;
+        }
+    }
+    let text_row = text_row.expect("prompt text row must be visible");
+
+    // Every leading cell of the prompt row, CJK included, must carry the band background.
+    for bg in band_cells(&buffer, text_row, convo.x, convo.x + band_w) {
+        assert_eq!(bg, ratatui::style::Color::Rgb(20, 40, 33), "band has a gap");
+    }
+
+    // The prompt header ("▌ you") and the answer keep their own backgrounds.
+    let header_row = text_row - 1;
+    assert_eq!(
+        buffer[(convo.x, header_row)].bg,
+        ratatui::style::Color::Rgb(20, 40, 33)
+    );
+    let answer_row = (text_row + 2..convo.y + convo.height)
+        .find(|&y| {
+            let mut row = String::new();
+            for x in convo.x..convo.x + band_w {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            row.replace(' ', "").contains("已经改好")
+        })
+        .expect("answer must be visible");
+    assert_ne!(
+        buffer[(convo.x + 1, answer_row)].bg,
+        ratatui::style::Color::Rgb(20, 40, 33),
+        "assistant text must not sit on the prompt band"
+    );
+}

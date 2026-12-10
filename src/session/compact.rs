@@ -2,35 +2,57 @@ use super::exec;
 use super::journal::Journal;
 use super::tools::{self, definition, parse, rejected, ChangesetItem, Edit, Reply, ResolvePath, TextChange};
 use crate::budget::{truncate_utf8_bytes, MAX_RESPONSE_BYTES};
+use crate::config::RuntimeLimits;
 use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write;
 
-#[cfg(windows)]
-pub(super) const INSTRUCTIONS: &str = "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. exec runs Windows cmd.exe (/D /S /C)—do not use POSIX syntax (ls, find, grep, heredocs); pass stdin to commands like python - instead of creating helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.";
-#[cfg(not(windows))]
-pub(super) const INSTRUCTIONS: &str = "Work on the user's task in the workspace and report the result. read(path=\".\") recursively lists all workspace files; read(paths=[...]) batches up to 8 files; read(path=\"...\", pattern=\"...\") searches text; read headers show line count, bytes, and line endings (lf/crlf). Prefer edit for existing files, write only for task deliverables (never leave temporary helper scripts or scratch files in the workspace), and call validate only when external checks are configured. exec runs POSIX /bin/sh -c—avoid bash-only syntax; pass stdin to commands like python - instead of creating helper scripts, and do not inspect .sourceharness or external checker files. Stop as soon as validate passes or a workspace blocker is confirmed. Final response: when a JSON object, array, or exact format is requested, output ONLY that exact value using the exact requested key names—no explanation, markdown fences, or extra prose, even when reporting a blocker.";
-const MAX_READ_PATHS: usize = 8;
+macro_rules! instructions_with_host {
+    ($host:literal) => {
+        concat!(
+            "You are a capable coding agent working in the user's workspace. Understand the problem thoroughly, inspect relevant code and context before editing, implement clean solutions, and verify your changes with builds or tests when appropriate. ",
+            "Batch independent read-only inspections in parallel in a single turn (multiple read/search calls or combined shell checks) instead of one call per turn. ",
+            "Prefer read over shell grep/cat/sed: read(path=\".\") lists workspace files, read(paths=[...]) batches up to 32 files, and read(path=\"...\", pattern=\"...\", regex=true, ignore_case=true, context_lines=3, glob=\"*.rs\") searches with context; read headers report line count, bytes, and line endings (lf/crlf). ",
+            "Prefer edit for targeted updates to existing files (including atomic multi-file changesets via files=[...]), and write for creating new files or full rewrites; clean up any temporary files you create. ",
+            "Use exec with command (already cwd at workspace root—no need to prepend cd <root>; built-in cross-platform POSIX shell with chains, pipes, redirections, ~, and globs) or argv=[\"program\", ...] for direct execution without shell quoting (never wrap bash/sh in argv); pass stdin (e.g. command=\"python -\", stdin=\"...\") for inline scripts. ",
+            "If the user explicitly requests a strict output format (such as raw JSON), match it exactly; otherwise respond clearly and concisely with what you changed and verified.",
+            $host
+        )
+    };
+}
 
-pub(super) fn definitions() -> Vec<Value> {
+#[cfg(target_os = "windows")]
+pub(super) const INSTRUCTIONS: &str = instructions_with_host!(
+    " Host OS: Windows (native toolchain; exec command runs a built-in POSIX shell—use native Windows tools and paths rather than WSL, /mnt/c, or /tmp temp files; pass stdin instead of heredoc << EOF scripts)."
+);
+#[cfg(target_os = "macos")]
+pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: macOS.");
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: Linux.");
+const MAX_READ_PATHS: usize = 32;
+
+pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value> {
     let text = json!({"type":"string"});
     let line = json!({"type":"integer","minimum":1});
     let byte = json!({"type":"integer","minimum":0});
-    let exec_desc = if cfg!(windows) {
-        "Run a Windows cmd.exe command in the workspace (not POSIX sh/bash). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of writing temporary helper scripts or complex shell quoting."
-    } else {
-        "Run a POSIX /bin/sh command in the workspace. Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of writing temporary helper scripts."
-    };
+    let max_timeout = limits.exec_max_timeout_seconds.max(1);
+    let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
+    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of using heredocs (cat << EOF) or writing temporary scripts under /tmp or the workspace. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Do not pipe cargo/pytest through head/tail: exec distills their suite summaries automatically.";
     let mut definitions = vec![
         definition("exec", exec_desc,
             json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
+                "argv":{"type":"array","items":text,"minItems":1},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
-                "timeout_seconds":{"type":"integer","minimum":1,"maximum":exec::MAX_TIMEOUT_SECONDS,"default":exec::DEFAULT_TIMEOUT_SECONDS}}), &["command"]),
-        definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\"), search text with pattern (optional regex=true) in a file, directory, or result_ref, batch up to 8 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start).",
+                "allow_large_scan":{"type":"boolean"},
+                "background":{"type":"boolean"},
+                "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
+        definition("read", "Read numbered text from a live file (a workspace path or an absolute external path; non-UTF-8 bytes are decoded lossily and reported), list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths (optionally sharing start_line/end_line/line_count/force), read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start). Unchanged live reads already in context return a compact pointer unless force=true.",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
-                "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"history":{"type":"boolean"},"start_line":line,"end_line":line,"start_byte":byte,"end_byte":byte}), &[]),
-        definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once.",
+                "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
+                "context_lines":{"type":"integer","minimum":0,"maximum":5},"glob":text,"force":{"type":"boolean"},
+                "history":{"type":"boolean"},"start_line":line,"end_line":line,"line_count":line,"start_byte":byte,"end_byte":byte}), &[]),
+        definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
             json!({"path":text,
                 "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
                 "files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":text,
@@ -38,11 +60,18 @@ pub(super) fn definitions() -> Vec<Value> {
                     "content":text},"required":["path"]}}}), &[]),
         definition("write", "Create a new workspace UTF-8 file or replace a file completely. Prefer edit for targeted updates to existing files.",
             json!({"path":text,"content":text}), &["path","content"]),
-        definition("validate", "Run a configured external check against the current workspace snapshot (only when checks are configured). Omit check when only one is configured.",
-            json!({"check":text}), &[]),
         definition("rollback", "Undo edits and exec changes recorded in this session, including earlier runs, back to the latest passing validate or run start (or optional to_event). Optional paths restricts rollback to specific files; dry_run=true previews diffs without modifying files.",
             json!({"paths":{"type":"array","items":text,"minItems":1},"to_event":line,"dry_run":{"type":"boolean"}}), &[]),
     ];
+    if has_checks {
+        definitions.insert(
+            4,
+            definition("validate", "Run a configured external check against the current workspace snapshot. Omit check when only one is configured.",
+                json!({"check":text}), &[]),
+        );
+    }
+    definitions.push(definition("job", "Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max 300); action=kill terminates the process tree; action=list shows running jobs. A finished job is reported once and then forgotten.",
+        json!({"id":text,"action":{"type":"string","enum":["poll","wait","kill","list"]},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}}), &["action"]));
     for tool in &mut definitions {
         tool["parameters"]["additionalProperties"] = json!(true);
     }
@@ -51,6 +80,10 @@ pub(super) fn definitions() -> Vec<Value> {
 
 #[derive(Deserialize)]
 struct ReadPaths { paths: Vec<String> }
+
+/// Options a batch read shares across every path. Byte offsets, search
+/// patterns, and history are single-target concerns and stay rejected.
+const BATCH_SHARED_OPTIONS: [&str; 4] = ["force", "start_line", "end_line", "line_count"];
 
 pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Value) -> Reply {
     if args["paths"].is_null() {
@@ -62,15 +95,21 @@ pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ar
         }
         return read_one(ctx, journal, run, args);
     }
-    if ["path", "result_ref", "pattern", "regex", "history", "start_line", "end_line", "line_count", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
-        return Ok(rejected("INVALID_ARGUMENT", "Use paths alone. Range bounds apply to a single path or result_ref."));
+    if ["path", "result_ref", "pattern", "regex", "ignore_case", "context_lines", "glob", "history", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
+        return Ok(rejected("INVALID_ARGUMENT", "Use paths with only force and line bounds (start_line, end_line, line_count) shared across files; other read options apply to a single path."));
     }
     let batch: ReadPaths = match parse(args) { Ok(b) => b, Err(e) => return Ok(e) };
     if !(1..=MAX_READ_PATHS).contains(&batch.paths.len()) {
-        return Ok(rejected("INVALID_ARGUMENT", "Use paths with 1 to 8 workspace-relative paths."));
+        return Ok(rejected("INVALID_ARGUMENT", &format!("Use paths with 1 to {MAX_READ_PATHS} workspace-relative paths.")));
     }
     let mut files = Vec::with_capacity(batch.paths.len());
-    for path in batch.paths { files.push(read_one(ctx, journal, run, &json!({"path":path}))?); }
+    for path in batch.paths {
+        let mut file_args = json!({"path": path});
+        for key in BATCH_SHARED_OPTIONS {
+            if !args[key].is_null() { file_args[key] = args[key].clone(); }
+        }
+        files.push(read_one(ctx, journal, run, &file_args)?);
+    }
     let mut result = if files.iter().any(|f| f["status"] == "ok") { json!({"status":"ok"}) }
         else { rejected("READ_BATCH_FAILED", "Could not read any of the requested files.") };
     result["files"] = json!(files);
@@ -92,10 +131,17 @@ fn read_one(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     Ok(result)
 }
 
-pub(super) fn batch_observations(files: &[Value]) -> Vec<Value> {
-    files.iter().filter_map(|file| {
+/// Build the journal observations for a batch read. `shown_ranges` carries the
+/// bytes actually rendered into the model-visible text for each file, so a
+/// later read never claims more of a file than the model really saw.
+pub(super) fn batch_observations(files: &[Value], shown_ranges: &[Option<(usize, usize)>]) -> Vec<Value> {
+    files.iter().enumerate().filter_map(|(index, file)| {
         if file["status"] == "ok" && file["source"]["kind"] == "workspace" {
-            Some(json!({"path":file["source"]["path"],"revision":file["revision"]}))
+            let mut obs = json!({"path":file["source"]["path"],"revision":file["revision"],"result_ref":file["result_ref"]});
+            if let Some((a, b)) = shown_ranges.get(index).copied().flatten().filter(|(a, b)| b > a) {
+                obs["read_range"] = json!([a, b]);
+            }
+            Some(obs)
         } else {
             file["observed_absent"].as_str().map(|path| json!({"path":path,"revision":null}))
         }
@@ -157,7 +203,7 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
                 _ => return Ok(rejected("INVALID_ARGUMENT", "Each file entry in files must specify exactly one of changes or content.")),
             };
             let (target, rel) = match tools::workspace_path(ctx, &entry.path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
-            let expected = observed_revision(journal, &rel).map(|rev| rev.map(str::to_owned));
+            let expected = observed_revision(journal, &rel);
             items.push(ChangesetItem { target, path: rel, expected, edit });
         }
         let mut result = tools::apply_changeset(ctx, journal, run, operation, items)?;
@@ -174,7 +220,7 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
         (a.path, Edit::Write(a.content))
     };
     let target = match tools::workspace_path(ctx, &path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
-    let expected = observed_revision(journal, &target.1).map(|rev| rev.map(str::to_owned));
+    let expected = observed_revision(journal, &target.1);
     let mut result = tools::apply_edit(ctx, journal, run, operation, target, expected, edit)?;
     if result["code"] == "REVISION_CONFLICT" && result["planned_to_current"].is_null() {
         tools::add_conflict_diff(journal, run, &mut result)?;
@@ -182,25 +228,48 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
     Ok(result)
 }
 
-pub(super) fn observed_revision<'a>(journal: &'a Journal, path: &str) -> Option<Option<&'a str>> {
+pub(super) fn observed_revision(journal: &Journal, path: &str) -> Option<Option<String>> {
     for event in journal.events.iter().rev() {
         if event.kind == "handoff" { break; }
         if event.kind == "rollback_receipt" && event.data["paths"].as_array().is_some_and(|p| p.iter().any(|s| s == path)) {
             break;
         }
+        if event.kind == "exec_receipt"
+            && event.data["changed"].as_array().is_some_and(|p| p.iter().any(|s| s == path))
+        {
+            if let Some(ws) = event.data["workspace_revision"].as_str() {
+                if let Ok(bytes) = journal.get(ws) {
+                    if let Ok(map) = serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes) {
+                        return Some(map.get(path).cloned());
+                    }
+                }
+            }
+            break;
+        }
         if event.kind != "tool_result" { continue; }
         if let Some(obs) = event.data["live_observations"].as_array().and_then(|f| f.iter().rev().find(|x| x["path"] == path)) {
-            return Some(obs["revision"].as_str());
+            return Some(obs["revision"].as_str().map(str::to_owned));
         }
         if event.data["observed_absent"] == path { return Some(None); }
         if event.data["live_observation"] == true && event.data["source"]["path"] == path {
-            return event.data["revision"].as_str().map(Some);
+            return event.data["revision"].as_str().map(|s| Some(s.to_owned()));
         }
     }
     None
 }
 
+/// A rendered tool result plus, for batch reads, the byte range actually
+/// delivered to the model for each file in `result["files"]`.
+pub(super) struct Presented {
+    pub text: Value,
+    pub shown_ranges: Vec<Option<(usize, usize)>>,
+}
+
 pub(super) fn present(tool: &str, result: &Value, warning: Option<&Value>) -> Value {
+    present_with_ranges(tool, result, warning).text
+}
+
+pub(super) fn present_with_ranges(tool: &str, result: &Value, warning: Option<&Value>) -> Presented {
     let mut footer = String::new();
     if let Some(w) = warning {
         let kind = w["kind"].as_str().unwrap_or("LOOP_WARNING");
@@ -218,26 +287,40 @@ pub(super) fn present(tool: &str, result: &Value, warning: Option<&Value>) -> Va
         }
     }
     let budget = MAX_RESPONSE_BYTES.saturating_sub(footer.len());
+    let mut shown_ranges = Vec::new();
     let text = if let Some(files) = result["files"].as_array().filter(|_| tool == "read") {
+        let batch_budget = budget.min(32_768);
         let mut text = String::new();
+        shown_ranges.reserve(files.len());
         for (i, file) in files.iter().enumerate() {
             if i > 0 { text.push_str("\n\n"); }
-            let bytes = budget.saturating_sub(text.len() + 2 * (files.len() - 1 - i)) / (files.len() - i);
-            text.push_str(&result_text(tool, file, bytes));
+            let bytes = batch_budget.saturating_sub(text.len() + 2 * (files.len() - 1 - i)) / (files.len() - i);
+            let (part, delivered) = result_text(tool, file, bytes);
+            let eligible = file["status"] == "ok" && file["source"]["kind"] == "workspace";
+            let start = file["range"]["byte_start"].as_u64().unwrap_or(0) as usize;
+            shown_ranges.push(delivered.filter(|&n| n > 0).filter(|_| eligible).map(|n| (start, start + n)));
+            text.push_str(&part);
         }
         text
     } else {
-        result_text(tool, result, budget)
+        result_text(tool, result, budget).0
     };
-    json!(format!("{text}{footer}"))
+    Presented { text: json!(format!("{text}{footer}")), shown_ranges }
 }
 
-fn result_text(tool: &str, result: &Value, budget: usize) -> String {
+/// Render one tool result. The second value is the number of content bytes
+/// actually included for a live read source, so callers can record exactly
+/// what the model saw instead of the range that was merely requested.
+fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usize>) {
     let status = result["status"].as_str().unwrap_or("error");
     let path = result["source"]["path"].as_str().or_else(|| result["path"].as_str());
     let preview = result["preview"].as_str().unwrap_or("");
-    let text = match (tool, status) {
-        ("read", "ok") if result["content"].is_string() => numbered_text(result, budget),
+    let (text, delivered) = match (tool, status) {
+        ("read", "ok") if result["deduped"] == true => (result["content"].as_str().unwrap_or("").to_owned(), None),
+        ("read", "ok") if result["content"].is_string() => {
+            let (text, consumed) = numbered_text(result, budget);
+            (text, Some(consumed))
+        }
         ("edit", "ok") if result["files"].is_array() => {
             let files = result["files"].as_array().unwrap();
             let tx = result["tx_id"].as_str().unwrap_or("");
@@ -253,7 +336,7 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                 parts.push(format!("{p} ({lines} lines, {bytes}B, {eol}{no_nl})"));
             }
             let warn = if dropped_any { " WARNING: dropped existing trailing newline." } else { "" };
-            format!("Edited {} files (tx {tx}): {}.{warn}", files.len(), parts.join(", "))
+            (format!("Edited {} files (tx {tx}): {}.{warn}", files.len(), parts.join(", ")), None)
         }
         ("edit" | "write", "ok") => {
             let verb = if tool == "edit" { "Edited" } else { "Wrote" };
@@ -262,19 +345,19 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                 let lines = result["lines"].as_u64().unwrap_or(0);
                 let no_nl = if bytes > 0 && result["trailing_newline"] == false { ", no-trailing-newline" } else { "" };
                 let warn = if result["dropped_trailing_newline"] == true { " WARNING: dropped existing trailing newline." } else { "" };
-                format!("{verb} {target}. ({lines} lines, {bytes}B, {eol}{no_nl}){warn}")
+                (format!("{verb} {target}. ({lines} lines, {bytes}B, {eol}{no_nl}){warn}"), None)
             } else {
-                format!("{verb} {target}.")
+                (format!("{verb} {target}."), None)
             }
         }
-        ("rollback", "ok") if result["dry_run"] == true => format!(
+        ("rollback", "ok") if result["dry_run"] == true => (format!(
             "Dry-run rollback to event {} ({} files):\n{}",
             result["checkpoint_event"], result["paths"].as_array().map_or(0, Vec::len), preview
-        ),
-        ("rollback", "ok") => format!("Restored {} files to the checkpoint.", result["paths"].as_array().map_or(0, Vec::len)),
+        ), None),
+        ("rollback", "ok") => (format!("Restored {} files to the checkpoint.", result["paths"].as_array().map_or(0, Vec::len)), None),
         ("validate", "ok") => {
             let check = result["check"].as_str().unwrap_or("check");
-            if result["passed"] == true && result["workspace_changed_during_check"] == false {
+            let text = if result["passed"] == true && result["workspace_changed_during_check"] == false {
                 format!("PASS {check}. This revision is verified. Re-run validate after any edit.")
             } else if result["passed"] == true {
                 format!("PASS {check} on the tested snapshot. Workspace changed during validation. Run the check again.")
@@ -290,11 +373,16 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                     if let Some(r) = result["result_ref"].as_str() { let _ = write!(text, "\nFull output: read(result_ref={r:?})."); }
                 }
                 text
-            }
+            };
+            (text, None)
         }
-        ("exec", _) => {
+        ("exec", _) | ("job", _) if result.get("exit_code").is_some() => {
             let mut text = if status == "ok" {
-                if preview.is_empty() { "Exit 0.".to_owned() } else { preview.to_owned() }
+                let body = if preview.is_empty() { "Exit 0.".to_owned() } else { preview.to_owned() };
+                match result["code"].as_str() {
+                    Some(code) => format!("{code}\n{body}"),
+                    None => body,
+                }
             } else {
                 format!("{}: {} (exit {})\n{preview}", result["code"].as_str().unwrap_or("EXEC_FAILED"),
                     result["reason"].as_str().unwrap_or("Command did not complete."), result["exit_code"])
@@ -309,7 +397,31 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
                 }
                 if result["output_complete"] == false { text.push_str("\nCapture limit reached."); }
             }
-            text
+            let changed: Vec<&str> = result["changed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !changed.is_empty() {
+                let shown: Vec<&str> = changed.iter().take(6).copied().collect();
+                let hidden = changed.len() - shown.len();
+                if hidden > 0 {
+                    let _ = write!(text, "\nWorkspace changed: {} (+{hidden} more).", shown.join(", "));
+                } else {
+                    let _ = write!(text, "\nWorkspace changed: {}.", shown.join(", "));
+                }
+            }
+            (text, None)
+        }
+        (_, "ok") if result["content"].is_string() => {
+            let mut text = result["content"].as_str().unwrap_or("").to_owned();
+            if result["delivery"] == "folded" {
+                if let Some(r) = result["result_ref"].as_str() {
+                    let _ = write!(text, "\nMore output: read(result_ref={r:?}).");
+                }
+            }
+            (text, None)
         }
         _ => {
             let code = result["code"].as_str().unwrap_or("TOOL_ERROR");
@@ -333,13 +445,13 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> String {
             if let Some(r) = result["diff_ref"].as_str().or_else(|| result["planned_to_current"]["result_ref"].as_str()) {
                 let _ = write!(text, "\nFull diff: read(result_ref={r:?}).");
             }
-            text
+            (text, None)
         }
     };
-    truncate_utf8_bytes(&text, budget).0.to_owned()
+    (truncate_utf8_bytes(&text, budget).0.to_owned(), delivered)
 }
 
-fn numbered_text(result: &Value, budget: usize) -> String {
+fn numbered_text(result: &Value, budget: usize) -> (String, usize) {
     let label = result["source"]["path"]
         .as_str()
         .or_else(|| (result["source"]["kind"] == "history_index").then_some("history"))
@@ -372,7 +484,7 @@ fn numbered_text(result: &Value, budget: usize) -> String {
                 let mut block = String::from("\nOutline (remaining symbols):");
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        if block.len() + s.len() + 1 > 1024 { break; }
+                        if block.len() + s.len() + 1 > 4096 { break; }
                         block.push('\n');
                         block.push_str(s);
                     }
@@ -408,5 +520,142 @@ fn numbered_text(result: &Value, budget: usize) -> String {
     if !outline_block.is_empty() && text.len() + outline_block.len() <= budget {
         text.push_str(&outline_block);
     }
-    text
+    (text, consumed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::WorkspaceConfig;
+    use std::fs;
+
+    fn test_ctx_and_journal() -> (tempfile::TempDir, WorkspaceContext, Journal) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(dir.path())).unwrap();
+        let journal = Journal::open(&dir.path().join(".sourceharness/sessions/t")).unwrap();
+        (dir, ctx, journal)
+    }
+
+    #[test]
+    fn observed_revision_tracks_exec_deletion_so_write_recreates_cleanly() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        let write1 = modify(
+            &ctx, &mut journal, 1, "1.1.1", "write",
+            &json!({"path": "scratch.py", "content": "print(1)\n"}),
+        ).unwrap();
+        assert_eq!(write1["status"], "ok");
+        journal.append(1, "tool_result", json!({
+            "operation": "1.1.1", "name": "write", "status": "ok",
+            "source": write1["source"], "revision": write1["revision"],
+            "live_observation": true,
+        })).unwrap();
+
+        // Simulate exec deleting scratch.py and recording workspace_revision + changed.
+        fs::remove_file(dir.path().join("scratch.py")).unwrap();
+        let after_ws = super::super::validation::save_workspace(&ctx, &journal).unwrap();
+        journal.append(1, "exec_receipt", json!({
+            "status": "ok", "operation": "1.2.1",
+            "workspace_revision": after_ws,
+            "changed": ["scratch.py"],
+        })).unwrap();
+
+        assert_eq!(observed_revision(&journal, "scratch.py"), Some(None));
+        let write2 = modify(
+            &ctx, &mut journal, 1, "1.3.1", "write",
+            &json!({"path": "scratch.py", "content": "print(2)\n"}),
+        ).unwrap();
+        assert_eq!(write2["status"], "ok", "write after exec rm must succeed: {write2}");
+        assert_eq!(fs::read_to_string(dir.path().join("scratch.py")).unwrap(), "print(2)\n");
+    }
+
+    #[test]
+    fn read_respects_gitignore_and_glob_filter_in_directory_search() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::write(dir.path().join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+        fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("ignored_dir/noise.rs"), "needle here\n").unwrap();
+        fs::write(dir.path().join("debug.log"), "needle here\n").unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "fn needle() {}\n").unwrap();
+        fs::write(dir.path().join("src/notes.md"), "needle in docs\n").unwrap();
+
+        let listed = read(&ctx, &mut journal, 1, &json!({"path": "."})).unwrap();
+        let list_text = listed["content"].as_str().unwrap();
+        assert!(list_text.contains("src/lib.rs"), "{list_text}");
+        assert!(!list_text.contains("ignored_dir"), "{list_text}");
+        assert!(!list_text.contains("debug.log"), "{list_text}");
+
+        let searched = read(&ctx, &mut journal, 1, &json!({"path": ".", "pattern": "needle"})).unwrap();
+        assert_eq!(searched["total_matches"], 2, "{searched}");
+        assert!(!searched["content"].as_str().unwrap().contains("ignored_dir"));
+
+        let filtered = read(&ctx, &mut journal, 1, &json!({"path": ".", "pattern": "needle", "glob": "*.rs"})).unwrap();
+        assert_eq!(filtered["total_matches"], 1, "{filtered}");
+        assert!(filtered["content"].as_str().unwrap().contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn definitions_include_line_count_and_glob_on_read() {
+        let defs = definitions(false, &RuntimeLimits::default());
+        let read_def = defs.iter().find(|d| d["name"] == "read").unwrap();
+        let props = &read_def["parameters"]["properties"];
+        assert!(props.get("line_count").is_some());
+        assert!(props.get("glob").is_some());
+    }
+
+    #[test]
+    fn batch_read_records_only_the_bytes_it_actually_shows() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        for file in 0..4 {
+            let body = (0..500)
+                .map(|line| format!("file{file} line{line:03} payload padding data\n"))
+                .collect::<String>();
+            fs::write(dir.path().join(format!("f{file}.txt")), body).unwrap();
+        }
+        let batch = read(&ctx, &mut journal, 1, &json!({
+            "paths": ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]
+        })).unwrap();
+        assert_eq!(batch["status"], "ok", "{batch}");
+        let presentation = present_with_ranges("read", &batch, None);
+        let files = batch["files"].as_array().unwrap();
+        let observations = batch_observations(files, &presentation.shown_ranges);
+        assert_eq!(observations.len(), 4, "{observations:?}");
+        for (index, observation) in observations.iter().enumerate() {
+            let end = observation["read_range"][1].as_u64().unwrap();
+            assert!(end < 12_000, "file {index} claimed bytes it never rendered: {observation}");
+        }
+        journal.append(1, "tool_result", json!({
+            "name": "read", "status": "ok", "live_observations": observations,
+        })).unwrap();
+
+        // The rendered share ends well before byte 12,000; a later single read
+        // of [12_000, 14_000) was never in context and must return content.
+        let tail = read(&ctx, &mut journal, 1, &json!({
+            "path": "f0.txt", "start_byte": 12_000, "end_byte": 14_000
+        })).unwrap();
+        assert_ne!(tail["deduped"], true, "unrendered bytes must not dedup: {tail}");
+        assert!(!tail["content"].as_str().unwrap_or("").is_empty(), "{tail}");
+    }
+
+    #[test]
+    fn batch_read_shares_line_bounds_across_files() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::write(dir.path().join("a.txt"), "a1\na2\na3\na4\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "b1\nb2\nb3\nb4\n").unwrap();
+        let batch = read(&ctx, &mut journal, 1, &json!({
+            "paths": ["a.txt", "b.txt"], "start_line": 2, "line_count": 2
+        })).unwrap();
+        assert_eq!(batch["status"], "ok", "{batch}");
+        let files = batch["files"].as_array().unwrap();
+        assert_eq!(files[0]["range"]["start_line"], 2, "{files:?}");
+        assert_eq!(files[0]["range"]["end_line"], 3, "{files:?}");
+        let text = files[0]["content"].as_str().unwrap();
+        assert!(text.contains("a2") && text.contains("a3"), "{text}");
+        assert!(!text.contains("a1") && !text.contains("a4"), "{text}");
+
+        let rejected = read(&ctx, &mut journal, 1, &json!({
+            "paths": ["a.txt"], "pattern": "a2"
+        })).unwrap();
+        assert_eq!(rejected["code"], "INVALID_ARGUMENT", "{rejected}");
+    }
 }

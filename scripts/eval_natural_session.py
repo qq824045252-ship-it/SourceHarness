@@ -330,7 +330,7 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--case", choices=CASES, default=SAMPLE_REPORT.name)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--model", default="auto/deepseek-v4.1-flash-1017")
+    parser.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     parser.add_argument("--effort", default="low")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--interrupt-phase", type=int)

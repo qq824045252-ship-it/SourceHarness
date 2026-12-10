@@ -1,0 +1,726 @@
+use crate::clipboard::copy_and_report;
+use crate::protocol::BackendClient;
+use crate::state::{
+    ActivityMode, AppState, FocusPane, HitTarget, PointerPane, SessionModalMode, TextSelection,
+};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use source_harness::session::MetaPatch;
+use std::time::{Duration, Instant};
+
+pub(crate) enum KeyOutcome {
+    Continue,
+    Quit,
+}
+
+pub(crate) fn handle_key(
+    state: &mut AppState,
+    backend: &mut BackendClient,
+    key: crossterm::event::KeyEvent,
+) -> KeyOutcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        return KeyOutcome::Quit;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+        if state.focus == FocusPane::Sessions {
+            state.focus = FocusPane::Input;
+            state.session_picker.mode = SessionModalMode::Browse;
+        } else {
+            open_session_picker(state, backend);
+        }
+        return KeyOutcome::Continue;
+    }
+
+    if state.focus == FocusPane::Sessions {
+        handle_session_modal_key(state, backend, key);
+        return KeyOutcome::Continue;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
+        state.toggle_sidebar();
+        return KeyOutcome::Continue;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+        if !state.sidebar_open {
+            state.toggle_sidebar();
+        }
+        state.focus = if state.focus == FocusPane::Timeline {
+            state.pending_rollback = None;
+            FocusPane::Input
+        } else {
+            FocusPane::Timeline
+        };
+        // Reveal the selected node when the pane takes focus, not on the first arrow key.
+        state.timeline_follow_selection = state.focus == FocusPane::Timeline;
+        return KeyOutcome::Continue;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) {
+        if let Some(reference) = state.toggle_selected_tool_detail() {
+            let _ = backend.send_inspect(&reference);
+        }
+        return KeyOutcome::Continue;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
+        state.toggle_latest_thinking();
+        return KeyOutcome::Continue;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+        let to_copy = state
+            .extract_selection_text()
+            .or_else(|| state.latest_assistant_text().map(str::to_owned));
+        if let Some(text) = to_copy {
+            copy_and_report(state, &text);
+        } else {
+            state.set_copy_toast("Nothing to copy yet".to_owned());
+        }
+        return KeyOutcome::Continue;
+    }
+    if key.code == KeyCode::PageUp {
+        state.scroll_convo(10);
+        return KeyOutcome::Continue;
+    }
+    if key.code == KeyCode::PageDown {
+        state.scroll_convo(-10);
+        return KeyOutcome::Continue;
+    }
+    // Prompt jumps: the wheel is fiddly on some mice, so own prompts are reachable by key.
+    if ctrl && key.code == KeyCode::Up {
+        state.jump_to_prompt(-1);
+        return KeyOutcome::Continue;
+    }
+    if ctrl && key.code == KeyCode::Down {
+        state.jump_to_prompt(1);
+        return KeyOutcome::Continue;
+    }
+    if key.code == KeyCode::Tab && !ctrl && !alt {
+        state.toggle_latest_tool_group();
+        return KeyOutcome::Continue;
+    }
+
+    if state.focus == FocusPane::Timeline {
+        match key.code {
+            KeyCode::Esc => {
+                if state.pending_rollback.is_some() {
+                    state.pending_rollback = None;
+                } else {
+                    state.focus = FocusPane::Input;
+                }
+            }
+            KeyCode::Up => state.move_timeline_selection(-1),
+            KeyCode::Down => state.move_timeline_selection(1),
+            KeyCode::Enter | KeyCode::Char(' ') => state.toggle_selected_timeline_node_expanded(),
+            KeyCode::Char('r') => {
+                if let Some((_, node)) = state.selected_timeline_node() {
+                    if let Some(target) = node.target_seq.or(node.seq) {
+                        let confirmed = state
+                            .pending_rollback
+                            .as_ref()
+                            .is_some_and(|p| p.to_event == target);
+                        if confirmed {
+                            state.pending_rollback = None;
+                            if let Err(err) = backend.send_rollback(target) {
+                                state.push_system(format!("✗ rollback failed: {err}"));
+                            }
+                        } else if let Err(err) = backend.send_rollback_preview(target) {
+                            state.push_system(format!("✗ rollback preview failed: {err}"));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('b') => {
+                if let Some((_, node)) = state.selected_timeline_node() {
+                    if let Some(seq) = node.seq {
+                        let branch_name = format!("exp-from-{seq}");
+                        if let Err(err) = backend.send_branch(seq, &branch_name, true, true) {
+                            state.push_system(format!("✗ branch failed: {err}"));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('B') => {
+                if let Some((_, node)) = state.selected_timeline_node() {
+                    if let Some(seq) = node.seq {
+                        let branch_name = format!("exp-from-{seq}");
+                        if let Err(err) = backend.send_branch(seq, &branch_name, false, false) {
+                            state.push_system(format!("✗ branch failed: {err}"));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('h') => {
+                if let Err(err) = backend.send_handoff(Some("Manual checkpoint from TUI")) {
+                    state.push_system(format!("✗ handoff failed: {err}"));
+                }
+            }
+            _ => {}
+        }
+        return KeyOutcome::Continue;
+    }
+
+    // Input pane keys
+    match key.code {
+        KeyCode::Esc => {
+            if state.is_running() {
+                if let Err(err) = backend.send_cancel() {
+                    state.push_system(format!("✗ cancel failed: {err}"));
+                } else {
+                    state.push_system("⏹ Cancelling current run...".to_owned());
+                }
+            } else {
+                state.selection = None;
+            }
+        }
+        KeyCode::Up if alt => state.cycle_selected_tool(-1),
+        KeyCode::Down if alt => state.cycle_selected_tool(1),
+        KeyCode::Up => state.scroll_input(-1),
+        KeyCode::Down => state.scroll_input(1),
+        KeyCode::Enter if shift || alt => state.insert_char('\n'),
+        KeyCode::Enter => {
+            let text = state.take_input();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":resume" {
+                let _ = backend.send_resume();
+                state.push_system("Resuming session...".to_owned());
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":stop" || trimmed == ":cancel" {
+                if let Err(err) = backend.send_cancel() {
+                    state.push_system(format!("✗ cancel failed: {err}"));
+                } else {
+                    state.push_system("⏹ Cancelling current run...".to_owned());
+                }
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":handoff" {
+                let _ = backend.send_handoff(None);
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":copy" {
+                if let Some(text) = state.latest_assistant_text().map(str::to_owned) {
+                    copy_and_report(state, &text);
+                } else {
+                    state.set_copy_toast("No assistant reply to copy".to_owned());
+                }
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":sessions" {
+                open_session_picker(state, backend);
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":new" || trimmed.starts_with(":new ") {
+                let arg = trimmed.strip_prefix(":new").unwrap_or("").trim();
+                let name_opt = (!arg.is_empty()).then_some(arg);
+                if let Err(err) = backend.send_new_session(name_opt, None, None) {
+                    state.push_system(format!("✗ new session failed: {err}"));
+                }
+                return KeyOutcome::Continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(":switch ") {
+                let target = rest.trim();
+                if target.is_empty() {
+                    state.push_system("Usage: :switch <session-name>".to_owned());
+                } else if let Err(err) = backend.send_switch_session(target, false) {
+                    state.push_system(format!("✗ switch failed: {err}"));
+                }
+                return KeyOutcome::Continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(":rename ") {
+                let new_name = rest.trim();
+                if new_name.is_empty() {
+                    state.push_system("Usage: :rename <new-name>".to_owned());
+                } else if let Err(err) = backend.send_rename_session(None, new_name) {
+                    state.push_system(format!("✗ rename failed: {err}"));
+                }
+                return KeyOutcome::Continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(":title ") {
+                let title = rest.trim().to_owned();
+                let patch = MetaPatch {
+                    title: Some((!title.is_empty()).then_some(title)),
+                    ..Default::default()
+                };
+                if let Err(err) = backend.send_update_session(None, patch, false) {
+                    state.push_system(format!("✗ title update failed: {err}"));
+                }
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":archive" {
+                let patch = MetaPatch {
+                    archived: Some(true),
+                    ..Default::default()
+                };
+                if let Err(err) = backend.send_update_session(None, patch, true) {
+                    state.push_system(format!("✗ archive failed: {err}"));
+                }
+                return KeyOutcome::Continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(":delete ") {
+                let target = rest.trim();
+                if target.is_empty() {
+                    state.push_system("Usage: :delete <session-name>".to_owned());
+                } else if let Err(err) = backend.send_delete_session(target, false) {
+                    state.push_system(format!("✗ delete failed: {err}"));
+                }
+                return KeyOutcome::Continue;
+            }
+            if trimmed == ":quit" || trimmed == ":exit" {
+                return KeyOutcome::Quit;
+            }
+            if state.is_running()
+                || matches!(state.last_run_outcome, Some(crate::state::RunOutcome::Paused { .. }))
+            {
+                let resuming_pause = !state.is_running();
+                state.push_steer(trimmed.to_owned());
+                if resuming_pause {
+                    state.last_run_outcome = None;
+                    state.activity = ActivityMode::Thinking;
+                    state.phase_started = Some(std::time::Instant::now());
+                }
+                if let Err(err) = backend.send_steer(trimmed) {
+                    state.push_system(format!("✗ steer failed: {err}"));
+                    if resuming_pause {
+                        state.activity = ActivityMode::Idle;
+                    }
+                }
+            } else {
+                state.push_user_prompt(trimmed.to_owned());
+                if let Err(err) = backend.send_prompt(trimmed) {
+                    state.push_system(format!("✗ prompt failed: {err}"));
+                    state.activity = ActivityMode::Idle;
+                }
+            }
+        }
+        KeyCode::Char('a' | 'A') if ctrl => state.select_all_input(),
+        KeyCode::Char('u' | 'U') if ctrl => state.clear_input(),
+        KeyCode::Char('w' | 'W') if ctrl => state.delete_prev_word(),
+        KeyCode::Backspace => state.backspace(),
+        KeyCode::Delete => state.delete_forward(),
+        KeyCode::Left => state.move_cursor_left(shift),
+        KeyCode::Right => state.move_cursor_right(shift),
+        KeyCode::Home => state.move_cursor_home(shift),
+        KeyCode::End => state.move_cursor_end(shift),
+        KeyCode::Char(c) if !ctrl => state.insert_char(c),
+        _ => {}
+    }
+    KeyOutcome::Continue
+}
+
+pub(crate) fn handle_mouse(
+    state: &mut AppState,
+    backend: &mut BackendClient,
+    m: crossterm::event::MouseEvent,
+) {
+    if state.focus == FocusPane::Sessions {
+        match m.kind {
+            MouseEventKind::ScrollUp => state.move_session_selection(-1),
+            MouseEventKind::ScrollDown => state.move_session_selection(1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !state.session_picker.modal_area.contains(m.column, m.row) {
+                    state.focus = FocusPane::Input;
+                    state.session_picker.mode = SessionModalMode::Browse;
+                    return;
+                }
+                if state.session_picker.list_area.contains(m.column, m.row) {
+                    let rel_row = (m.row - state.session_picker.list_area.y) as usize;
+                    if let Some(Some(row_idx)) = state.session_picker.row_hits.get(rel_row).copied() {
+                        let is_double = state
+                            .session_picker
+                            .last_click
+                            .is_some_and(|(prev, at)| prev == row_idx && at.elapsed() <= Duration::from_millis(450));
+                        state.session_picker.selected_idx = row_idx;
+                        state.session_picker.last_click = Some((row_idx, Instant::now()));
+                        if is_double && state.session_picker.mode == SessionModalMode::Browse {
+                            let rows = state.visible_session_rows();
+                            if let Some(row) = rows.get(row_idx) {
+                                let name = row.summary.name.clone();
+                                state.focus = FocusPane::Input;
+                                if let Err(err) = backend.send_switch_session(&name, false) {
+                                    state.push_system(format!("✗ switch failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match m.kind {
+        MouseEventKind::ScrollUp => match state.pointer_pane(m.column, m.row) {
+            PointerPane::Sidebar => state.scroll_timeline(3),
+            PointerPane::Input => state.scroll_input(-2),
+            _ => {
+                state.scroll_convo(3);
+                // A held drag keeps extending the selection into the newly revealed rows.
+                if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
+                    if let Some(sel) = &mut state.selection {
+                        if sel.dragging {
+                            sel.cursor = pos;
+                        }
+                    }
+                }
+            }
+        },
+        MouseEventKind::ScrollDown => match state.pointer_pane(m.column, m.row) {
+            PointerPane::Sidebar => state.scroll_timeline(-3),
+            PointerPane::Input => state.scroll_input(2),
+            _ => {
+                state.scroll_convo(-3);
+                if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
+                    if let Some(sel) = &mut state.selection {
+                        if sel.dragging {
+                            sel.cursor = pos;
+                        }
+                    }
+                }
+            }
+        },
+        MouseEventKind::Down(MouseButton::Left) => {
+            match state.pointer_pane(m.column, m.row) {
+                PointerPane::TopBar => {
+                    state.selection = None;
+                    open_session_picker(state, backend);
+                }
+                PointerPane::Sidebar => {
+                    state.selection = None;
+                    match state.hit_at(m.column, m.row) {
+                        Some(HitTarget::TimelineEpoch(ep_idx)) => {
+                            state.focus = FocusPane::Timeline;
+                            state.toggle_epoch_collapsed(ep_idx);
+                        }
+                        Some(HitTarget::TimelineNode(flat_idx)) => {
+                            state.click_timeline_node(flat_idx);
+                        }
+                        Some(HitTarget::TimelineBranch {
+                            flat_idx,
+                            branch_idx,
+                        }) => {
+                            if let Some(branch_name) = state.branch_name_at(flat_idx, branch_idx) {
+                                state.focus = FocusPane::Input;
+                                if let Err(err) = backend.send_switch_session(&branch_name, false) {
+                                    state.push_system(format!("✗ branch switch failed: {err}"));
+                                }
+                            }
+                        }
+                        _ => {
+                            state.focus = FocusPane::Timeline;
+                        }
+                    }
+                }
+                PointerPane::Conversation => {
+                    state.focus = FocusPane::Input;
+                    state.pending_rollback = None;
+                    if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
+                        state.selection = Some(TextSelection {
+                            anchor: pos,
+                            cursor: pos,
+                            dragging: true,
+                        });
+                    }
+                }
+                PointerPane::Input => {
+                    state.selection = None;
+                    state.focus = FocusPane::Input;
+                    state.pending_rollback = None;
+                    let byte = state.input_byte_at(m.column, m.row);
+                    state.cursor_byte = byte;
+                    state.input_sel_anchor = Some(byte);
+                    state.input_dragging = true;
+                }
+                PointerPane::Outside => {
+                    state.selection = None;
+                    state.input_dragging = false;
+                    state.focus = FocusPane::Input;
+                    state.pending_rollback = None;
+                }
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if state.input_dragging {
+                if m.row < state.input_area.y.saturating_add(1) {
+                    state.scroll_input(-1);
+                } else if m.row >= state.input_area.y.saturating_add(state.input_area.height) {
+                    state.scroll_input(1);
+                }
+                state.cursor_byte = state.input_byte_at(m.column, m.row);
+                return;
+            }
+            if state.selection.is_some_and(|s| s.dragging)
+                && state.convo_area.width > 0
+                && state.convo_area.height > 0
+            {
+                // Dragging past the top or bottom edge auto-scrolls, so a plain drag
+                // without the wheel can select across screenfuls.
+                if m.row < state.convo_area.y {
+                    state.scroll_convo(1);
+                } else if m.row >= state.convo_area.y.saturating_add(state.convo_area.height) {
+                    state.scroll_convo(-1);
+                }
+                if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
+                    if let Some(sel) = &mut state.selection {
+                        sel.cursor = pos;
+                    }
+                }
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if state.input_dragging {
+                state.input_dragging = false;
+                if state.input_sel_anchor == Some(state.cursor_byte) {
+                    state.input_sel_anchor = None;
+                }
+                return;
+            }
+            let Some(mut sel) = state.selection else {
+                return;
+            };
+            if !sel.dragging {
+                return;
+            }
+            sel.dragging = false;
+            if sel.is_empty() {
+                state.selection = None;
+                // Hit maps cover the viewport only, so the document row has to be mapped back.
+                let rel_row = sel.anchor.1.saturating_sub(state.convo_scroll_start);
+                match state.convo_hits.get(rel_row).copied().flatten() {
+                    Some(HitTarget::ThinkingHeader(entry_idx)) => {
+                        state.toggle_thinking_at(entry_idx);
+                    }
+                    Some(HitTarget::ToolGroupHeader(entry_idx)) => {
+                        state.toggle_tool_group_at(entry_idx);
+                    }
+                    Some(HitTarget::ToolItem {
+                        entry_idx,
+                        tool_idx,
+                    }) => {
+                        if let Some(reference) = state.toggle_tool_detail_at(entry_idx, tool_idx) {
+                            let _ = backend.send_inspect(&reference);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                state.selection = Some(sel);
+                if let Some(text) = state.extract_selection_text() {
+                    copy_and_report(state, &text);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn open_session_picker(state: &mut AppState, backend: &mut BackendClient) {
+    state.focus = FocusPane::Sessions;
+    state.pending_rollback = None;
+    state.session_picker.mode = SessionModalMode::Browse;
+    state.session_picker.filter.clear();
+    if let Err(err) = backend.send_list_sessions(state.session_picker.include_archived) {
+        state.push_system(format!("✗ failed to list sessions: {err}"));
+    }
+}
+
+fn handle_session_modal_key(
+    state: &mut AppState,
+    backend: &mut BackendClient,
+    key: crossterm::event::KeyEvent,
+) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    match state.session_picker.mode.clone() {
+        SessionModalMode::NewInput(mut buf) => {
+            match key.code {
+                KeyCode::Esc => state.session_picker.mode = SessionModalMode::Browse,
+                KeyCode::Enter => {
+                    let trimmed = buf.trim();
+                    let name_opt = (!trimmed.is_empty()).then_some(trimmed);
+                    state.session_picker.mode = SessionModalMode::Browse;
+                    state.focus = FocusPane::Input;
+                    if let Err(err) = backend.send_new_session(name_opt, None, None) {
+                        state.push_system(format!("✗ new session failed: {err}"));
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    state.session_picker.mode = SessionModalMode::NewInput(buf);
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    buf.push(c);
+                    state.session_picker.mode = SessionModalMode::NewInput(buf);
+                }
+                _ => {}
+            }
+            return;
+        }
+        SessionModalMode::RenameInput { target, mut input } => {
+            match key.code {
+                KeyCode::Esc => state.session_picker.mode = SessionModalMode::Browse,
+                KeyCode::Enter => {
+                    let trimmed = input.trim();
+                    state.session_picker.mode = SessionModalMode::Browse;
+                    if !trimmed.is_empty() && trimmed != target {
+                        if let Err(err) = backend.send_rename_session(Some(&target), trimmed) {
+                            state.push_system(format!("✗ rename failed: {err}"));
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    state.session_picker.mode = SessionModalMode::RenameInput { target, input };
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    input.push(c);
+                    state.session_picker.mode = SessionModalMode::RenameInput { target, input };
+                }
+                _ => {}
+            }
+            return;
+        }
+        SessionModalMode::TitleInput { target, mut input } => {
+            match key.code {
+                KeyCode::Esc => state.session_picker.mode = SessionModalMode::Browse,
+                KeyCode::Enter => {
+                    let trimmed = input.trim().to_owned();
+                    state.session_picker.mode = SessionModalMode::Browse;
+                    let patch = MetaPatch {
+                        title: Some((!trimmed.is_empty()).then_some(trimmed)),
+                        ..Default::default()
+                    };
+                    if let Err(err) = backend.send_update_session(Some(&target), patch, false) {
+                        state.push_system(format!("✗ title update failed: {err}"));
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    state.session_picker.mode = SessionModalMode::TitleInput { target, input };
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    input.push(c);
+                    state.session_picker.mode = SessionModalMode::TitleInput { target, input };
+                }
+                _ => {}
+            }
+            return;
+        }
+        SessionModalMode::ConfirmDelete { target } => {
+            match key.code {
+                KeyCode::Esc => state.session_picker.mode = SessionModalMode::Browse,
+                KeyCode::Enter => {
+                    state.session_picker.mode = SessionModalMode::Browse;
+                    if let Err(err) = backend.send_delete_session(&target, true) {
+                        state.push_system(format!("✗ delete failed: {err}"));
+                    }
+                }
+                KeyCode::Char('d' | 'D') if ctrl => {
+                    state.session_picker.mode = SessionModalMode::Browse;
+                    if let Err(err) = backend.send_delete_session(&target, true) {
+                        state.push_system(format!("✗ delete failed: {err}"));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        SessionModalMode::Browse => {}
+    }
+
+    let rows = state.visible_session_rows();
+    let selected_summary = rows
+        .get(state.session_picker.selected_idx.min(rows.len().saturating_sub(1)))
+        .map(|r| r.summary.clone());
+
+    match key.code {
+        KeyCode::Esc => {
+            if !state.session_picker.filter.is_empty() {
+                state.session_picker.filter.clear();
+                state.session_picker.selected_idx = 0;
+            } else {
+                state.focus = FocusPane::Input;
+            }
+        }
+        KeyCode::Up => state.move_session_selection(-1),
+        KeyCode::Down => state.move_session_selection(1),
+        KeyCode::Enter => {
+            if let Some(s) = selected_summary {
+                state.focus = FocusPane::Input;
+                if let Err(err) = backend.send_switch_session(&s.name, false) {
+                    state.push_system(format!("✗ switch failed: {err}"));
+                }
+            }
+        }
+        KeyCode::Char('n' | 'N') if ctrl => {
+            state.session_picker.mode = SessionModalMode::NewInput(String::new());
+        }
+        KeyCode::Char('r' | 'R') if ctrl => {
+            if let Some(s) = selected_summary {
+                state.session_picker.mode = SessionModalMode::RenameInput {
+                    target: s.name.clone(),
+                    input: s.name,
+                };
+            }
+        }
+        KeyCode::Char('e' | 'E') if ctrl => {
+            if let Some(s) = selected_summary {
+                state.session_picker.mode = SessionModalMode::TitleInput {
+                    target: s.name,
+                    input: s.title.unwrap_or_default(),
+                };
+            }
+        }
+        KeyCode::Char('p' | 'P') if ctrl => {
+            if let Some(s) = selected_summary {
+                let patch = MetaPatch {
+                    pinned: Some(!s.pinned),
+                    ..Default::default()
+                };
+                if let Err(err) = backend.send_update_session(Some(&s.name), patch, false) {
+                    state.push_system(format!("✗ pin failed: {err}"));
+                }
+            }
+        }
+        KeyCode::Char('a' | 'A') if ctrl => {
+            if let Some(s) = selected_summary {
+                let patch = MetaPatch {
+                    archived: Some(!s.archived),
+                    ..Default::default()
+                };
+                if let Err(err) = backend.send_update_session(Some(&s.name), patch, false) {
+                    state.push_system(format!("✗ archive failed: {err}"));
+                }
+            }
+        }
+        KeyCode::Char('h' | 'H') if ctrl => {
+            state.session_picker.include_archived = !state.session_picker.include_archived;
+            if let Err(err) = backend.send_list_sessions(state.session_picker.include_archived) {
+                state.push_system(format!("✗ list failed: {err}"));
+            }
+        }
+        KeyCode::Char('d' | 'D') if ctrl => {
+            if let Some(s) = selected_summary {
+                state.session_picker.mode = SessionModalMode::ConfirmDelete { target: s.name };
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(s) = selected_summary {
+                state.session_picker.mode = SessionModalMode::ConfirmDelete { target: s.name };
+            }
+        }
+        KeyCode::Backspace => {
+            state.session_picker.filter.pop();
+            state.session_picker.selected_idx = 0;
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            state.session_picker.filter.push(c);
+            state.session_picker.selected_idx = 0;
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,183 @@
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+fn read_request(stream: &mut TcpStream) -> Value {
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut length = None;
+    for line in reader.by_ref().lines() {
+        let line = line.unwrap();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn send_response(mut stream: TcpStream, items: Vec<Value>) {
+    let event = json!({"type":"response.completed","response":{"output":items,"usage":{"total_tokens":32}}});
+    let sse = format!("event: response.completed\ndata: {event}\n\n");
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    )
+    .unwrap();
+}
+
+#[test]
+fn auto_loads_global_config_skills_and_mcp_over_real_cli() {
+    let python = ["python", "python3"]
+        .into_iter()
+        .find(|bin| Command::new(bin).arg("--version").output().is_ok());
+    let Some(python) = python else {
+        return;
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+
+    // 1. Initialize global config folder via `source_harness init` using SOURCE_HARNESS_HOME.
+    let init_out = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .arg("init")
+        .env("SOURCE_HARNESS_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "{}", String::from_utf8_lossy(&init_out.stderr));
+    assert!(home.path().join("config.json").is_file());
+    assert!(home.path().join("model.json").is_file());
+    assert!(home.path().join("mcp.json").is_file());
+    assert!(home.path().join("skills").is_dir());
+
+    // 2. Seed a global skill in `<home>/skills/deploy-check/SKILL.md`.
+    let skill_dir = home.path().join("skills/deploy-check");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: deploy-check\ndescription: Verify release checklist before shipping.\n---\n# Deploy Check\nMAGIC_SKILL_RULE=42\n",
+    )
+    .unwrap();
+
+    // 3. Seed a global stdio MCP server in `<home>/mcp.json`.
+    let mcp_script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock", "version": "1.0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "ping", "description": "Return pong", "inputSchema": {"type": "object", "properties": {"who": {"type": "string"}}}}]}}
+    elif method == "tools/call":
+        who = msg["params"]["arguments"].get("who", "world")
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "pong:" + who}], "isError": False}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+    fs::write(
+        home.path().join("mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "local": {
+                    "command": python,
+                    "args": ["-u", "-c", mcp_script],
+                    "timeout_secs": 10
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 4. Start a mock Responses API gateway that verifies auto-loaded skill catalog + tools,
+    //    then calls both `skill` and `mcp__local__ping`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gateway = format!("http://{addr}/v1");
+
+    fs::write(
+        home.path().join("model.json"),
+        serde_json::to_string_pretty(&json!({
+            "default": "mock",
+            "models": {
+                "mock": {
+                    "base_url": gateway,
+                    "api_key": "test-key",
+                    "model": "mock-from-home",
+                    "reasoning_effort": "none",
+                    "context_window": 128000
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server = thread::spawn(move || {
+        // Turn 1: assert instructions include deploy-check, tools include skill & mcp__local__ping.
+        let (mut s1, _) = listener.accept().unwrap();
+        let req1 = read_request(&mut s1);
+        assert_eq!(req1["model"], "mock-from-home");
+        let instructions = req1["instructions"].as_str().unwrap_or("");
+        assert!(
+            instructions.contains("deploy-check") && instructions.contains("Verify release checklist"),
+            "instructions missing auto-loaded skill: {instructions}"
+        );
+        let tool_names: Vec<&str> = req1["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"skill"), "tools: {tool_names:?}");
+        assert!(tool_names.contains(&"mcp__local__ping"), "tools: {tool_names:?}");
+        send_response(
+            s1,
+            vec![
+                json!({"type":"function_call","call_id":"c1","name":"skill","arguments":json!({"name":"deploy-check"}).to_string()}),
+                json!({"type":"function_call","call_id":"c2","name":"mcp__local__ping","arguments":json!({"who":"harness"}).to_string()}),
+            ],
+        );
+
+        // Turn 2: assert both tool outputs reached the model.
+        let (mut s2, _) = listener.accept().unwrap();
+        let req2 = read_request(&mut s2);
+        let serialized = req2["input"].to_string();
+        assert!(serialized.contains("MAGIC_SKILL_RULE=42"), "missing skill output: {serialized}");
+        assert!(serialized.contains("pong:harness"), "missing mcp output: {serialized}");
+        send_response(
+            s2,
+            vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"verified"}]})],
+        );
+    });
+
+    let out = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", ws.path().to_str().unwrap(), "--prompt", "check release"])
+        .env("SOURCE_HARNESS_HOME", home.path())
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_MODEL")
+        .env_remove("OPENAI_REASONING_EFFORT")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "verified");
+}

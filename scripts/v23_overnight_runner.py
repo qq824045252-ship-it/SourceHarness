@@ -332,7 +332,7 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0, help="Cap total cases (0 = all)")
     ap.add_argument("--filter", default="", help="Only run cases matching substring")
     ap.add_argument("--base-url", default="http://127.0.0.1:3425/v1")
-    ap.add_argument("--model", default="auto/deepseek-v4.1-flash-1017")
+    ap.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     ap.add_argument("--key", default="loopback-benchmark")
     ap.add_argument("--timeout", type=int, default=360)
     args = ap.parse_args()

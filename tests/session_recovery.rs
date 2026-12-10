@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn request(stream: &mut TcpStream) -> Value {
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -46,6 +46,7 @@ fn answer(text: &str) -> Value {
 fn start_chat(root: &Path, gateway: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_source_harness"))
         .args(["chat", "--root", root.to_str().unwrap(), "--session", "acceptance"])
+        .env("SOURCE_HARNESS_HOME", root.join(".sourceharness-test-home"))
         .env("OPENAI_BASE_URL", gateway)
         .env("OPENAI_MODEL", "fixture")
         .env_remove("SOURCE_HARNESS_TEST_INTERRUPT")
@@ -78,6 +79,21 @@ fn session_events(root: &Path) -> Vec<Value> {
     raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
+fn await_final_response(root: &Path, text: &str) {
+    let path = root.join(".sourceharness/sessions/acceptance/events.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let recorded = fs::read_to_string(&path).ok().is_some_and(|raw| {
+            raw.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|event| event["kind"] == "model_response" && event["data"]["final_text"] == text)
+        });
+        if recorded { return; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the session never recorded the final response `{text}`");
+}
+
 fn user_texts(input: &Value) -> Vec<&str> {
     input
         .as_array()
@@ -97,6 +113,7 @@ fn invoke_with_interruption(root: &Path, gateway: &str, interrupt: Option<&str>,
     command
         .args(args)
         .args(["--root", root.to_str().unwrap(), "--session", "acceptance"])
+        .env("SOURCE_HARNESS_HOME", root.join(".sourceharness-test-home"))
         .env("OPENAI_BASE_URL", gateway)
         .env("OPENAI_MODEL", "fixture")
         .env_remove("SOURCE_HARNESS_TEST_INTERRUPT");
@@ -186,7 +203,7 @@ fn acknowledged_prompt_and_steer_survive_a_stop_during_the_model_request() {
 #[test]
 fn a_followup_waits_until_a_paused_run_resumes_and_finishes() {
     let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("notes.txt"), "0123456789".repeat(8)).unwrap();
+    fs::write(root.path().join("notes.txt"), "0123456789".repeat(25)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
     let (upstream, started) = mpsc::channel();
@@ -197,7 +214,7 @@ fn a_followup_waits_until_a_paused_run_resumes_and_finishes() {
         upstream.send(()).unwrap();
         accepted.recv_timeout(Duration::from_secs(10)).unwrap();
         respond(initial, call("count_1", "read", json!({"path":"notes.txt","start_byte":0,"end_byte":1})));
-        let limit = source_harness::transport::GatewayConfig::default().max_turns;
+        let limit = 10usize;
         for turn in 2..=limit {
             let (mut pending, _) = listener.accept().unwrap();
             let body = request(&mut pending);
@@ -216,7 +233,17 @@ fn a_followup_waits_until_a_paused_run_resumes_and_finishes() {
         respond(followup, answer("B done."));
     });
 
-    let mut child = start_chat(root.path(), &gateway);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["chat", "--root", root.path().to_str().unwrap(), "--session", "acceptance", "--max-turns", "10"])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env_remove("SOURCE_HARNESS_TEST_INTERRUPT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let logs = chat_logs(&mut child);
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, "Task A").unwrap();
@@ -302,6 +329,62 @@ fn continuation_preserves_sent_and_queued_steer_positions() {
     let reloaded = invoke(root.path(), &gateway, false, &["agent", "--resume"]);
     assert!(reloaded.status.success(), "{}", String::from_utf8_lossy(&reloaded.stderr));
     assert_eq!(String::from_utf8_lossy(&reloaded.stdout).trim(), "Continued.");
+}
+
+// A journal written before the reasoning filter recorded steer positions from the unfiltered
+// input. Replay now projects fewer items, so the absolute indices no longer line up; they are
+// diagnostics of the original send, not an invariant the session must be able to re-derive.
+#[test]
+fn a_journal_written_before_the_reasoning_filter_still_replays_its_steering() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (upstream, started) = mpsc::channel();
+    let (release, first_accepted) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut initial, _) = listener.accept().unwrap();
+        assert_eq!(user_texts(&request(&mut initial)["input"]), ["Task A"]);
+        upstream.send(1).unwrap();
+        first_accepted.recv_timeout(Duration::from_secs(10)).unwrap();
+        respond(initial, answer("Interim response"));
+
+        let (mut second, _) = listener.accept().unwrap();
+        assert_eq!(user_texts(&request(&mut second)["input"]), ["Task A", "Keep the prefix"]);
+        respond(second, answer("Done."));
+    });
+    let mut child = start_chat(root.path(), &gateway);
+    let logs = chat_logs(&mut child);
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "Task A").unwrap();
+    assert_eq!(started.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+    writeln!(stdin, ":steer Keep the prefix").unwrap();
+    await_log(&logs, "Correction received.");
+    release.send(()).unwrap();
+    server.join().unwrap();
+    await_final_response(root.path(), "Done.");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(stdin);
+
+    let path = root.path().join(".sourceharness/sessions/acceptance/events.jsonl");
+    let raw = fs::read_to_string(&path).unwrap();
+    let mut rewritten = String::new();
+    let mut steered = 0;
+    for line in raw.lines() {
+        let mut event: Value = serde_json::from_str(line).unwrap();
+        if event["kind"] == "model_request" && event["data"]["steer_input_indices"].is_array() {
+            event["data"]["steer_input_indices"] = json!([211]);
+            steered += 1;
+        }
+        rewritten.push_str(&serde_json::to_string(&event).unwrap());
+        rewritten.push('\n');
+    }
+    assert_eq!(steered, 1, "the fixture must record exactly one steered request");
+    fs::write(&path, rewritten).unwrap();
+
+    let resumed = invoke(root.path(), &gateway, false, &["agent", "--resume"]);
+    assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
+    assert_eq!(String::from_utf8_lossy(&resumed.stdout).trim(), "Done.");
 }
 
 #[test]
@@ -561,7 +644,7 @@ fn compact_resumes_past_the_old_limit_without_turn_reminders() {
     let root = fixture.path().join("workspace");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("short.txt"), "short\n").unwrap();
-    fs::write(root.join("long.txt"), "line\n".repeat(2800)).unwrap();
+    fs::write(root.join("long.txt"), "line\n".repeat(30_000)).unwrap();
     let checks = fixture.path().join("checks.json");
     fs::write(&checks, json!({
         "acceptance":{"program":env!("CARGO_BIN_EXE_source_harness"),"args":["--help"]}
@@ -570,8 +653,8 @@ fn compact_resumes_past_the_old_limit_without_turn_reminders() {
     let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut prior = None;
-        let limit = source_harness::transport::GatewayConfig::default().max_turns;
-        assert_eq!(limit, 50);
+        assert_eq!(source_harness::transport::GatewayConfig::default().max_turns, 0);
+        let limit = 20usize;
         for round in 1..=limit {
             let (stream, req) = compact_round(&listener, &mut prior);
             assert!(!req["input"].to_string().contains("[Budget"));
@@ -587,7 +670,7 @@ fn compact_resumes_past_the_old_limit_without_turn_reminders() {
                 }
                 1 => {
                     assert!(last_output(&req).contains("More: read("));
-                    assert!(last_output(&req).len() <= 8192);
+                    assert!(last_output(&req).len() <= source_harness::budget::MAX_RESPONSE_BYTES);
                     respond(stream, call("validate_late", "validate", json!({"check":null,"limit":1})));
                 }
                 2 => respond(stream, call("last_batch", "read", json!({"paths":["short.txt","long.txt"]}))),
@@ -598,9 +681,9 @@ fn compact_resumes_past_the_old_limit_without_turn_reminders() {
         assert!(!last_output(&req).contains("[Budget"));
         respond(stream, answer("Validated and finished."));
     });
-    let stopped = invoke(&root, &gateway, true, &["agent", "--checks", checks.to_str().unwrap(), "--prompt", "Inspect and verify."]);
+    let stopped = invoke(&root, &gateway, true, &["agent", "--checks", checks.to_str().unwrap(), "--max-turns", "20", "--prompt", "Inspect and verify."]);
     assert_eq!(stopped.status.code(), Some(86), "{}", String::from_utf8_lossy(&stopped.stderr));
-    let args = ["agent", "--checks", checks.to_str().unwrap(), "--resume"];
+    let args = ["agent", "--checks", checks.to_str().unwrap(), "--max-turns", "20", "--resume"];
     let paused = invoke(&root, &gateway, false, &args);
     assert!(!paused.status.success());
     assert!(String::from_utf8_lossy(&paused.stderr).contains("Model turn limit reached"));
@@ -697,14 +780,16 @@ fn compact_guard_pauses_and_chat_accepts_steer() {
         let mut prior = None;
         let (stream, _) = compact_round(&listener, &mut prior);
         respond_many(stream, vec![call("first", "validate", json!({})), call("same_round", "validate", json!({}))]);
-        let (stream, req) = compact_round(&listener, &mut prior);
-        assert!(last_output(&req).starts_with("FAIL acceptance"));
-        assert!(!last_output(&req).contains("VALIDATION_OSCILLATION"));
-        respond(stream, call("second", "validate", json!({})));
+        for round in 2..=9 {
+            let (stream, req) = compact_round(&listener, &mut prior);
+            assert!(last_output(&req).starts_with("FAIL acceptance"));
+            assert!(!last_output(&req).contains("VALIDATION_OSCILLATION"));
+            respond(stream, call(&format!("round_{round}"), "validate", json!({})));
+        }
         let (stream, req) = compact_round(&listener, &mut prior);
         assert!(last_output(&req).contains("VALIDATION_OSCILLATION"));
         respond_many(stream, vec![
-            call("third", "validate", json!({})),
+            call("tenth", "validate", json!({})),
             call("skipped", "write", json!({"path":"unexpected.txt","content":"unwanted"})),
         ]);
         let (stream, req) = compact_round(&listener, &mut prior);
@@ -720,6 +805,7 @@ fn compact_guard_pauses_and_chat_accepts_steer() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("Loop guard paused"));
     let mut chat = Command::new(env!("CARGO_BIN_EXE_source_harness"))
         .args(["chat", "--root", root.to_str().unwrap(), "--session", "acceptance", "--checks", path])
+        .env("SOURCE_HARNESS_HOME", root.join(".sourceharness-test-home"))
         .env("OPENAI_BASE_URL", &gateway)
         .env("OPENAI_MODEL", "fixture")
         .stdin(Stdio::piped())
@@ -750,9 +836,9 @@ fn compact_exec_runs_in_workspace_handles_timeout_and_folds_output() {
     let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
 
     let long_cmd = if cfg!(windows) {
-        "python -c \"print('x' * 2500); print('FOLDED_TAIL')\""
+        "python -c \"print('x' * 35000); print('FOLDED_TAIL')\""
     } else {
-        "python3 -c \"print('x' * 2500); print('FOLDED_TAIL')\""
+        "python3 -c \"print('x' * 35000); print('FOLDED_TAIL')\""
     };
     let sleep_cmd = if cfg!(windows) {
         "python -c \"import time; time.sleep(10)\""
@@ -788,9 +874,9 @@ fn compact_exec_runs_in_workspace_handles_timeout_and_folds_output() {
         assert!(last_output(&req).starts_with("EXEC_TIMEOUT"), "{}", last_output(&req));
 
         respond_many(stream, vec![
-            call("too_long", "exec", json!({"command":"#".repeat(32769)})),
-            call("over_timeout", "exec", json!({"command": ok_cmd, "timeout_seconds": 301})),
-            call("max_timeout", "exec", json!({"command": ok_cmd, "timeout_seconds": 300})),
+            call("too_long", "exec", json!({"command":"#".repeat(131_073)})),
+            call("over_timeout", "exec", json!({"command": ok_cmd, "timeout_seconds": 1801})),
+            call("max_timeout", "exec", json!({"command": ok_cmd, "timeout_seconds": 1800})),
         ]);
         let (stream, req) = compact_round(&listener, &mut prior);
         let items = req["input"].as_array().unwrap();
@@ -807,7 +893,7 @@ fn compact_exec_runs_in_workspace_handles_timeout_and_folds_output() {
     assert!(events.iter().any(|event| event["kind"] == "exec_receipt" && event["data"]["delivery"] == "folded"));
     let timeouts: Vec<_> = events.iter().filter(|event| event["kind"] == "exec_intent")
         .map(|event| event["data"]["timeout_seconds"].as_u64().unwrap()).collect();
-    assert_eq!(timeouts, [60, 1, 300]);
+    assert_eq!(timeouts, [300, 1, 1800]);
 }
 
 #[test]
@@ -933,14 +1019,24 @@ fn phase2_intra_turn_parallel_validation_and_phase3_prefix_preserving_branch() {
     fs::write(root.join("note.txt"), "init\n").unwrap();
     let ext = tempfile::tempdir().unwrap();
     let checks = ext.path().join("checks.json");
+    let ready_a = ext.path().join("val_a.ready");
+    let ready_b = ext.path().join("val_b.ready");
     #[cfg(windows)]
     {
-        let make_slow = |name: &str| {
+        let make_barrier = |name: &str, own: &std::path::Path, peer: &std::path::Path| {
             let p = ext.path().join(format!("{name}.cmd"));
-            fs::write(&p, "@echo off\r\nping -n 2 127.0.0.1 > nul\r\nfindstr /C:\"good\" note.txt > nul\r\n").unwrap();
+            let script = format!(
+                "@echo off\r\necho ok > \"{}\"\r\nset /a n=0\r\n:wait\r\nif exist \"{}\" goto ready\r\nset /a n+=1\r\nif %n% GEQ 15 exit /b 1\r\nping -n 2 127.0.0.1 > nul\r\ngoto wait\r\n:ready\r\nfindstr /C:\"good\" note.txt > nul\r\n",
+                own.display(),
+                peer.display(),
+            );
+            fs::write(&p, script).unwrap();
             p
         };
-        let (sa, sb) = (make_slow("slow_a"), make_slow("slow_b"));
+        let (sa, sb) = (
+            make_barrier("slow_a", &ready_a, &ready_b),
+            make_barrier("slow_b", &ready_b, &ready_a),
+        );
         let cmd_exe = std::env::var("COMSPEC").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_owned());
         fs::write(&checks, serde_json::to_vec(&json!({
             "slow_a": {"program": cmd_exe, "args": ["/C", sa.to_str().unwrap()], "description": "Slow check A"},
@@ -950,13 +1046,21 @@ fn phase2_intra_turn_parallel_validation_and_phase3_prefix_preserving_branch() {
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        let make_slow = |name: &str| {
+        let make_barrier = |name: &str, own: &std::path::Path, peer: &std::path::Path| {
             let p = ext.path().join(format!("{name}.sh"));
-            fs::write(&p, "#!/bin/sh\nsleep 0.5\ngrep -q good note.txt\n").unwrap();
+            let script = format!(
+                "#!/bin/sh\n: > \"{}\"\ni=0\nwhile [ ! -f \"{}\" ]; do\n  i=$((i + 1))\n  [ \"$i\" -ge 150 ] && exit 1\n  sleep 0.1\ndone\ngrep -q good note.txt\n",
+                own.display(),
+                peer.display(),
+            );
+            fs::write(&p, script).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let (sa, sb) = (make_slow("slow_a"), make_slow("slow_b"));
+        let (sa, sb) = (
+            make_barrier("slow_a", &ready_a, &ready_b),
+            make_barrier("slow_b", &ready_b, &ready_a),
+        );
         fs::write(&checks, serde_json::to_vec(&json!({
             "slow_a": {"program": sa.to_str().unwrap(), "args": [], "description": "Slow check A"},
             "slow_b": {"program": sb.to_str().unwrap(), "args": [], "description": "Slow check B"}
@@ -977,27 +1081,21 @@ fn phase2_intra_turn_parallel_validation_and_phase3_prefix_preserving_branch() {
         let (stream, _) = compact_round(&listener, &mut prior);
         respond(stream, call("e_good", "edit", json!({"path":"note.txt","changes":[{"old_text":"init","new_text":"good"}]})));
         let (stream, _) = compact_round(&listener, &mut prior);
-        let t0 = std::time::Instant::now();
         respond_many(stream, vec![
             call("val_a", "validate", json!({"check":"slow_a"})),
             call("val_b", "validate", json!({"check":"slow_b"})),
         ]);
         let (stream, req) = compact_round(&listener, &mut prior);
-        let wall_ms = t0.elapsed().as_millis();
         let items = req["input"].as_array().unwrap();
         let out_a = &items[items.len() - 2];
         let out_b = &items[items.len() - 1];
         assert_eq!(out_a["call_id"], "val_a");
         assert_eq!(out_b["call_id"], "val_b");
+        // Both checks block on each other's .ready file, so PASS on both proves
+        // true concurrent execution independent of CI CPU/scheduling jitter.
         assert!(out_a["output"].as_str().unwrap().starts_with("PASS slow_a"));
         assert!(out_b["output"].as_str().unwrap().starts_with("PASS slow_b"));
         let evs = session_events(&root_for_server);
-        let elapsed_sum: u128 = evs.iter()
-            .filter(|e| e["kind"] == "tool_result" && (e["data"]["call_id"] == "val_a" || e["data"]["call_id"] == "val_b"))
-            .filter_map(|e| e["data"]["elapsed_ms"].as_u64())
-            .map(u128::from)
-            .sum();
-        assert!(wall_ms < elapsed_sum, "expected parallel wall_ms ({wall_ms}) < sum ({elapsed_sum})");
         *saved_prefix_srv.lock().unwrap() = items.clone();
         *good_seq_srv.lock().unwrap() = evs.last().unwrap()["seq"].as_u64().unwrap() as usize;
 
@@ -1040,10 +1138,10 @@ fn phase2_intra_turn_parallel_validation_and_phase3_prefix_preserving_branch() {
     });
     let res2 = Command::new(env!("CARGO_BIN_EXE_source_harness"))
         .args(["agent", "--root", root.to_str().unwrap(), "--session", "alt", "--checks", checks.to_str().unwrap(), "--resume"])
+        .env("SOURCE_HARNESS_HOME", root.join(".sourceharness-test-home"))
         .env("OPENAI_BASE_URL", &gateway)
         .env("OPENAI_API_KEY", "fixture-key")
         .env("OPENAI_MODEL", "fixture")
-        .env("OPENAI_REASONING_EFFORT", "low")
         .env_remove("SOURCE_HARNESS_TEST_INTERRUPT")
         .output().unwrap();
     assert!(res2.status.success(), "{}", String::from_utf8_lossy(&res2.stderr));
@@ -1130,4 +1228,519 @@ fn refuses_to_finish_a_changeset_whose_file_moved_meanwhile() {
     assert_eq!(recovered[0]["data"]["status"], "conflict");
     assert_eq!(recovered[0]["data"]["path"], "b.txt");
     assert_eq!(events.iter().filter(|e| e["kind"] == "changeset_receipt").count(), 0);
+}
+
+#[test]
+fn retries_transient_500_and_503_before_succeeding() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for status in ["HTTP/1.1 500 Internal Server Error", "HTTP/1.1 503 Service Unavailable"] {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = request(&mut s);
+            write!(s, "{status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+        let (mut ok_stream, _) = listener.accept().unwrap();
+        let _ = request(&mut ok_stream);
+        respond(ok_stream, answer("Recovered after retries."));
+    });
+
+    let done = invoke(root.path(), &gateway, false, &["agent", "--prompt", "Say hello."]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "Recovered after retries.");
+    server.join().unwrap();
+
+    let events = session_events(root.path());
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_error").count(), 2);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_request").count(), 3);
+}
+
+#[test]
+fn replays_reasoning_summaries_and_requests_encrypted_content() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "alpha\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let body = request(&mut first);
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        respond_many(first, vec![
+            json!({
+                "type": "reasoning", "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "CHECKPOINT_TOKEN"}],
+            }),
+            call("read-1", "read", json!({"path": "a.txt"})),
+        ]);
+        let (mut second, _) = listener.accept().unwrap();
+        let body = request(&mut second);
+        let replayed = body["input"].as_array().unwrap().iter().any(|item| {
+            item["type"] == "reasoning"
+                && item["summary"][0]["text"] == "CHECKPOINT_TOKEN"
+        });
+        assert!(replayed, "reasoning summary must survive into the next request: {body}");
+        respond(second, answer("Checkpoint preserved."));
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "acceptance", "--prompt", "Inspect."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env("OPENAI_REASONING_EFFORT", "low")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Checkpoint preserved.");
+    server.join().unwrap();
+}
+
+#[test]
+fn retries_an_upstream_524_proxy_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut failed, _) = listener.accept().unwrap();
+        let _ = request(&mut failed);
+        let payload = json!({
+            "type": "response.failed",
+            "response": {"error": {"code": "server_error", "message": "HTTP 524 Proxy Read Timeout"}},
+        });
+        let sse = format!("event: response.failed\ndata: {payload}\n\n");
+        write!(failed, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+        let (mut ok, _) = listener.accept().unwrap();
+        let _ = request(&mut ok);
+        respond(ok, answer("Recovered after 524."));
+    });
+    let done = invoke(root.path(), &gateway, false, &["agent", "--prompt", "Say hello."]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "Recovered after 524.");
+    server.join().unwrap();
+    let events = session_events(root.path());
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_error").count(), 1);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_request").count(), 2);
+}
+
+#[test]
+fn partial_sse_keeps_completed_tool_calls_and_continues() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "alpha\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let _ = request(&mut first);
+        let item = json!({
+            "type": "function_call", "call_id": "read-1", "name": "read",
+            "arguments": "{\"path\":\"a.txt\"}",
+        });
+        let sse = format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item})
+        );
+        write!(first, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+        let (mut second, _) = listener.accept().unwrap();
+        let body = request(&mut second);
+        assert!(last_output(&body).contains("alpha"), "the completed read call must be replayed: {body}");
+        respond(second, answer("Partial turn completed."));
+    });
+    let done = invoke(root.path(), &gateway, false, &["agent", "--prompt", "Inspect a.txt."]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "Partial turn completed.");
+    server.join().unwrap();
+    let events = session_events(root.path());
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_partial").count(), 1);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_error").count(), 0);
+}
+
+#[test]
+fn omits_the_include_field_when_a_gateway_rejects_it() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut rejected, _) = listener.accept().unwrap();
+        let body = request(&mut rejected);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        let error = json!({"error": {"message": "Unknown parameter: include"}}).to_string();
+        write!(rejected, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len()).unwrap();
+        let (mut fallback, _) = listener.accept().unwrap();
+        let body = request(&mut fallback);
+        assert!(body.get("include").is_none(), "the retry must drop include: {body}");
+        respond(fallback, answer("Fallback accepted."));
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "acceptance", "--prompt", "Inspect."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env("OPENAI_REASONING_EFFORT", "low")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Fallback accepted.");
+    server.join().unwrap();
+}
+
+#[test]
+fn strips_plaintext_reasoning_without_dropping_include_on_strict_400() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("note.txt"), "hello\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        // Turn 1: return a plaintext-only reasoning item (no encrypted_content) + tool call.
+        let (mut t1, _) = listener.accept().unwrap();
+        let b1 = request(&mut t1);
+        assert_eq!(b1["include"], json!(["reasoning.encrypted_content"]));
+        respond_many(
+            t1,
+            vec![
+                json!({"type":"reasoning","id":"rs_plain_1","summary":[{"type":"summary_text","text":"need note"}]}),
+                call("c1", "read", json!({"path":"note.txt"})),
+            ],
+        );
+
+        // Turn 2 attempt 1: strict endpoint rejects plaintext reasoning item lacking encrypted_content.
+        let (mut t2_fail, _) = listener.accept().unwrap();
+        let b2_fail = request(&mut t2_fail);
+        assert_eq!(b2_fail["include"], json!(["reasoning.encrypted_content"]));
+        assert!(b2_fail["input"].as_array().unwrap().iter().any(|i| i["id"] == "rs_plain_1"));
+        let err = json!({"error": {"message": "Item of type 'reasoning' was provided without its required 'encrypted_content'."}}).to_string();
+        write!(
+            t2_fail,
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+            err.len()
+        )
+        .unwrap();
+
+        // Turn 2 retry: must KEEP `include` and strip the plaintext reasoning item.
+        let (mut t2_ok, _) = listener.accept().unwrap();
+        let b2_ok = request(&mut t2_ok);
+        assert_eq!(b2_ok["include"], json!(["reasoning.encrypted_content"]), "must NOT disable include on reasoning-item 400: {b2_ok}");
+        assert!(
+            !b2_ok["input"].as_array().unwrap().iter().any(|i| i["type"] == "reasoning"),
+            "plaintext reasoning must be stripped on retry: {b2_ok}"
+        );
+        respond_many(
+            t2_ok,
+            vec![
+                json!({"type":"reasoning","id":"rs_plain_2","summary":[{"type":"summary_text","text":"second"}]}),
+                call("c2", "read", json!({"path":"note.txt","force":true})),
+            ],
+        );
+
+        // Turn 3: remembered strictness—keeps `include`, already omits plaintext reasoning on first try.
+        let (mut t3, _) = listener.accept().unwrap();
+        let b3 = request(&mut t3);
+        assert_eq!(b3["include"], json!(["reasoning.encrypted_content"]));
+        assert!(
+            !b3["input"].as_array().unwrap().iter().any(|i| i["type"] == "reasoning"),
+            "later turn should omit plaintext reasoning up front: {b3}"
+        );
+        respond(t3, answer("Strict endpoint ok."));
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "strict400", "--prompt", "Read note."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env("OPENAI_REASONING_EFFORT", "low")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Strict endpoint ok.");
+    server.join().unwrap();
+}
+
+#[test]
+fn handoff_retries_transient_524_and_keeps_semantic_note() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("note.txt"), "hello\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        // Turn 1: report input_tokens above HardBudget (82% of 10_000 = 8_200) and call read.
+        let (mut t1, _) = listener.accept().unwrap();
+        let _ = request(&mut t1);
+        let event = json!({
+            "type": "response.completed",
+            "response": {
+                "output": [call("c1", "read", json!({"path": "note.txt"}))],
+                "usage": {"input_tokens": 9000, "output_tokens": 20, "total_tokens": 9020}
+            }
+        });
+        let sse = format!("event: response.completed\ndata: {event}\n\n");
+        write!(
+            t1,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        )
+        .unwrap();
+
+        // Handoff semantic note attempt 1: transient 524 proxy timeout.
+        let (mut h1, _) = listener.accept().unwrap();
+        let _ = request(&mut h1);
+        write!(
+            h1,
+            "HTTP/1.1 524 Origin Time-out\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout"
+        )
+        .unwrap();
+
+        // Handoff semantic note attempt 2: succeeds with valid JSON note.
+        let (mut h2, _) = listener.accept().unwrap();
+        let _ = request(&mut h2);
+        let note_json = json!({
+            "completed": ["Read note.txt"],
+            "in_progress": "Preparing final reply",
+            "remaining": ["Answer user"],
+            "decisions": ["Keep concise"],
+            "dead_ends": [],
+            "supersedes": [],
+            "next_reads": []
+        })
+        .to_string();
+        respond(h2, answer(&note_json));
+
+        // Turn 2 (new epoch): verify the seed carries the semantic note rather than degrading.
+        let (mut t2, _) = listener.accept().unwrap();
+        let b2 = request(&mut t2);
+        let seed = b2["input"][0]["content"].as_str().unwrap_or("");
+        assert!(seed.contains("Read note.txt"), "handoff seed should include retried semantic note: {seed}");
+        assert!(seed.contains("Preparing final reply"), "handoff seed should include in_progress: {seed}");
+        respond(t2, answer("Handoff retried cleanly."));
+    });
+
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "handoff524", "--prompt", "Read note."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env("OPENAI_CONTEXT_WINDOW", "10000")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Handoff retried cleanly.");
+    server.join().unwrap();
+
+    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/handoff524/events.jsonl")).unwrap();
+    let handoff = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["kind"] == "handoff")
+        .expect("expected a handoff event");
+    assert_eq!(handoff["data"]["degraded"], false, "handoff should succeed after retry: {handoff}");
+}
+
+#[test]
+fn cancel_interrupts_request_retry_backoff_immediately() {
+    use std::sync::atomic::Ordering;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let server = std::thread::spawn(move || {
+        // Return a retryable HTTP 524 on attempt 1 so Session::request enters backoff sleep.
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = request(&mut stream);
+        let body = "timeout";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 524 Origin Time-out\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+
+    let mut session = source_harness::session::Session::open(
+        root.path(),
+        "cancel-retry",
+        source_harness::session::Options::default(),
+    )
+    .unwrap();
+    let cancel = session.cancel_handle();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::Relaxed);
+    });
+
+    let client = source_harness::transport::ResponsesClient::new(source_harness::transport::GatewayConfig {
+        base_url,
+        api_key: "test-key".to_owned(),
+        model: "fixture".to_owned(),
+        reasoning_effort: None,
+        max_turns: 5,
+        timeout_secs: 5,
+        context_window: 0,
+        handoff_soft_pct: 65,
+        handoff_hard_pct: 82,
+        rot_gc_pct: 0,
+        max_handoffs_per_run: 5,
+    });
+
+    let started = Instant::now();
+    let err = session.run(&client, Some("Hi")).unwrap_err();
+    let elapsed = started.elapsed();
+    cancel_thread.join().unwrap();
+    server.join().unwrap();
+
+    assert!(err.contains("cancelled"), "expected cancellation error, got: {err}");
+    assert!(elapsed < Duration::from_secs(2), "cancel should abort retry backoff quickly, took {elapsed:?}");
+    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/cancel-retry/events.jsonl")).unwrap();
+    let paused = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .any(|e| e["kind"] == "paused" && e["data"]["reason"] == "USER_CANCELLED");
+    assert!(paused, "expected USER_CANCELLED paused event in journal");
+}
+
+#[test]
+fn context_length_exceeded_400_triggers_emergency_handoff_once() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("note.txt"), "hello\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        // Turn 1: call read.
+        let (mut t1, _) = listener.accept().unwrap();
+        let _ = request(&mut t1);
+        respond(t1, call("c1", "read", json!({"path": "note.txt"})));
+
+        // Turn 2 attempt 1: simulate unexpected context_length_exceeded 400.
+        let (mut t2_fail, _) = listener.accept().unwrap();
+        let _ = request(&mut t2_fail);
+        let err = json!({"error": {"code": "context_length_exceeded", "message": "Your input exceeds the context window of this model."}}).to_string();
+        write!(
+            t2_fail,
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+            err.len()
+        )
+        .unwrap();
+
+        // Turn 2 retry: must skip request_semantic_note and send the deterministic handoff seed directly!
+        let (mut t2_ok, _) = listener.accept().unwrap();
+        let b2_ok = request(&mut t2_ok);
+        let items = b2_ok["input"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "emergency handoff must compact input to a single seed item: {b2_ok}");
+        let seed = items[0]["content"].as_str().unwrap_or("");
+        assert!(seed.contains("# Original Task"), "expected deterministic handoff seed: {seed}");
+        assert!(seed.contains("# Verified Workspace State"), "expected workspace state in seed: {seed}");
+        respond(t2_ok, answer("Recovered via emergency handoff."));
+    });
+
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "emerg-ctx", "--prompt", "Read note."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Recovered via emergency handoff.");
+    server.join().unwrap();
+
+    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/emerg-ctx/events.jsonl")).unwrap();
+    let handoff = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["kind"] == "handoff")
+        .expect("expected emergency handoff event");
+    assert_eq!(handoff["data"]["trigger"], "hard_budget");
+    assert_eq!(handoff["data"]["degraded"], true);
+}
+
+#[test]
+fn cancel_aborts_blocked_http_request_immediately() {
+    use std::sync::atomic::Ordering;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let server = std::thread::spawn(move || {
+        // Accept the request and intentionally stall (simulating a blackhole proxy).
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = request(&mut stream);
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let mut session = source_harness::session::Session::open(
+        root.path(),
+        "cancel-http",
+        source_harness::session::Options::default(),
+    )
+    .unwrap();
+    let cancel = session.cancel_handle();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        cancel.store(true, Ordering::Relaxed);
+    });
+
+    let client = source_harness::transport::ResponsesClient::new(source_harness::transport::GatewayConfig {
+        base_url,
+        api_key: "test-key".to_owned(),
+        model: "fixture".to_owned(),
+        reasoning_effort: None,
+        max_turns: 5,
+        timeout_secs: 30,
+        context_window: 0,
+        handoff_soft_pct: 65,
+        handoff_hard_pct: 82,
+        rot_gc_pct: 0,
+        max_handoffs_per_run: 5,
+    });
+
+    let started = Instant::now();
+    let err = session.run(&client, Some("Hi")).unwrap_err();
+    let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    cancel_thread.join().unwrap();
+    server.join().unwrap();
+
+    assert!(err.contains("cancelled"), "expected cancellation error, got: {err}");
+    assert!(elapsed < Duration::from_secs(2), "cancel should abort blocked HTTP immediately, took {elapsed:?}");
+}
+
+#[test]
+fn repeated_partial_responses_pause_after_three_interrupts() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for i in 1..=3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = request(&mut stream);
+            let sse = format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"Part {i}\"}}\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "partial3", "--prompt", "Write report."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "expected run to pause after 3 consecutive partials");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("interrupted 3 times"), "unexpected stderr: {stderr}");
+    server.join().unwrap();
+
+    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/partial3/events.jsonl")).unwrap();
+    let paused = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .any(|e| e["kind"] == "paused" && e["data"]["reason"] == "REPEATED_PARTIAL_RESPONSE");
+    assert!(paused, "expected REPEATED_PARTIAL_RESPONSE paused event");
 }
