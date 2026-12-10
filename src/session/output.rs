@@ -352,48 +352,118 @@ fn mark_range(selected: &mut [bool], start: usize, end_exclusive: usize) {
     }
 }
 
+/// Two-tier success preview.
+///
+/// `priority` lines are the summary the model reruns a command to see (every
+/// `test result:` row, pytest's `===` blocks, and the log tail); `secondary`
+/// lines are context (`Finished `, `Running `, `warning:`). Priority bytes are
+/// reserved before context is considered, so a noisy log can no longer push the
+/// trailing suite summary out of the 8 KiB budget while the output stays in
+/// line order and never exceeds `budget`.
+fn render_tiered_lines(lines: &[&str], priority: &[bool], secondary: &[bool], budget: usize) -> Option<String> {
+    if !priority.iter().chain(secondary.iter()).any(|&marked| marked) {
+        return None;
+    }
+    let reserved: usize = (0..lines.len()).filter(|&index| priority[index]).map(|index| lines[index].len() + 1).sum();
+    if reserved > budget {
+        // The summary alone overflows: fall back to the flat renderer so the
+        // preview still starts at the first summary line.
+        return render_selected_lines(lines, priority, budget);
+    }
+    let mut spare = budget - reserved;
+    let mut out = String::new();
+    let mut omitted = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        let mandatory = priority[index];
+        if !mandatory && !secondary[index] {
+            omitted += 1;
+            continue;
+        }
+        let marker = (omitted > 0).then(|| format!("[... {omitted} lines omitted ...]\n"));
+        if mandatory {
+            // Reserved bytes already cover the line itself; only the omission
+            // marker competes for what is left.
+            if let Some(marker) = marker.filter(|marker| marker.len() <= spare) {
+                spare -= marker.len();
+                out.push_str(&marker);
+            }
+            out.push_str(line);
+            out.push('\n');
+            omitted = 0;
+            continue;
+        }
+        let cost = marker.as_ref().map_or(0, String::len) + line.len() + 1;
+        if cost > spare {
+            omitted += 1;
+            continue;
+        }
+        spare -= cost;
+        if let Some(marker) = marker {
+            out.push_str(&marker);
+        }
+        out.push_str(line);
+        out.push('\n');
+        omitted = 0;
+    }
+    if omitted > 0 {
+        let marker = format!("[... {omitted} lines omitted ...]");
+        if marker.len() <= spare {
+            out.push_str(&marker);
+        }
+    }
+    let trimmed = out.trim_end_matches('\n').to_owned();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
 fn distill_cargo_success(text: &str, budget: usize) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut selected = vec![false; lines.len()];
+    let mut priority = vec![false; lines.len()];
+    let mut secondary = vec![false; lines.len()];
     let mut hits = 0usize;
     for (idx, line) in lines.iter().enumerate() {
         let t = line.trim_start();
-        if t.starts_with("Finished ")
+        if t.starts_with("test result:") {
+            hits += 1;
+            priority[idx] = true;
+        } else if t.starts_with("Finished ")
             || t.starts_with("Running ")
             || t.starts_with("Doc-tests ")
             || t.starts_with("running ")
-            || t.starts_with("test result:")
             || t.starts_with("warning:")
         {
             hits += 1;
-            selected[idx] = true;
+            secondary[idx] = true;
         }
     }
     if hits == 0 {
         return None;
     }
     let tail_start = lines.len().saturating_sub(4);
-    mark_range(&mut selected, tail_start, lines.len());
-    render_selected_lines(&lines, &selected, budget)
+    mark_range(&mut priority, tail_start, lines.len());
+    render_tiered_lines(&lines, &priority, &secondary, budget)
 }
 
 fn distill_pytest_success(text: &str, budget: usize) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut selected = vec![false; lines.len()];
+    let mut priority = vec![false; lines.len()];
+    let mut secondary = vec![false; lines.len()];
     let mut hits = 0usize;
     for (idx, line) in lines.iter().enumerate() {
         let t = line.trim_start();
-        if t.starts_with("===") || t.starts_with("collected ") || t.contains(" passed") || t.contains(" warnings summary") {
+        if t.starts_with("===") {
             hits += 1;
-            selected[idx] = true;
+            priority[idx] = true;
+        } else if t.starts_with("collected ") || t.contains(" passed") || t.contains(" warnings summary") {
+            hits += 1;
+            secondary[idx] = true;
         }
     }
     if hits == 0 {
         return None;
     }
     let tail_start = lines.len().saturating_sub(6);
-    mark_range(&mut selected, tail_start, lines.len());
-    render_selected_lines(&lines, &selected, budget)
+    mark_range(&mut priority, tail_start, lines.len());
+    render_tiered_lines(&lines, &priority, &secondary, budget)
 }
 
 fn distill_cargo_failure(text: &str, budget: usize) -> Option<String> {
@@ -659,5 +729,87 @@ mod tests {
         assert!(clipped);
         assert!(preview.contains("error[E0308]: mismatched types"), "{preview}");
         assert!(!preview.contains("Compiling dep_50"), "{preview}");
+    }
+
+    /// A multi-target `cargo test` log used to spend the whole 8 KiB budget on
+    /// `warning:` / `Running ` context lines, so the trailing `test result:`
+    /// rows fell out and the model reran the suite with `| grep`.
+    #[test]
+    fn cargo_success_keeps_every_test_result_row_when_context_overflows_the_budget() {
+        let mut log = String::new();
+        for i in 0..150 {
+            log.push_str(&format!("warning: unused variable `v{i}` in crate_{i}\n"));
+            log.push_str(&format!("     Running unittests src/lib.rs (target/debug/deps/crate_{i})\n"));
+        }
+        let mut results = Vec::new();
+        for suite in 0..8 {
+            log.push_str(&format!("     Running tests/suite_{suite}.rs (target/debug/deps/suite_{suite})\n"));
+            log.push_str(&format!("running {} tests\n", suite + 1));
+            for case in 0..3 {
+                log.push_str(&format!("test suite_{suite}::case_{case} ... ok\n"));
+            }
+            results.push(format!(
+                "test result: ok. {} passed; 0 failed; 0 ignored; finished in 0.{suite}s",
+                suite + 1
+            ));
+            log.push_str(results.last().unwrap());
+            log.push('\n');
+        }
+        assert!(log.len() > 12 * 1024, "the fixture must overflow the 8 KiB budget: {}", log.len());
+
+        let (preview, clipped) = build_preview(&log, Some(0), false, ToolFamily::Cargo);
+        assert!(clipped);
+        assert!(preview.len() <= SUCCESS_PREVIEW_BUDGET, "preview grew to {} bytes", preview.len());
+        for result in &results {
+            assert!(preview.contains(result.as_str()), "dropped `{result}`:\n{preview}");
+        }
+        assert!(preview.ends_with(results.last().unwrap()), "the tail must stay last:\n{preview}");
+    }
+
+    #[test]
+    fn pytest_success_keeps_every_summary_block_when_context_overflows_the_budget() {
+        let mut log = String::new();
+        log.push_str("=== warnings summary ===\n");
+        for i in 0..40 {
+            log.push_str(&format!("tests/test_warning_{i:03}.py:12: UserWarning: noisy warning {i}\n"));
+        }
+        log.push_str("=== 320 passed, 40 warnings in 6.02s ===\n");
+        log.push_str("collected 320 items\n");
+        for i in 0..320 {
+            log.push_str(&format!("tests/test_suite_{i:03}.py::test_behavior PASSED\n"));
+        }
+        log.push_str("=== 320 passed in 6.02s (0:00:06) ===\n");
+        assert!(log.len() > 12 * 1024, "the fixture must overflow the 8 KiB budget: {}", log.len());
+
+        let (preview, clipped) = build_preview(&log, Some(0), false, ToolFamily::Pytest);
+        assert!(clipped);
+        assert!(preview.len() <= SUCCESS_PREVIEW_BUDGET, "preview grew to {} bytes", preview.len());
+        let summaries: Vec<&str> = log.lines().filter(|line| line.starts_with("===")).collect();
+        assert_eq!(summaries.len(), 3);
+        for summary in summaries {
+            assert!(preview.contains(summary), "dropped `{summary}`:\n{preview}");
+        }
+    }
+
+    /// When the selected lines fit, tiering must not change a single byte: the
+    /// only difference from the flattened renderer is the reserved budget.
+    #[test]
+    fn tiered_success_preview_is_byte_identical_when_the_selection_fits() {
+        let mut log = String::new();
+        for i in 0..200 {
+            log.push_str(&format!("   Compiling crate_{i} v0.1.0 (https://example.com/crate_{i})\n"));
+        }
+        assert!(log.len() > SUCCESS_PREVIEW_BUDGET);
+        log.push_str("    Finished `test` profile in 0.1s\n");
+        log.push_str("     Running unittests src/lib.rs\n");
+        log.push_str("test result: ok. 1 passed; 0 failed\n");
+
+        let (preview, clipped) = build_preview(&log, Some(0), false, ToolFamily::Cargo);
+        assert!(clipped);
+        // The last four lines are always context, so `crate_199` stays.
+        assert_eq!(
+            preview,
+            "[... 199 lines omitted ...]\n   Compiling crate_199 v0.1.0 (https://example.com/crate_199)\n    Finished `test` profile in 0.1s\n     Running unittests src/lib.rs\ntest result: ok. 1 passed; 0 failed"
+        );
     }
 }

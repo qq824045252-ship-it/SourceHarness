@@ -1383,3 +1383,53 @@ fn validate_with_large_unignored_file_reports_unchanged_workspace() {
     assert_eq!(res2["passed"], true, "{res2}");
     assert_eq!(res2["workspace_changed_during_check"], false, "concurrent copy_workspace must also agree with workspace_version: {res2}");
 }
+
+/// The pre-execution snapshot used to be taken after the child was already
+/// running, so a job that wrote on startup could land inside its own "before"
+/// revision, `changed` reported nothing, and a failed snapshot leaked a live
+/// process. The snapshot must be taken before the spawn.
+#[test]
+fn background_job_snapshots_before_the_child_and_rolls_back_its_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let start_ws = super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
+    session.journal.append(1, "user", json!({"text": "write from a background job", "workspace_revision_at_start": start_ws})).unwrap();
+
+    let started = session.start_background(1, "1.1.1", &json!({
+        "command": "echo written-by-child > child.txt", "background": true
+    })).unwrap();
+    assert_eq!(started["code"], "JOB_STARTED", "{started}");
+    let id = started["job_id"].as_str().unwrap().to_owned();
+    let receipt = session.handle_job(1, &json!({"action": "wait", "id": id, "timeout_seconds": 30})).unwrap();
+    assert_eq!(receipt["status"], "ok", "{receipt}");
+    assert_eq!(receipt["changed"], json!(["child.txt"]), "{receipt}");
+
+    let before = receipt["before_workspace_revision"].as_str().unwrap();
+    assert!(!before.is_empty(), "a mutating background job must snapshot first: {receipt}");
+    let manifest: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&session.journal.get(before).unwrap()).unwrap();
+    assert!(!manifest.contains_key("child.txt"), "the pre-execution snapshot already contained the child's write");
+    assert!(root.path().join("child.txt").exists(), "the child did write the workspace");
+
+    let rolled = super::rollback::run(&session.ctx, &mut session.journal, 1, "1.2.1", &json!({})).unwrap();
+    assert_eq!(rolled["status"], "ok", "{rolled}");
+    assert_eq!(rolled["paths"], json!(["child.txt"]), "{rolled}");
+    assert!(!root.path().join("child.txt").exists(), "rollback must remove the background write");
+}
+
+/// A read-only background job keeps skipping the snapshot entirely.
+#[test]
+fn read_only_background_job_still_skips_the_workspace_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let started = session.start_background(1, "1.1.1", &json!({
+        "command": "git status --short", "background": true
+    })).unwrap();
+    assert_eq!(started["code"], "JOB_STARTED", "{started}");
+    let id = started["job_id"].as_str().unwrap().to_owned();
+    let receipt = session.handle_job(1, &json!({"action": "wait", "id": id, "timeout_seconds": 30})).unwrap();
+    assert_eq!(receipt["read_only"], true, "{receipt}");
+    assert_eq!(receipt["before_workspace_revision"], "", "{receipt}");
+    assert_eq!(receipt["workspace_revision"], "", "{receipt}");
+    assert_eq!(receipt["changed"], json!([]), "{receipt}");
+}

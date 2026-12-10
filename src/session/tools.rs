@@ -868,7 +868,9 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
                 }
                 "exec_receipt" => {
                     let ch = match (e.data["before_workspace_revision"].as_str(), e.data["workspace_revision"].as_str()) {
-                        (Some(bh), Some(ah)) => {
+                        // A read-only exec records empty revisions on purpose:
+                        // there is no manifest pair to diff.
+                        (Some(bh), Some(ah)) if !bh.is_empty() && !ah.is_empty() => {
                             let mut paths = changed_paths(journal, bh, ah);
                             paths.truncate(6);
                             if paths.is_empty() { String::new() } else { format!(" changed={paths:?}") }

@@ -1013,12 +1013,19 @@ impl Session {
     }
 
     fn start_background(&mut self, run: usize, operation: &str, args: &Value) -> Result<Value, String> {
-        let start = match exec::start_background(&self.ctx, args, &self.limits) {
-            Ok(start) => start,
+        let prepared = match exec::prepare_background(&self.ctx, args, &self.limits) {
+            Ok(prepared) => prepared,
             Err(value) => return Ok(value),
         };
-        let exec::BackgroundStart { job, timeout, label, read_only, is_search, family } = start;
-        let before_workspace_revision = if read_only { String::new() } else { validation::save_workspace(&self.ctx, &self.journal)? };
+        // Snapshot before the child starts: the pre-execution revision must not
+        // contain writes the process makes, and a snapshot error must not leave
+        // a running process behind.
+        let before_workspace_revision = if prepared.read_only { String::new() } else { validation::save_workspace(&self.ctx, &self.journal)? };
+        let job = match exec::spawn_background(&self.ctx, &prepared, &self.limits) {
+            Ok(job) => job,
+            Err(value) => return Ok(value),
+        };
+        let exec::PreparedBackground { timeout, label, read_only, is_search, family, .. } = prepared;
         self.next_job += 1;
         let id = format!("b{}", self.next_job);
         self.jobs.insert(id.clone(), JobEntry {

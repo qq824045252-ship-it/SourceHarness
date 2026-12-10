@@ -47,7 +47,7 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                 "allow_large_scan":{"type":"boolean"},
                 "background":{"type":"boolean"},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
-        definition("read", "Read numbered text from a live file (a workspace path or an absolute external path; non-UTF-8 bytes are decoded lossily and reported), list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths (optionally sharing start_line/end_line/line_count/force), read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start). Unchanged live reads already in context return a compact pointer unless force=true.",
+        definition("read", "Read numbered text from a live file (a workspace path or an absolute external path; non-UTF-8 bytes are decoded lossily and reported), list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths (optionally sharing start_line/end_line/line_count/force), read a saved result_ref, or pass history=true to view workspace checkpoints, snapshots, edits, and exec/validate/rollback receipts (plus a file's historical snapshots incl. run-start). history=true does not replay per-call tool arguments; read those from result_ref instead. Unchanged live reads already in context return a compact pointer unless force=true.",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
                 "context_lines":{"type":"integer","minimum":0,"maximum":5},"glob":text,"force":{"type":"boolean"},
@@ -70,7 +70,7 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                 json!({"check":text}), &[]),
         );
     }
-    definitions.push(definition("job", "Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max 300); action=kill terminates the process tree; action=list shows running jobs. A finished job is reported once and then forgotten.",
+    definitions.push(definition("job", "Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max 300); action=kill terminates the process tree; action=list shows running jobs. A finished job returns its full receipt once; later poll/wait calls replay an idempotent summary that points at the same result_ref, across session restarts too.",
         json!({"id":text,"action":{"type":"string","enum":["poll","wait","kill","list"]},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}}), &["action"]));
     for tool in &mut definitions {
         tool["parameters"]["additionalProperties"] = json!(true);
@@ -397,9 +397,9 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usi
             if result["delivery"] == "folded" {
                 if let Some(r) = result["result_ref"].as_str() {
                     if let (Some(b), Some(l)) = (result["total_bytes"].as_u64(), result["total_lines"].as_u64()) {
-                        let _ = write!(text, "\nMore output: read(result_ref={r:?}) ({b}B, {l} lines).");
+                        let _ = write!(text, "\nMore output: read(result_ref={r:?}) or read(result_ref={r:?}, pattern=\"...\") ({b}B, {l} lines).");
                     } else {
-                        let _ = write!(text, "\nMore output: read(result_ref={r:?}).");
+                        let _ = write!(text, "\nMore output: read(result_ref={r:?}) or read(result_ref={r:?}, pattern=\"...\").");
                     }
                 }
                 if result["output_complete"] == false { text.push_str("\nCapture limit reached."); }
@@ -690,5 +690,67 @@ mod tests {
             "paths": ["a.txt"], "pattern": "a2"
         })).unwrap();
         assert_eq!(rejected["code"], "INVALID_ARGUMENT", "{rejected}");
+    }
+
+    #[test]
+    fn folded_exec_and_job_output_advertise_pattern_search() {
+        let receipt = json!({
+            "status": "ok", "exit_code": 0, "preview": "line 1",
+            "delivery": "folded", "result_ref": "r97", "total_bytes": 48_210, "total_lines": 612,
+        });
+        let exec_text = present("exec", &receipt, None).as_str().unwrap().to_owned();
+        assert!(exec_text.contains("More output: read(result_ref="), "{exec_text}");
+        assert!(exec_text.contains("pattern="), "{exec_text}");
+        assert_eq!(exec_text.matches("read(result_ref=").count(), 2, "{exec_text}");
+
+        // A finished job replayed with no size metadata uses the short form.
+        let folded = json!({"status":"ok","exit_code":0,"preview":"done","delivery":"folded","result_ref":"r98"});
+        let job_text = present("job", &folded, None).as_str().unwrap().to_owned();
+        assert!(job_text.contains("More output: read(result_ref="), "{job_text}");
+        assert!(job_text.contains("pattern="), "{job_text}");
+    }
+
+    /// `v2.7.0` made a finished job replay idempotently, so the schema must not
+    /// still promise that a job is reported once and then forgotten.
+    #[test]
+    fn job_schema_describes_idempotent_replay_instead_of_forgetting() {
+        let defs = definitions(false, &RuntimeLimits::default());
+        let definition = defs.iter().find(|tool| tool["name"] == "job").expect("job tool definition");
+        let description = definition["description"].as_str().unwrap();
+        assert!(!description.contains("then forgotten"), "{description}");
+        assert!(description.contains("result_ref"), "{description}");
+    }
+
+    /// `history=true` covers workspace state and receipts, not raw tool
+    /// arguments; over-claiming it is what sent Run 198 looking for
+    /// `tool_attempt` detail it could not find.
+    #[test]
+    fn read_history_schema_states_its_real_scope() {
+        let defs = definitions(false, &RuntimeLimits::default());
+        let definition = defs.iter().find(|tool| tool["name"] == "read").expect("read tool definition");
+        let description = definition["description"].as_str().unwrap();
+        for needle in ["checkpoints", "snapshots", "edits", "exec/validate/rollback receipts"] {
+            assert!(description.contains(needle), "history contract lost `{needle}`: {description}");
+        }
+        assert!(!description.contains("causal timeline"), "history must not claim the causal timeline: {description}");
+    }
+
+    #[test]
+    fn history_renders_a_read_only_exec_that_recorded_no_revisions() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::write(dir.path().join("notes.txt"), "hello\n").unwrap();
+        let start = super::super::validation::save_workspace(&ctx, &journal).unwrap();
+        journal.append(1, "user", json!({"text": "inspect", "workspace_revision_at_start": start})).unwrap();
+        journal.append(1, "exec_receipt", json!({
+            "status": "ok", "operation": "1.1.1", "read_only": true,
+            "before_workspace_revision": "", "workspace_revision": "",
+            "exit_code": 0, "result_ref": "r1", "changed": [],
+        })).unwrap();
+
+        let history = read(&ctx, &mut journal, 1, &json!({"history": true})).unwrap();
+        assert_eq!(history["status"], "ok", "{history}");
+        let text = history["content"].as_str().unwrap();
+        assert!(text.contains("exec exit=0 result_ref=\"r1\""), "{text}");
+        assert!(!text.contains("changed="), "an empty revision pair cannot have changed paths: {text}");
     }
 }

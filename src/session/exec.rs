@@ -14,6 +14,42 @@ use std::time::Duration;
 pub(super) const MAX_COMMAND_BYTES: usize = 131_072;
 pub(super) const MAX_STDIN_BYTES: usize = 1_048_576;
 
+/// Read-only commands still run next to background jobs and parallel siblings,
+/// so two of them can refresh the `git` index stat cache at the same time and
+/// race on `.git/index.lock`. `GIT_OPTIONAL_LOCKS=0` only drops that optional
+/// refresh lock; mandatory write locks (`git add`, `commit`, `checkout`) stay
+/// untouched, so a read-only exec keeps the same guarantees.
+fn exec_env(read_only: bool) -> Vec<(String, String)> {
+    if read_only {
+        vec![("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Detect the distiller family the same way for serial, parallel, and
+/// background execs: unwrap a `sh -c` / `bash -c` wrapper first so the shell
+/// does not hide `cargo` / `pytest` / `npm` behind a generic program name.
+fn detect_tool_family_for_argv(program: &Path, argv: &[String]) -> output::ToolFamily {
+    match super::runner::unwrap_posix_shell_launch(program, argv.get(1..).unwrap_or_default()) {
+        Some(script) => output::detect_tool_from_command(script),
+        None => output::detect_tool_from_argv(argv),
+    }
+}
+
+/// One rejection text for every path that refuses a recursive scan of an
+/// excluded directory, so a `.git` scan is not described as a build directory.
+fn excluded_directory_reply(directory: &str) -> Value {
+    json!({
+        "status": "error",
+        "code": "EXEC_IGNORED_DIRECTORY",
+        "reason": format!(
+            "`{directory}` is an excluded directory (build/vendor/VCS/output) that workspace snapshots skip. Recursively scanning it is usually minutes of I/O and can time out. Inspect a specific file or subdirectory, or pass allow_large_scan=true if the full scan is intentional."
+        ),
+        "directory": directory,
+    })
+}
+
 /// Quote-aware splitter for POSIX shell command chains (`;`, `\n`, `|`, `||`, `&`, `&&`).
 /// Shared by `exec` (search-command detection) and `output` (tool-family detection) so
 /// both agree on quoted metacharacters and redirections like `2>&1`.
@@ -719,14 +755,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     }
     if !args.allow_large_scan {
         if let Some(directory) = recursive_ignored_scan(ctx, &args) {
-            return Ok(json!({
-                "status": "error",
-                "code": "EXEC_IGNORED_DIRECTORY",
-                "reason": format!(
-                    "`{directory}` is a build/vendor/output directory excluded from workspace snapshots. Recursively scanning it is usually minutes of I/O and can time out. Inspect a specific file or subdirectory, or pass allow_large_scan=true if the full scan is intentional."
-                ),
-                "directory": directory,
-            }));
+            return Ok(excluded_directory_reply(&directory));
         }
     }
     let (launch_mode, tool_family, is_search_cmd) = match (&args.command, &args.argv) {
@@ -750,10 +779,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
                 return Ok(rejected("INVALID_ARGUMENT", &format!("Supply a non-empty argv array with a valid program and total length up to {MAX_COMMAND_BYTES} bytes.")));
             }
             let program = Path::new(&argv[0]);
-            let family = match super::runner::unwrap_posix_shell_launch(program, &argv[1..]) {
-                Some(script) => output::detect_tool_from_command(script),
-                None => output::detect_tool_from_argv(argv),
-            };
+            let family = detect_tool_family_for_argv(program, argv);
             (
                 super::runner::Launch::Direct { program, args: &argv[1..] },
                 family,
@@ -769,6 +795,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         (None, Some(argv)) => is_read_only_argv(Path::new(&argv[0]), &argv[1..]),
         _ => false,
     };
+    let env = exec_env(read_only);
     if let Some(saved) = journal.events.iter().find(|e| e.kind == "exec_receipt" && e.data["operation"] == operation) {
         return Ok(saved.data.clone());
     }
@@ -801,7 +828,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         poll_interval: Duration::from_millis(20),
         stdin: args.stdin.as_deref().map(str::as_bytes),
         stream_limit: limits.exec_stream_limit_bytes,
-        env_overrides: &[],
+        env_overrides: &env,
         cancel,
         on_progress: Some(&mut report_progress),
     })?;
@@ -871,8 +898,17 @@ pub(super) fn finish(
     Ok(receipt)
 }
 
-pub(super) struct BackgroundStart {
-    pub job: super::runner::BackgroundJob,
+/// A validated background exec that has not started a process yet.
+///
+/// The session takes its `before_workspace_revision` snapshot between
+/// `prepare_background` and `spawn_background`, so the pre-execution revision
+/// can never contain writes the child already made, and a snapshot failure
+/// returns before any process exists.
+#[derive(Debug)]
+pub(super) struct PreparedBackground {
+    command: Option<String>,
+    argv: Option<Vec<String>>,
+    stdin: Option<String>,
     pub timeout: u64,
     pub label: String,
     pub read_only: bool,
@@ -897,7 +933,7 @@ pub(super) fn prepare_parallel(ctx: &WorkspaceContext, args: &Value, limits: &Ru
     if args.background { return Ok(None); }
     if !args.allow_large_scan {
         if let Some(directory) = recursive_ignored_scan(ctx, &args) {
-            return Err(rejected("EXEC_IGNORED_DIRECTORY", &format!("`{directory}` is a build/vendor/output directory excluded from workspace snapshots. Inspect a specific file or subdirectory, or pass allow_large_scan=true.")));
+            return Err(excluded_directory_reply(&directory));
         }
     }
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
@@ -923,7 +959,7 @@ pub(super) fn prepare_parallel(ctx: &WorkspaceContext, args: &Value, limits: &Ru
             }
             let program = argv.first().map(|p| Path::new(p.as_str())).unwrap_or_else(|| Path::new(""));
             (
-                output::detect_tool_from_argv(&argv), is_search_argv(program, &argv[1..]),
+                detect_tool_family_for_argv(program, &argv), is_search_argv(program, &argv[1..]),
                 is_read_only_argv(program, &argv[1..]), None, Some(argv),
             )
         }
@@ -947,9 +983,9 @@ pub(super) fn run_parallel(
         (None, Some(argv)) => super::runner::Launch::Direct { program: Path::new(&argv[0]), args: &argv[1..] },
         _ => return Err("Parallel exec has no command".to_owned()),
     };
-    // Concurrent `git status` / `git diff` calls refresh the index stat cache
-    // and race on .git/index.lock unless optional locks are disabled.
-    let env = [("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned())];
+    // Parallel execs are read-only by construction, so they always disable the
+    // optional index refresh lock.
+    let env = exec_env(true);
     super::runner::run(&mut super::runner::RunSpec {
         launch, cwd: ctx.root(), timeout: Duration::from_secs(prep.timeout_secs),
         poll_interval: Duration::from_millis(20), stdin: prep.stdin.as_deref().map(str::as_bytes),
@@ -957,11 +993,12 @@ pub(super) fn run_parallel(
     })
 }
 
-/// Parse and spawn a background exec. The returned job owns the process tree;
-/// the session stores it until the model polls, waits, or kills it.
-pub(super) fn start_background(
+/// Validate a background exec without starting anything. Every rejection
+/// (bad arguments, an excluded-directory scan) happens before a process exists
+/// and before the session takes its expensive workspace snapshot.
+pub(super) fn prepare_background(
     ctx: &WorkspaceContext, args: &Value, limits: &RuntimeLimits,
-) -> Result<BackgroundStart, Value> {
+) -> Result<PreparedBackground, Value> {
     let args: Args = parse(args)?;
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
@@ -972,18 +1009,16 @@ pub(super) fn start_background(
     }
     if !args.allow_large_scan {
         if let Some(directory) = recursive_ignored_scan(ctx, &args) {
-            return Err(rejected(
-                "EXEC_IGNORED_DIRECTORY",
-                &format!("`{directory}` is a build/vendor/output directory excluded from workspace snapshots. Inspect a specific file or subdirectory, or pass allow_large_scan=true."),
-            ));
+            return Err(excluded_directory_reply(&directory));
         }
     }
-    let (launch, family, is_search, read_only) = match (&args.command, &args.argv) {
+    let (family, is_search, read_only, label) = match (&args.command, &args.argv) {
         (Some(cmd), None) => {
             if cmd.trim().is_empty() || cmd.len() > MAX_COMMAND_BYTES {
                 return Err(rejected("INVALID_ARGUMENT", &format!("Supply a non-empty command of at most {MAX_COMMAND_BYTES} bytes.")));
             }
-            (super::runner::Launch::Shell(cmd.as_str()), output::detect_tool_from_command(cmd), is_search_command(cmd), is_read_only_command(cmd))
+            let label = cmd.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_owned();
+            (output::detect_tool_from_command(cmd), is_search_command(cmd), is_read_only_command(cmd), label)
         }
         (None, Some(argv)) => {
             let total_bytes: usize = argv.iter().map(String::len).sum();
@@ -991,32 +1026,35 @@ pub(super) fn start_background(
                 return Err(rejected("INVALID_ARGUMENT", "Supply a non-empty argv array with a valid program."));
             }
             let program = Path::new(&argv[0]);
-            let family = match super::runner::unwrap_posix_shell_launch(program, &argv[1..]) {
-                Some(script) => output::detect_tool_from_command(script),
-                None => output::detect_tool_from_argv(argv),
-            };
-            let label = argv.join(" ");
-            let start = BackgroundStart {
-                job: super::runner::start(&mut super::runner::RunSpec {
-                    launch: super::runner::Launch::Direct { program, args: &argv[1..] },
-                    cwd: ctx.root(), timeout: Duration::from_secs(timeout), poll_interval: Duration::from_millis(100),
-                    stdin: args.stdin.as_deref().map(str::as_bytes), stream_limit: limits.exec_stream_limit_bytes,
-                    env_overrides: &[], cancel: None, on_progress: None,
-                }).map_err(|error| rejected("EXEC_UNAVAILABLE", &error))?,
-                timeout, label, read_only: is_read_only_argv(program, &argv[1..]),
-                is_search: is_search_argv(program, &argv[1..]), family,
-            };
-            return Ok(start);
+            (
+                detect_tool_family_for_argv(program, argv), is_search_argv(program, &argv[1..]),
+                is_read_only_argv(program, &argv[1..]), argv.join(" "),
+            )
         }
         _ => return Err(rejected("INVALID_ARGUMENT", "Supply either command (shell string) or argv (program and arguments array), not both.")),
     };
-    let label = args.command.as_deref().unwrap_or_default().lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_owned();
-    let job = super::runner::start(&mut super::runner::RunSpec {
-        launch, cwd: ctx.root(), timeout: Duration::from_secs(timeout), poll_interval: Duration::from_millis(100),
-        stdin: args.stdin.as_deref().map(str::as_bytes), stream_limit: limits.exec_stream_limit_bytes,
-        env_overrides: &[], cancel: None, on_progress: None,
-    }).map_err(|error| rejected("EXEC_UNAVAILABLE", &error))?;
-    Ok(BackgroundStart { job, timeout, label, read_only, is_search, family })
+    Ok(PreparedBackground {
+        command: args.command, argv: args.argv, stdin: args.stdin,
+        timeout, label, read_only, is_search, family,
+    })
+}
+
+/// Start a prepared background exec. The returned job owns the process tree;
+/// the session stores it until the model polls, waits, or kills it.
+pub(super) fn spawn_background(
+    ctx: &WorkspaceContext, prepared: &PreparedBackground, limits: &RuntimeLimits,
+) -> Result<super::runner::BackgroundJob, Value> {
+    let launch = match (&prepared.command, &prepared.argv) {
+        (Some(command), None) => super::runner::Launch::Shell(command.as_str()),
+        (None, Some(argv)) => super::runner::Launch::Direct { program: Path::new(&argv[0]), args: &argv[1..] },
+        _ => return Err(rejected("INVALID_ARGUMENT", "Supply either command (shell string) or argv (program and arguments array), not both.")),
+    };
+    let env = exec_env(prepared.read_only);
+    super::runner::start(&mut super::runner::RunSpec {
+        launch, cwd: ctx.root(), timeout: Duration::from_secs(prepared.timeout), poll_interval: Duration::from_millis(100),
+        stdin: prepared.stdin.as_deref().map(str::as_bytes), stream_limit: limits.exec_stream_limit_bytes,
+        env_overrides: &env, cancel: None, on_progress: None,
+    }).map_err(|error| rejected("EXEC_UNAVAILABLE", &error))
 }
 
 #[cfg(test)]
@@ -1219,5 +1257,69 @@ mod tests {
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg foo")), None);
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg -u foo")).as_deref(), Some("out"));
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("du -sh .")).as_deref(), Some("out"));
+    }
+
+    /// All three exec paths must hand the child the same environment. A read-only
+    /// command still runs beside a background job or a parallel sibling, and two
+    /// `git status` / `git diff` invocations race on `.git/index.lock` unless the
+    /// optional index refresh lock is disabled. Git keeps its mandatory locks, so
+    /// this never weakens a mutating command.
+    #[test]
+    fn read_only_execs_disable_git_optional_locks() {
+        assert_eq!(exec_env(true), vec![("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned())]);
+        assert!(exec_env(false).is_empty(), "a mutating command keeps the full environment");
+    }
+
+    /// `detect_tool_from_argv` only sees the wrapper, so the shell used to hide
+    /// `cargo`/`pytest` and drop the matching distiller.
+    #[test]
+    fn shell_wrapped_argv_keeps_its_tool_family() {
+        let wrapped = ["sh", "-c", "cargo test --quiet"].map(str::to_owned);
+        assert_eq!(output::detect_tool_from_argv(&wrapped), output::ToolFamily::Generic);
+        assert_eq!(detect_tool_family_for_argv(Path::new("sh"), &wrapped), output::ToolFamily::Cargo);
+
+        let plain = ["cargo", "test"].map(str::to_owned);
+        assert_eq!(detect_tool_family_for_argv(Path::new("cargo"), &plain), output::ToolFamily::Cargo);
+    }
+
+    #[test]
+    fn parallel_batches_route_argv_through_the_shared_family_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
+        let argv = ["sh", "-c", "git status --short"].map(str::to_owned);
+        let prepared = prepare_parallel(&ctx, &json!({"argv": argv}), &RuntimeLimits::default())
+            .unwrap()
+            .expect("a shell-wrapped read-only command stays parallelizable");
+        assert_eq!(prepared.family, detect_tool_family_for_argv(Path::new("sh"), &argv));
+
+        // A shell wrapper over a mutating command stays serial, so the family is
+        // resolved by `exec::run` on the same helper.
+        let mutating_argv = ["sh", "-c", "cargo test"].map(str::to_owned);
+        let mutating = json!({"argv": mutating_argv});
+        assert!(prepare_parallel(&ctx, &mutating, &RuntimeLimits::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn background_preparation_rejects_before_snapshotting_or_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/objects")).unwrap();
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
+        let limits = RuntimeLimits::default();
+
+        let err = prepare_background(&ctx, &json!({"command": "du -sh .git", "background": true}), &limits).unwrap_err();
+        assert_eq!(err["code"], "EXEC_IGNORED_DIRECTORY", "{err}");
+        assert_eq!(err["directory"], ".git");
+        let reason = err["reason"].as_str().unwrap();
+        assert!(reason.contains("VCS"), "a VCS directory must not be called a build directory: {reason}");
+        assert!(!reason.contains("build/vendor/output"), "{reason}");
+
+        let err = prepare_background(&ctx, &json!({"command": "du -sh out", "background": true}), &limits).unwrap_err();
+        assert_eq!(err["code"], "EXEC_IGNORED_DIRECTORY", "{err}");
+
+        let prepared = prepare_background(&ctx, &json!({"command": "echo hi > child.txt", "background": true}), &limits).unwrap();
+        assert!(!prepared.read_only, "a redirect writes the workspace");
+        assert_eq!(prepared.label, "echo hi > child.txt");
+        assert!(!dir.path().join("child.txt").exists(), "preparation must not start the child");
     }
 }
