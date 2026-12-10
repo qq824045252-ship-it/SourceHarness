@@ -369,8 +369,11 @@ fn xargs_is_read_only(args: &[&str]) -> bool {
         if arg == "--" { index += 1; break; }
         if !arg.starts_with('-') || arg == "-" { break; }
         match arg {
-            "-I" | "--replace" | "-n" | "--max-args" | "-P" | "--max-procs" | "-L" | "--max-lines"
-            | "-s" | "--max-chars" | "-E" | "--eof" | "-d" | "--delimiter" | "-a" | "--arg-file" => index += 2,
+            // Required arguments accept a separate word. `--replace` and
+            // `--eof` are the two optional-argument long options: their value
+            // must be attached with `=`, so the next word is the command.
+            "-I" | "-n" | "--max-args" | "-P" | "--max-procs" | "-L" | "--max-lines"
+            | "-s" | "--max-chars" | "-E" | "-d" | "--delimiter" | "-a" | "--arg-file" => index += 2,
             _ => index += 1,
         }
     }
@@ -1087,6 +1090,8 @@ mod tests {
             "git tag --sort=-version:refname",
             "xargs grep -n foo",
             "xargs -0 -n1 cat",
+            "xargs --replace={} grep -n foo",
+            "xargs --eof=END cat",
             "xargs",
             "time grep -n foo src/lib.rs",
         ] {
@@ -1109,6 +1114,8 @@ mod tests {
             "xargs rm",
             "xargs -I{} sh -c 'echo > {}'",
             "xargs -n1 sed -i 's/a/b/'",
+            "xargs --replace rm",
+            "xargs --eof rm",
             "for f in a; do rm $f; done",
         ] {
             assert!(!is_read_only_command(command), "expected mutating: {command}");
