@@ -11,3 +11,10 @@ tmp-*/
 reports/*/ws/
 reports/*/logs/
 reports/*/checkers/
+# Raw evaluation/trace exports stay local; commit Markdown summaries and
+# provenance only. Attach large files to a release if they must be shared.
+reports/tool-calls-*/
+reports/*tool-calls*.csv
+reports/*tool-calls*.jsonl
+reports/verify-*.md
+reports/local-archive/
