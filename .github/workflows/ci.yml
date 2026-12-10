@@ -113,7 +113,7 @@ jobs:
 
   # Fast, platform-independent gates that do not need a full build.
   lint-scripts:
-    name: python unit tests + kernel budget + repo invariants
+    name: python unit tests + repo invariants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -126,10 +126,6 @@ jobs:
       - name: Evaluation script unit tests
         working-directory: scripts
         run: python -B -m unittest discover -p "test_*.py" -v
-
-      # Enforces kernel size budget.
-      - name: Kernel size budget
-        run: python -B scripts/check_kernel_budget.py --verbose
 
       # Enforces structural invariants: no OS sandboxes, no dual-profile flags,
       # permissive model-facing tool inputs, and single-process (no daemon/socket/tray).

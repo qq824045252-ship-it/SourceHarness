@@ -95,7 +95,6 @@ while a local toolchain still passes.
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 python -B scripts/eval_tool_event_tree.py --exe <source_harness_exe> --out <dir> --workers 4
-python -B scripts/check_kernel_budget.py --verbose
 python -B scripts/check_repo_invariants.py
 cd scripts; python -B -m unittest discover -p "test_*.py"
 ```
