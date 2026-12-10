@@ -38,14 +38,16 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
     let byte = json!({"type":"integer","minimum":0});
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
-    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of using heredocs (cat << EOF) or writing temporary scripts under /tmp or the workspace.";
+    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of using heredocs (cat << EOF) or writing temporary scripts under /tmp or the workspace. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true.";
     let mut definitions = vec![
         definition("exec", exec_desc,
             json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
                 "argv":{"type":"array","items":text,"minItems":1},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
+                "allow_large_scan":{"type":"boolean"},
+                "background":{"type":"boolean"},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
-        definition("read", "Read numbered text from a live file, list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start). Unchanged live reads already in context return a compact pointer unless force=true.",
+        definition("read", "Read numbered text from a live file (a workspace path or an absolute external path; non-UTF-8 bytes are decoded lossily and reported), list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths, read a saved result_ref, or pass history=true to view the session causal timeline (or a file's historical snapshots incl. run-start). Unchanged live reads already in context return a compact pointer unless force=true.",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
                 "context_lines":{"type":"integer","minimum":0,"maximum":5},"glob":text,"force":{"type":"boolean"},
@@ -68,6 +70,8 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                 json!({"check":text}), &[]),
         );
     }
+    definitions.push(definition("job", "Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max 300); action=kill terminates the process tree; action=list shows running jobs. A finished job is reported once and then forgotten.",
+        json!({"id":text,"action":{"type":"string","enum":["poll","wait","kill","list"]},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}}), &["action"]));
     for tool in &mut definitions {
         tool["parameters"]["additionalProperties"] = json!(true);
     }

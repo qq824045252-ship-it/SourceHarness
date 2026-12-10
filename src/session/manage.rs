@@ -1227,6 +1227,51 @@ fn prune_model_request_blobs(
     Ok((pruned, freed))
 }
 
+/// Keep only the newest `keep` full-input snapshots for the live session. Every
+/// request stores a copy of the growing `cp.input`; on a 120-round run those
+/// copies dominated disk use even after old tool output was folded. Replay does
+/// not depend on old request bodies (responses and tool results carry what the
+/// checkpoint rebuilds), so the tail is enough for debugging the latest turns.
+pub(super) fn prune_request_blobs_for_session(dir: &Path, keep: usize) -> Result<usize, String> {
+    let (events, _) = read_events(dir)?;
+    let mut requests: Vec<String> = Vec::new();
+    for event in &events {
+        if event.kind == "model_request" {
+            if let Some(hash) = event.data.get("input").and_then(Value::as_str) {
+                if is_sha256_hex(hash) { requests.push(hash.to_owned()); }
+            }
+        }
+    }
+    if requests.len() <= keep { return Ok(0); }
+    let mut protected = HashSet::new();
+    for event in &events {
+        if event.kind != "model_request" {
+            collect_hashes_in_value(&event.data, &mut protected);
+        }
+    }
+    let blobs = dir.join("blobs");
+    let mut pruned = 0usize;
+    for hash in &requests[..requests.len() - keep] {
+        if protected.contains(hash) { continue; }
+        let path = blobs.join(hash);
+        if fs::remove_file(&path).is_ok() { pruned += 1; }
+    }
+    Ok(pruned)
+}
+
+/// Refresh the on-disk summary while the session lock is held. `list_sessions`
+/// already recomputes for the UI, but `meta.json` stayed at `event_count: 0`
+/// for a 1222-event run because the write-back was skipped for locked sessions
+/// and the run never refreshed it. This is called from the session loop.
+pub(super) fn sync_session_meta(dir: &Path, events: &[Event]) -> Result<(), String> {
+    let events_bytes = fs::metadata(dir.join("events.jsonl")).map(|m| m.len()).unwrap_or(0);
+    let mut meta = read_meta_file(dir);
+    let created = if meta.created_ms > 0 { meta.created_ms } else { file_mtime_ms(dir).max(now_ms()) };
+    meta.created_ms = created;
+    meta.cache = Some(summarize_events(events, events_bytes, now_ms()));
+    write_meta_file(dir, &meta)
+}
+
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -1494,6 +1539,7 @@ pub fn export_session(root: &Path, name: &str, format: ExportFormat) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::journal::Journal;
     use crate::session::{branch_session, Options, Session};
 
     #[test]
@@ -1639,6 +1685,36 @@ mod tests {
         assert_eq!(live.pruned_shared_blobs, 1);
         assert!(!shared.join(&orphan_hash).is_file());
         assert!(dir.path().join(".sourceharness/sessions/pinned-empty").is_dir());
+    }
+
+    #[test]
+    fn sync_session_meta_updates_event_count_while_the_session_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        journal.append(1, "user", json!({"text": "hello", "profile": {"model": "m"}})).unwrap();
+        journal.append(1, "model_request", json!({"model": "m"})).unwrap();
+        sync_session_meta(dir.path(), &journal.events).unwrap();
+        let meta = read_meta_file(dir.path());
+        let cache = meta.cache.expect("sync must write a cache");
+        assert_eq!(cache.event_count, 2);
+        assert_eq!(cache.run_count, 1);
+        assert_eq!(cache.last_model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn request_blob_pruning_keeps_only_the_newest_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        journal.append(1, "user", json!({"text": "hi", "profile": {}})).unwrap();
+        for round in 1..=6 {
+            let hash = journal.put(format!("request-{round}").as_bytes()).unwrap();
+            journal.append(1, "model_request", json!({"round": round, "input": hash})).unwrap();
+        }
+        assert_eq!(prune_request_blobs_for_session(dir.path(), 2).unwrap(), 4);
+        assert_eq!(journal.events.iter().filter(|event| event.kind == "model_request").count(), 6, "events are never rewritten");
+        let blobs = dir.path().join("blobs");
+        assert!(!blobs.join(journal.events[1].data["input"].as_str().unwrap()).exists());
+        assert!(blobs.join(journal.events[6].data["input"].as_str().unwrap()).exists());
     }
 
     #[test]

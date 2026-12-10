@@ -1,6 +1,6 @@
 use crate::transport::TransportError;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::BufRead;
 
@@ -20,6 +20,8 @@ pub struct ParsedResponse {
     pub usage: UsageMetrics,
     pub usage_reported: bool,
     pub response: Value,
+    /// False when the stream ended or was marked `incomplete` before completion.
+    pub complete: bool,
 }
 
 pub trait SseObserver {
@@ -44,20 +46,21 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
     let mut line = String::new();
     let mut done_items: BTreeMap<usize, Value> = BTreeMap::new();
     let mut completed_response: Option<Value> = None;
+    let mut incomplete = false;
 
     loop {
         line.clear();
         let bytes = reader.read_line(&mut line).map_err(TransportError::Io)?;
         if bytes == 0 {
             if !data_lines.is_empty() || current_event.is_some() {
-                process_sse_event(current_event.take(), &mut data_lines, &mut done_items, &mut completed_response, observer)?;
+                process_sse_event(current_event.take(), &mut data_lines, &mut done_items, &mut completed_response, &mut incomplete, observer)?;
             }
             break;
         }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             if !data_lines.is_empty() || current_event.is_some() {
-                process_sse_event(current_event.take(), &mut data_lines, &mut done_items, &mut completed_response, observer)?;
+                process_sse_event(current_event.take(), &mut data_lines, &mut done_items, &mut completed_response, &mut incomplete, observer)?;
             }
             continue;
         }
@@ -71,8 +74,14 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
         }
     }
 
-    let response = completed_response
-        .ok_or_else(|| TransportError::Protocol("SSE stream ended before response.completed".to_owned()))?;
+    let complete = completed_response.is_some() && !incomplete;
+    let response = match completed_response {
+        Some(response) => response,
+        None if done_items.is_empty() => {
+            return Err(TransportError::Protocol("SSE stream ended before response.completed".to_owned()));
+        }
+        None => json!({"status":"incomplete","output":done_items.values().cloned().collect::<Vec<_>>()}),
+    };
     let response_id = response.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
     let output_items = match response.get("output").and_then(Value::as_array) {
         Some(arr) if !arr.is_empty() => arr.clone(),
@@ -80,7 +89,7 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
     };
     let usage = parse_usage(response.get("usage"));
     let usage_reported = response.get("usage").is_some_and(Value::is_object);
-    Ok(ParsedResponse { response_id, output_items, usage, usage_reported, response })
+    Ok(ParsedResponse { response_id, output_items, usage, usage_reported, response, complete })
 }
 
 fn process_sse_event<O: SseObserver + ?Sized>(
@@ -88,6 +97,7 @@ fn process_sse_event<O: SseObserver + ?Sized>(
     data_lines: &mut Vec<String>,
     done_items: &mut BTreeMap<usize, Value>,
     completed_response: &mut Option<Value>,
+    incomplete: &mut bool,
     observer: &mut O,
 ) -> Result<(), TransportError> {
     let raw_data = data_lines.join("\n");
@@ -118,7 +128,26 @@ fn process_sse_event<O: SseObserver + ?Sized>(
         "response.completed" => {
             *completed_response = Some(payload.get("response").cloned().unwrap_or(payload));
         }
-        "response.failed" | "response.incomplete" | "error" => return Err(TransportError::Upstream(raw_data)),
+        "response.incomplete" => {
+            // The model hit its output budget; keep the partial items instead of
+            // treating the turn as a total failure.
+            *completed_response = Some(payload.get("response").cloned().unwrap_or(payload));
+            *incomplete = true;
+        }
+        "response.failed" | "error" => {
+            if done_items.is_empty() {
+                return Err(TransportError::Upstream(raw_data));
+            }
+            // Keep the completed items even when the upstream fails mid-stream.
+            // A proxy timeout after tool calls is recoverable; throwing those
+            // calls away loses the whole turn.
+            *completed_response = Some(json!({
+                "status": "incomplete",
+                "output": done_items.values().cloned().collect::<Vec<_>>(),
+                "error": payload,
+            }));
+            *incomplete = true;
+        }
         _ => {}
     }
     Ok(())
@@ -142,6 +171,7 @@ fn parse_usage(usage_val: Option<&Value>) -> UsageMetrics {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Cursor;
 
     #[test]
     fn parses_cached_input_tokens_from_usage_details() {
@@ -163,5 +193,48 @@ mod tests {
         let usage = parse_usage(Some(&json!({"input_tokens": 10, "output_tokens": 2})));
         assert_eq!(usage.cached_input_tokens, 0);
         assert_eq!(usage.total_tokens, 12);
+    }
+
+    #[test]
+    fn eof_without_completed_preserves_done_items_as_a_partial_response() {
+        let stream = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}}\n\n",
+        );
+        let parsed = parse_sse_stream(Cursor::new(stream)).unwrap();
+        assert!(!parsed.complete, "a stream without response.completed is incomplete");
+        assert_eq!(parsed.output_items.len(), 2);
+        assert_eq!(parsed.output_items[0]["call_id"], "c1");
+        assert_eq!(extract_partial_text(parsed.output_items[1].clone()), "partial");
+    }
+
+    #[test]
+    fn response_incomplete_is_not_reported_as_completed() {
+        let stream = concat!(
+            "event: response.incomplete\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r1\",\"status\":\"incomplete\",\"output\":[]}}\n\n",
+        );
+        let parsed = parse_sse_stream(Cursor::new(stream)).unwrap();
+        assert!(!parsed.complete);
+    }
+
+    #[test]
+    fn failure_after_a_done_item_keeps_that_item_instead_of_discarding_the_turn() {
+        let stream = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"HTTP 524\"}}}\n\n",
+        );
+        let parsed = parse_sse_stream(Cursor::new(stream)).unwrap();
+        assert!(!parsed.complete);
+        assert_eq!(parsed.output_items.len(), 1);
+        assert_eq!(parsed.output_items[0]["call_id"], "c1");
+    }
+
+    fn extract_partial_text(item: Value) -> String {
+        item["content"][0]["text"].as_str().unwrap_or_default().to_owned()
     }
 }

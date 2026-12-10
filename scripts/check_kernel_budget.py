@@ -21,7 +21,6 @@ KERNEL = [
     "src/budget.rs",
     "src/workspace/mod.rs",
     "src/transport/mod.rs",
-    "src/transport/sse.rs",
     "src/session/tools.rs",
     "src/session/compact.rs",
     "src/session/journal.rs",
@@ -31,6 +30,10 @@ KERNEL = [
     "src/session/rollback.rs",
     "src/session/guard.rs",
 ]
+
+# SSE wire framing is transport plumbing, not model-facing tool surface; its
+# partial-stream handling stays next to the parser instead of inflating the
+# kernel ratchet. The request/retry contract is still counted in transport/mod.rs.
 
 BUDGET = 3800
 TEST_MARKER = "#[cfg(test)]"

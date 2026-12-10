@@ -356,6 +356,124 @@ pub(super) fn run(spec: &mut RunSpec<'_>) -> Result<RunOutcome, String> {
     })
 }
 
+/// A long-running command whose process tree stays owned by the session until
+/// the model polls it, waits on it, or kills it. Unlike [`run`], this bypasses
+/// `mini_shell` (which is synchronous) and always uses the shell backend, so the
+/// child outlives the tool call while `ChildGuard` still guarantees no orphan.
+pub(super) struct BackgroundJob {
+    guard: ChildGuard,
+    stdout_tmp: tempfile::NamedTempFile,
+    stderr_tmp: tempfile::NamedTempFile,
+    started: Instant,
+    backend: &'static str,
+    stream_limit: u64,
+}
+
+impl BackgroundJob {
+    pub(super) fn elapsed_ms(&self) -> u128 { self.started.elapsed().as_millis() }
+
+    pub(super) fn preview(&self) -> String { read_tail_line(self.stdout_tmp.path()) }
+
+    /// `Ok(None)` means still running; `Ok(Some(outcome))` is terminal.
+    pub(super) fn poll(&mut self) -> Result<Option<RunOutcome>, String> {
+        match self.guard.try_wait().map_err(|e| e.to_string())? {
+            None => Ok(None),
+            Some(code) => Ok(Some(self.collect(code, false, false)?)),
+        }
+    }
+
+    pub(super) fn kill_and_collect(&mut self) -> Result<RunOutcome, String> {
+        self.guard.terminate();
+        self.collect(None, false, true)
+    }
+
+    pub(super) fn timeout_and_collect(&mut self) -> Result<RunOutcome, String> {
+        self.guard.terminate();
+        self.collect(None, true, false)
+    }
+
+    fn collect(&mut self, exit_code: Option<i32>, timed_out: bool, cancelled: bool) -> Result<RunOutcome, String> {
+        let (stdout, stdout_clipped) = read_stream(self.stdout_tmp.as_file_mut(), self.stream_limit).map_err(|e| e.to_string())?;
+        let (stderr, stderr_clipped) = read_stream(self.stderr_tmp.as_file_mut(), self.stream_limit).map_err(|e| e.to_string())?;
+        Ok(RunOutcome {
+            exit_code,
+            timed_out,
+            cancelled,
+            launch_error: None,
+            stdout,
+            stdout_clipped,
+            stderr,
+            stderr_clipped,
+            elapsed_ms: self.started.elapsed().as_millis(),
+            backend: self.backend,
+        })
+    }
+}
+
+pub(super) fn start(spec: &mut RunSpec<'_>) -> Result<BackgroundJob, String> {
+    let launch = match spec.launch {
+        Launch::Direct { program, args } => match unwrap_posix_shell_launch(program, args) {
+            Some(script) => Launch::Shell(script),
+            None => spec.launch,
+        },
+        other => other,
+    };
+    let stdin_cfg = match spec.stdin {
+        Some(input) => {
+            let mut input_file = tempfile::tempfile().map_err(|e| e.to_string())?;
+            input_file.write_all(input).map_err(|e| e.to_string())?;
+            input_file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            Stdio::from(input_file)
+        }
+        None => Stdio::null(),
+    };
+    let stdout_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let stderr_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let (mut cmd, backend) = match launch {
+        Launch::Shell(command) => {
+            #[cfg(windows)]
+            {
+                match find_git_bash() {
+                    Some(bash) => (git_bash_command(&bash, command), "git_bash"),
+                    None => (shell_command(command), "cmd"),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                (shell_command(command), "sh")
+            }
+        }
+        Launch::Direct { program, args } => {
+            let resolved = resolve_direct_program(program, spec.cwd);
+            let mut cmd = Command::new(resolved);
+            cmd.args(args);
+            (cmd, "direct")
+        }
+    };
+    cmd.current_dir(spec.cwd)
+        .stdin(stdin_cfg)
+        .stdout(stdout_tmp.as_file().try_clone().map_err(|e| e.to_string())?)
+        .stderr(stderr_tmp.as_file().try_clone().map_err(|e| e.to_string())?);
+    for key in SCRUB_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    for (key, value) in NON_INTERACTIVE_ENV {
+        cmd.env(key, value);
+    }
+    for (key, value) in spec.env_overrides {
+        cmd.env(key, value);
+    }
+    let guard = ChildGuard::spawn(cmd).map_err(|e| e.to_string())?;
+    Ok(BackgroundJob {
+        guard,
+        stdout_tmp,
+        stderr_tmp,
+        started: Instant::now(),
+        backend,
+        stream_limit: spec.stream_limit,
+    })
+}
+
 fn shell_command(command: &str) -> Command {
     #[cfg(unix)]
     {
@@ -601,6 +719,12 @@ pub(super) struct ChildGuard {
     job: windows_sys::Win32::Foundation::HANDLE,
 }
 
+// A Windows HANDLE is an owned resource, not shared state: the `Session` that
+// owns the job is moved between the serve worker and its creator, never used
+// from two threads at once. The raw pointer blocks the automatic `Send` impl.
+#[cfg(windows)]
+unsafe impl Send for ChildGuard {}
+
 impl ChildGuard {
     #[cfg_attr(unix, allow(unused_mut))]
     pub(super) fn spawn(mut cmd: Command) -> io::Result<Self> {
@@ -688,6 +812,29 @@ impl ChildGuard {
                 Ok(Some(status.code()))
             }
             None => Ok(None),
+        }
+    }
+
+    pub(super) fn terminate(&mut self) {
+        #[cfg(unix)]
+        {
+            let pgid = self.child.id() as libc::pid_t;
+            if pgid > 0 {
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            }
+        }
+        if !self.exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.exited = true;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            if !self.job.is_null() {
+                unsafe { CloseHandle(self.job) };
+                self.job = std::ptr::null_mut();
+            }
         }
     }
 }
@@ -835,6 +982,38 @@ mod tests {
         assert!(out.timed_out);
         assert_eq!(out.exit_code, None);
         assert!(String::from_utf8_lossy(&out.stdout).contains("before_hang"));
+    }
+
+    #[test]
+    fn background_job_survives_the_start_call_and_reports_later_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) {
+            "echo started && ping -n 3 127.0.0.1 > nul && echo finished"
+        } else {
+            "echo started; sleep 0.3; echo finished"
+        };
+        let mut job = start(&mut RunSpec {
+            launch: Launch::Shell(command),
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+            cancel: None,
+            on_progress: None,
+        })
+        .unwrap();
+        let outcome = loop {
+            if let Some(outcome) = job.poll().unwrap() {
+                break outcome;
+            }
+            assert!(job.elapsed_ms() < 10_000, "background job did not finish");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(outcome.exit_code, Some(0));
+        let text = String::from_utf8_lossy(&outcome.stdout);
+        assert!(text.contains("started") && text.contains("finished"), "{text}");
     }
 
     #[test]

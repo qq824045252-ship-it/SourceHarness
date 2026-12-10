@@ -49,12 +49,12 @@ use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, Run
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use journal::{get_blob, read_events, revision, Journal};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
 pub struct Options { pub commands: Commands }
@@ -68,11 +68,25 @@ pub struct Session {
     skills: SkillRegistry,
     mcp: McpManager,
     cancel: Arc<AtomicBool>,
+    jobs: HashMap<String, JobEntry>,
+    next_job: usize,
     _workspace_lock: File,
 }
 
 #[derive(Debug)]
 struct Call { operation: String, call_id: String, name: String, raw_args: String }
+
+struct JobEntry {
+    id: String,
+    operation: String,
+    label: String,
+    job: runner::BackgroundJob,
+    timeout_secs: u64,
+    read_only: bool,
+    is_search: bool,
+    family: output::ToolFamily,
+    run: usize,
+}
 
 #[derive(Default)]
 struct Checkpoint {
@@ -86,6 +100,7 @@ struct Checkpoint {
     attached_steering: Vec<(usize, usize)>,
     claimed_inputs: HashSet<usize>,
     guard_pause: Option<Value>,
+    partial_continue: Option<String>,
     epoch: usize,
     handoff_count: usize,
     last_handoff_round: usize,
@@ -163,10 +178,20 @@ impl Session {
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
         let skills = SkillRegistry::load_for_workspace(ctx.root());
         let mcp = McpManager::connect_for_workspace(ctx.root())?;
-        let mut session = Self { ctx, journal, inbox, options, limits, skills, mcp, cancel: Arc::new(AtomicBool::new(false)), _workspace_lock: lock };
+        let mut session = Self {
+            ctx, journal, inbox, options, limits, skills, mcp,
+            cancel: Arc::new(AtomicBool::new(false)), jobs: HashMap::new(), next_job: 0,
+            _workspace_lock: lock,
+        };
         tools::resume_changesets(&session.ctx, &mut session.journal)?;
         let cp = session.checkpoint()?;
         if cp.run > 0 && cp.final_text.is_none() { session.inbox.lock()?.active_run = Some(cp.run); }
+        session.next_job = session.journal.events.iter()
+            .filter(|event| event.kind == "job_started")
+            .filter_map(|event| event.data["job_id"].as_str()?.strip_prefix('b')?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        let _ = manage::sync_session_meta(session.journal.dir(), &session.journal.events);
         Ok(session)
     }
 
@@ -288,9 +313,10 @@ impl Session {
                 if cp.profile != profile {
                     return Err("Resume with the original model, tool definitions, and validation configuration. Use --continue to start a linked run with current conditions.".to_owned());
                 }
+                self.claim_inbox_steering(&mut cp, &gate, false)?;
                 None
             }
-            Start::Continue(_) => { self.claim_inbox_steering(&mut cp, &gate)?; continuation }
+            Start::Continue(_) => { self.claim_inbox_steering(&mut cp, &gate, true)?; continuation }
         };
 
         if let Some(mut data) = entry {
@@ -307,6 +333,8 @@ impl Session {
         drop(gate);
 
         let mut turn = None::<(TurnMetrics, Instant)>;
+        let mut meta_synced = self.journal.events.len();
+        let mut last_nudge_round = 0usize;
         let last_pause = self.journal.events.iter().rev().take_while(|e| e.run == run)
             .find(|e| e.kind == "paused" && e.data["reason"] == "MODEL_TURN_LIMIT")
             .and_then(|e| e.data["round"].as_u64()).unwrap_or(0) as usize;
@@ -323,7 +351,11 @@ impl Session {
                     let batch_len = self.parallel_prefix_len(&cp.pending);
                     if batch_len >= 2 {
                         let batch: Vec<Call> = (0..batch_len).filter_map(|_| cp.pending.pop_front()).collect();
-                        let pause = self.execute_parallel_batch(run, cp.round, &batch, &mut cp, observer, poll_steering)?;
+                        let pause = if batch.iter().all(|call| call.name == "exec") {
+                            self.execute_parallel_exec_batch(run, cp.round, &batch, &mut cp, observer, poll_steering)?
+                        } else {
+                            self.execute_parallel_batch(run, cp.round, &batch, &mut cp, observer, poll_steering)?
+                        };
                         if pause.is_some() { new_pause = pause; }
                         continue;
                     }
@@ -343,6 +375,7 @@ impl Session {
                 observer.on_turn_complete(&metrics);
             }
             if self.cancel.swap(false, Ordering::Relaxed) {
+                self.kill_all_jobs();
                 self.journal.append(run, "paused", json!({"reason":"USER_CANCELLED","round":cp.round}))?;
                 observer.on_paused("USER_CANCELLED", cp.round);
                 return Err("Run cancelled by user. Use :resume or send a new prompt to continue.".to_owned());
@@ -353,6 +386,10 @@ impl Session {
                 observer.on_paused("LOOP_GUARD_TRIGGERED", cp.round);
                 return Err("Loop guard paused this run. Use :steer with guidance in chat or --continue --prompt with a correction.".to_owned());
             }
+            if self.journal.events.len() >= meta_synced + 16 {
+                let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
+                meta_synced = self.journal.events.len();
+            }
             if max_turns > 0 && step == turn_budget { break; }
 
             while cp.accounted_events < self.journal.events.len() {
@@ -361,6 +398,7 @@ impl Session {
                 handoff::account_event(&mut cp, &self.journal, &self.journal.events[idx]);
             }
             self.maybe_handoff(client, &mut cp, observer)?;
+            self.progress_nudge(&mut cp, run, &mut last_nudge_round)?;
             cp.attach_steering();
             let round = cp.round + 1;
             let turn_start = Instant::now();
@@ -385,16 +423,32 @@ impl Session {
                     return Err(error);
                 }
             };
+            let interrupted = !response.complete;
+            if interrupted {
+                let continuation = "The previous response was interrupted before completion. Continue from where you left off and finish the task.";
+                self.journal.append(run, "model_partial", json!({
+                    "request":request,"round":round,"output":output,"raw_response":raw_response,
+                    "items":response.output_items.len(),"elapsed_ms":elapsed_ms,
+                    "continue_message": (if calls.is_empty() { json!(continuation) } else { Value::Null }),
+                }))?;
+                cp.partial_continue = calls.is_empty().then(|| continuation.to_owned());
+            }
             self.collect_offered_steering(&mut cp, poll_steering)?;
             let mut gate = inbox.lock()?;
-            self.claim_inbox_steering(&mut cp, &gate)?;
-            let final_text = (calls.is_empty() && cp.queued_steering.is_empty()).then(|| extract_final_text(&response.output_items));
+            self.claim_inbox_steering(&mut cp, &gate, false)?;
+            let final_text = (!interrupted && calls.is_empty() && cp.queued_steering.is_empty() && self.jobs.is_empty())
+                .then(|| extract_final_text(&response.output_items));
             let usage = response.usage_reported.then_some(response.usage);
             self.journal.append(run, "model_response", json!({
                 "request":request,"round":round,"output":output,"raw_response":raw_response,
                 "response_id":response.response_id,"usage":usage,"elapsed_ms":elapsed_ms,"final_text":final_text
             }))?;
-            if final_text.is_some() { gate.active_run = None; }
+            if round % 8 == 0 {
+                // Bound the O(n²) full-input snapshots without touching the
+                // responses, artifacts or manifests that replay needs.
+                let _ = manage::prune_request_blobs_for_session(self.journal.dir(), 4);
+            }
+            if final_text.is_some() && self.jobs.is_empty() { gate.active_run = None; }
             drop(gate);
             let metrics = TurnMetrics {
                 turn: round,
@@ -405,14 +459,33 @@ impl Session {
             };
             if let Some(final_text) = final_text {
                 observer.on_turn_complete(&metrics);
+                let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
                 return Ok(final_text);
             }
             turn = Some((metrics, turn_start));
             cp.input.extend(response.output_items.into_iter().filter(should_replay_output_item));
             cp.pending = calls;
             cp.attached_steering.clear();
+            if !self.jobs.is_empty() && cp.pending.is_empty() {
+                let ids = self.jobs.keys().cloned().collect::<Vec<_>>().join(", ");
+                cp.input.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "Background jobs are still running: {ids}. Poll them with job(action=\"poll\", id=\"<id>\") and include their results, or kill them with job(action=\"kill\"). Do not answer as if they finished."
+                    )
+                }));
+            }
+            if interrupted && cp.pending.is_empty() {
+                // The stream ended before the model finished. Keep whatever it
+                // already said and ask it to continue instead of silently losing
+                // the turn or accepting a truncated answer as final.
+                if let Some(continuation) = cp.partial_continue.take() {
+                    cp.input.push(json!({"role": "user", "content": continuation}));
+                }
+            }
         }
         self.journal.append(run, "paused", json!({"reason":"MODEL_TURN_LIMIT","round":cp.round}))?;
+        let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
         observer.on_paused("MODEL_TURN_LIMIT", cp.round);
         Err("Model turn limit reached. The run can be resumed.".to_owned())
     }
@@ -439,8 +512,15 @@ impl Session {
                         "request":request,"round":round,"error":error.to_string(),"usage":null,"elapsed_ms":started.elapsed().as_millis()
                     }))?;
                     if let Some(delay) = error.retry_delay(attempt) {
+                        observer.on_tool_progress(
+                            "transport",
+                            &format!("retry {attempt}/{}", crate::transport::MAX_REQUEST_ATTEMPTS - 1),
+                            started.elapsed().as_millis(),
+                            &error.to_string(),
+                        );
                         std::thread::sleep(delay);
                     } else {
+                        let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
                         return Err(format!("{error}. The run can be resumed."));
                     }
                 }
@@ -449,17 +529,56 @@ impl Session {
         unreachable!()
     }
 
+    /// A run that reads and re-reads without ever mutating the workspace can
+    /// loop indefinitely. The tool guard only sees failed calls, so add a
+    /// model-visible checkpoint: after a stretch of read-only rounds, tell the
+    /// model it already has enough evidence to answer or to name the blocker.
+    fn progress_nudge(&mut self, cp: &mut Checkpoint, run: usize, last_nudge_round: &mut usize) -> Result<(), String> {
+        if !self.jobs.is_empty() { return Ok(()); }
+        // The configured threshold pauses a loop; `0` disables that pause. The
+        // convergence nudge is not a pause, so it keeps a fixed 20-round cadence
+        // even when loop_guard_threshold is 0 (the default global config here).
+        let threshold = if self.limits.loop_guard_threshold == 0 {
+            20
+        } else {
+            self.limits.loop_guard_threshold.max(2).saturating_mul(2)
+        };
+        let last_progress = self.journal.events.iter()
+            .filter(|event| event.run == run && event.seq > cp.epoch_start_event)
+            .filter_map(|event| {
+                let progressed = match event.kind.as_str() {
+                    "edit_receipt" | "changeset_receipt" => event.data["status"] == "ok",
+                    "rollback_receipt" => event.data["status"] == "ok" && event.data["dry_run"] != true,
+                    "validation_receipt" => event.data["passed"] == true,
+                    _ => false,
+                };
+                progressed.then(|| event.data["round"].as_u64().unwrap_or(cp.round as u64) as usize)
+            })
+            .max()
+            .unwrap_or(0);
+        let no_progress = cp.round.saturating_sub(last_progress);
+        if no_progress < threshold || cp.round < *last_nudge_round + threshold { return Ok(()); }
+        *last_nudge_round = cp.round;
+        let text = format!(
+            "Progress check: {no_progress} rounds have passed without a workspace change. You already have the evidence gathered above. If the task is an assessment, code review, or inspection, write the final answer now. Otherwise name the exact blocker and the next concrete action instead of gathering more of the same evidence."
+        );
+        self.journal.append(run, "progress_nudge", json!({"round":cp.round,"no_progress_rounds":no_progress,"text":text}))?;
+        cp.input.push(json!({"role":"user","content":text}));
+        Ok(())
+    }
+
     fn collect_steering(&mut self, cp: &mut Checkpoint, poll: &mut dyn FnMut() -> Option<SteeringInput>) -> Result<(), String> {
         let inbox = self.inbox.clone();
         let state = inbox.lock()?;
-        self.claim_inbox_steering(cp, &state)?;
+        self.claim_inbox_steering(cp, &state, false)?;
         drop(state);
         self.collect_offered_steering(cp, poll)
     }
 
-    fn claim_inbox_steering(&mut self, cp: &mut Checkpoint, inbox: &inbox::State) -> Result<(), String> {
+    fn claim_inbox_steering(&mut self, cp: &mut Checkpoint, inbox: &inbox::State, include_unsteered: bool) -> Result<(), String> {
         for entry in &inbox.entries {
-            if entry.steer_run != Some(cp.run) || cp.claimed_inputs.contains(&entry.id) { continue; }
+            let belongs = entry.steer_run == Some(cp.run) || (include_unsteered && entry.steer_run.is_none());
+            if !belongs || cp.claimed_inputs.contains(&entry.id) { continue; }
             let data = json!({"text":entry.text,"received_ms":entry.received_ms,"after_round":cp.round,"inbox_id":entry.id});
             let event = self.journal.append(cp.run, "steer", data.clone())?;
             cp.claim_input(&data)?;
@@ -499,9 +618,20 @@ impl Session {
                     cp.round = event.data["round"].as_u64().ok_or("Response has no round")? as usize;
                     cp.pending = calls_from(items, event.run, cp.round)?;
                     cp.input.extend(items.iter().filter(|item| should_replay_output_item(item)).cloned());
+                    if let Some(continuation) = cp.partial_continue.take() {
+                        cp.input.push(json!({"role":"user","content":continuation}));
+                    }
                     cp.final_text = event.data["final_text"].as_str().map(str::to_owned);
                     if let Some(tokens) = event.data["usage"]["input_tokens"].as_u64() { cp.last_input_tokens = tokens; }
                     cp.attached_steering.clear();
+                }
+                "model_partial" => {
+                    cp.partial_continue = event.data["continue_message"].as_str().map(str::to_owned);
+                }
+                "progress_nudge" => {
+                    if let Some(text) = event.data["text"].as_str() {
+                        cp.input.push(json!({"role":"user","content":text}));
+                    }
                 }
                 "handoff" => {
                     if !cp.pending.is_empty() { return Err("Handoff recorded with tool calls still pending".to_owned()); }
@@ -562,6 +692,7 @@ impl Session {
         cp.profile = data["profile"].clone();
         cp.final_text = None;
         cp.guard_pause = None;
+        cp.partial_continue = None;
         cp.pending.clear();
         cp.input.push(json!({"role":"user","content":data["text"]}));
         Ok(())
@@ -652,6 +783,16 @@ impl Session {
                 }
                 break;
             }
+            if call.name == "exec" && !has_validate {
+                let parsed = serde_json::from_str::<Value>(&call.raw_args).ok();
+                if parsed.as_ref().is_some_and(|args| {
+                    exec::prepare_parallel(&self.ctx, args, &self.limits).ok().flatten().is_some()
+                }) {
+                    count += 1;
+                    continue;
+                }
+                break;
+            }
             if call.name == "read" {
                 let parsed = serde_json::from_str::<Value>(&call.raw_args).ok();
                 if parsed.as_ref().is_some_and(|v| v["history"] != true) {
@@ -662,7 +803,7 @@ impl Session {
             }
             break;
         }
-        if has_validate && count >= 2 { count } else { 0 }
+        if count >= 2 { count } else { 0 }
     }
 
     fn execute_parallel_batch(
@@ -718,6 +859,68 @@ impl Session {
         Ok(new_pause)
     }
 
+    /// Execute a batch of independent read-only `exec` calls concurrently. Each
+    /// command still gets its own `tool_attempt`/`tool_result` record and its
+    /// output is replayed in the original model order; only the wall-clock work
+    /// overlaps.
+    fn execute_parallel_exec_batch(
+        &mut self, run: usize, round: usize, batch: &[Call], cp: &mut Checkpoint,
+        observer: &mut dyn RunObserver, poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
+    ) -> Result<Option<Value>, String> {
+        let prepared: Vec<Option<exec::ParallelExec>> = batch.iter().map(|call| {
+            serde_json::from_str::<Value>(&call.raw_args).ok()
+                .and_then(|args| exec::prepare_parallel(&self.ctx, &args, &self.limits).ok().flatten())
+        }).collect();
+        let outcomes: Vec<Option<Result<runner::RunOutcome, String>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = prepared.iter().map(|slot| {
+                slot.as_ref().map(|prep| {
+                    let ctx = &self.ctx;
+                    let limits = &self.limits;
+                    scope.spawn(move || exec::run_parallel(ctx, prep, limits))
+                })
+            }).collect();
+            handles.into_iter().map(|handle| handle.map(|thread| thread.join().unwrap_or_else(|_| Err("Parallel exec worker panicked".to_owned())))).collect()
+        });
+        let mut new_pause = None;
+        for ((call, slot), outcome) in batch.iter().zip(prepared).zip(outcomes) {
+            self.collect_steering(cp, poll_steering)?;
+            let guarded = cp.guard_pause.is_some() || new_pause.is_some();
+            if !cp.queued_steering.is_empty() || guarded {
+                let out = self.close_pending_call(run, round, call, observer, guarded)?;
+                cp.input.push(out);
+                continue;
+            }
+            let Some(prep) = slot else {
+                let (out, pause) = self.execute(run, round, call, observer)?;
+                if pause.is_some() { new_pause = pause; }
+                cp.input.push(out);
+                continue;
+            };
+            let result = match outcome {
+                Some(Ok(outcome)) => {
+                    let args = serde_json::from_str::<Value>(&call.raw_args).ok();
+                    let input = self.journal.put(call.raw_args.as_bytes())?;
+                    let attempt = self.journal.append(run, "tool_attempt", json!({
+                        "operation":call.operation,"round":round,"call_id":call.call_id,"name":call.name,"arguments":input
+                    }))?;
+                    let receipt = exec::finish(
+                        &mut self.journal, run, &call.operation, outcome, "", "", true,
+                        prep.is_search, prep.family,
+                    )?;
+                    self.record_tool_result(run, round, call, attempt, args.as_ref(), receipt, 0, observer)?
+                }
+                _ => {
+                    let (out, pause) = self.execute(run, round, call, observer)?;
+                    if pause.is_some() { new_pause = pause; }
+                    (out, None)
+                }
+            };
+            if let Some(pause) = result.1 { new_pause = Some(pause); }
+            cp.input.push(result.0);
+        }
+        Ok(new_pause)
+    }
+
     fn execute(&mut self, run: usize, round: usize, call: &Call, observer: &mut dyn RunObserver) -> Result<(Value, Option<Value>), String> {
         let args: Result<Value, _> = serde_json::from_str(&call.raw_args);
         let action_args = args.as_ref().ok();
@@ -729,7 +932,9 @@ impl Session {
         let result = match (call.name.as_str(), args.as_ref()) {
             (_, Err(err)) => json!({"status":"error","code":"INVALID_ARGUMENT","reason":err.to_string()}),
             ("read", Ok(args)) => compact::read(&self.ctx, &mut self.journal, run, args)?,
+            ("exec", Ok(args)) if args["background"] == true => self.start_background(run, &call.operation, args)?,
             ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()), &self.limits)?,
+            ("job", Ok(args)) => self.handle_job(run, args)?,
             ("rollback", Ok(args)) => rollback::run(&self.ctx, &mut self.journal, run, &call.operation, args)?,
             ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
             ("validate", Ok(args)) => compact::validate(&self.ctx, &mut self.journal, run, &call.operation, &self.options.commands, args)?,
@@ -738,6 +943,137 @@ impl Session {
             _ => json!({"status":"error","code":"UNKNOWN_TOOL","reason":"Use an available tool."}),
         };
         self.record_tool_result(run, round, call, attempt, action_args, result, started.elapsed().as_millis(), observer)
+    }
+
+    fn start_background(&mut self, run: usize, operation: &str, args: &Value) -> Result<Value, String> {
+        let start = match exec::start_background(&self.ctx, args, &self.limits) {
+            Ok(start) => start,
+            Err(value) => return Ok(value),
+        };
+        let exec::BackgroundStart { job, timeout, label, read_only, is_search, family } = start;
+        self.next_job += 1;
+        let id = format!("b{}", self.next_job);
+        self.jobs.insert(id.clone(), JobEntry {
+            id: id.clone(), operation: operation.to_owned(), label: label.clone(), job,
+            timeout_secs: timeout, read_only, is_search, family, run,
+        });
+        self.journal.append(run, "job_started", json!({
+            "job_id": id, "operation": operation, "label": label,
+            "timeout_seconds": timeout, "read_only": read_only,
+        }))?;
+        Ok(json!({
+            "status": "ok", "code": "JOB_STARTED", "job_id": id, "timeout_seconds": timeout,
+            "content": format!(
+                "Started background job {id}: {label}\nCollect its output with job(action=\"poll\", id=\"{id}\") (timeout {timeout}s). A long job keeps running between turns."
+            ),
+        }))
+    }
+
+    fn handle_job(&mut self, _run: usize, args: &Value) -> Result<Value, String> {
+        let action = args["action"].as_str().unwrap_or("");
+        if action == "list" {
+            if self.jobs.is_empty() { return Ok(json!({"status":"ok","content":"No background jobs are running."})); }
+            let lines: Vec<String> = self.jobs.values().map(|entry| {
+                format!("- {}: {} ({} ms, timeout {}s)", entry.id, entry.label, entry.job.elapsed_ms(), entry.timeout_secs)
+            }).collect();
+            return Ok(json!({"status":"ok","content":format!("Running jobs:\n{}", lines.join("\n"))}));
+        }
+        let Some(id) = args["id"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(json!({"status":"error","code":"INVALID_ARGUMENT","reason":"Supply the job id from background exec."}));
+        };
+        if action == "kill" {
+            let outcome = match self.jobs.get_mut(id) {
+                Some(entry) => match entry.job.poll()? {
+                    Some(outcome) => outcome,
+                    None => entry.job.kill_and_collect()?,
+                },
+                None => return Ok(self.lost_job(id)),
+            };
+            return self.finalize_job(id, outcome);
+        }
+        let wait_secs = args["timeout_seconds"].as_u64().unwrap_or(30).clamp(1, 300);
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                let outcome = match self.jobs.get_mut(id) {
+                    Some(entry) => entry.job.kill_and_collect()?,
+                    None => return Ok(self.lost_job(id)),
+                };
+                return self.finalize_job(id, outcome);
+            }
+            let mut finished = None;
+            let mut running = None;
+            {
+                let Some(entry) = self.jobs.get_mut(id) else { return Ok(self.lost_job(id)); };
+                if entry.job.elapsed_ms() / 1000 >= entry.timeout_secs as u128 {
+                    finished = Some(entry.job.timeout_and_collect()?);
+                } else {
+                    match entry.job.poll()? {
+                        Some(outcome) => finished = Some(outcome),
+                        None => {
+                            let preview = entry.job.preview();
+                            running = Some(json!({
+                                "status": "ok", "code": "JOB_RUNNING", "job_id": id,
+                                "elapsed_ms": entry.job.elapsed_ms(), "timeout_seconds": entry.timeout_secs,
+                                "content": format!(
+                                    "Job {id} is still running ({} ms of {}s). Latest output: {}",
+                                    entry.job.elapsed_ms(), entry.timeout_secs,
+                                    if preview.is_empty() { "(none yet)" } else { preview.as_str() }
+                                ),
+                            }));
+                        }
+                    }
+                }
+            }
+            if let Some(outcome) = finished { return self.finalize_job(id, outcome); }
+            if action != "wait" { return Ok(running.unwrap_or_else(|| json!({"status":"ok","code":"JOB_RUNNING","job_id":id}))); }
+            if Instant::now() >= deadline {
+                return Ok(running.unwrap_or_else(|| json!({"status":"ok","code":"JOB_RUNNING","job_id":id})));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn finalize_job(&mut self, id: &str, outcome: runner::RunOutcome) -> Result<Value, String> {
+        let Some(entry) = self.jobs.remove(id) else { return Ok(self.lost_job(id)); };
+        let receipt = exec::finish(
+            &mut self.journal, entry.run, &entry.operation, outcome, "", "",
+            entry.read_only, entry.is_search, entry.family,
+        )?;
+        self.journal.append(entry.run, "job_finished", json!({
+            "job_id": id, "operation": entry.operation,
+            "status": receipt["status"], "exit_code": receipt["exit_code"],
+            "timed_out": receipt["timed_out"],
+        }))?;
+        let text = compact::present("exec", &receipt, None);
+        let mut value = receipt;
+        value["content"] = text;
+        Ok(value)
+    }
+
+    fn lost_job(&self, id: &str) -> Value {
+        let known = self.journal.events.iter().any(|event| {
+            event.kind == "job_started" && event.data["job_id"] == id
+                && !self.journal.events.iter().any(|done| {
+                    done.kind == "job_finished" && done.data["job_id"] == id && done.seq > event.seq
+                })
+        });
+        json!({
+            "status": "error",
+            "code": (if known { "JOB_LOST" } else { "JOB_NOT_FOUND" }),
+            "reason": (if known {
+                "The background process did not survive the session restart. Re-run the command (background=true) if its result is still needed."
+            } else {
+                "No such background job. Use job(action=\"list\") to see running jobs."
+            }),
+            "job_id": id,
+        })
+    }
+
+    fn kill_all_jobs(&mut self) {
+        for (_, mut entry) in self.jobs.drain() {
+            let _ = entry.job.kill_and_collect();
+        }
     }
 
     fn fold_text_output(&mut self, run: usize, source: Value, text: String) -> Result<Value, String> {
@@ -871,9 +1207,27 @@ fn should_replay_output_item(item: &Value) -> bool {
     if item.get("type").and_then(Value::as_str) != Some("reasoning") {
         return true;
     }
-    item.get("encrypted_content")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
+    let non_empty = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    if non_empty(item.get("encrypted_content")) {
+        return true;
+    }
+    // Gateways that do not expose encrypted tokens can still return a plaintext
+    // reasoning summary. Replaying it is what keeps the model's own checkpoint
+    // ("I have enough to write the evaluation") across turns; dropping every
+    // summary made each turn restart from the bare tool transcript.
+    ["summary", "content"].iter().any(|field| {
+        item.get(*field).and_then(Value::as_array).is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.as_str().is_some_and(|text| !text.trim().is_empty())
+                    || non_empty(part.get("text"))
+                    || non_empty(part.get("content"))
+            })
+        })
+    })
 }
 
 fn calls_from(items: &[Value], run: usize, round: usize) -> Result<VecDeque<Call>, String> {

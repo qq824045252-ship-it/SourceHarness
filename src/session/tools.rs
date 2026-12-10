@@ -205,7 +205,7 @@ fn glob_filter_matches(pattern: &str, rel: &str) -> bool {
     p == pat.len()
 }
 
-pub(super) fn file_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Value> {
+fn file_bytes_raw(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Value> {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -215,10 +215,41 @@ pub(super) fn file_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, V
         return Err(rejected("FILE_LIMIT", "Expected a regular file within the workspace file size limit."));
     }
     let bytes = fs::read(path).map_err(|err| rejected("READ_ERROR", &err.to_string()))?;
+    Ok(Some(bytes))
+}
+
+pub(super) fn file_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Value> {
+    let bytes = match file_bytes_raw(path, limit)? { Some(bytes) => bytes, None => return Ok(None) };
     if bytes.len() > limit || std::str::from_utf8(&bytes).is_err() {
         return Err(rejected("UNSUPPORTED_CONTENT", "Expected a UTF-8 file within the workspace file size limit."));
     }
     Ok(Some(bytes))
+}
+
+/// Read text even when it is not valid UTF-8; invalid sequences become U+FFFD.
+pub(super) fn file_text_lossy(path: &Path, limit: usize) -> Result<Option<(Vec<u8>, usize)>, Value> {
+    let Some(bytes) = file_bytes_raw(path, limit)? else { return Ok(None) };
+    let (text, replacements) = match String::from_utf8(bytes) {
+        Ok(text) => (text, 0),
+        Err(err) => {
+            let text = String::from_utf8_lossy(err.as_bytes()).into_owned();
+            let replacements = text.matches('\u{FFFD}').count();
+            (text, replacements)
+        }
+    };
+    Ok(Some((text.into_bytes(), replacements)))
+}
+
+/// Relative paths stay in the workspace; absolute paths are read-only external documents.
+pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf, String, bool), Value> {
+    if !Path::new(path).is_absolute() {
+        let (file, label) = workspace_path(ctx, path, ResolvePath::Existing)?;
+        return Ok((file, label, false));
+    }
+    let canonical = crate::workspace::canonicalize_clean(Path::new(path))
+        .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?;
+    if !canonical.is_file() { return Err(rejected("INVALID_PATH", "External reads require a regular file.")); }
+    Ok((canonical, path.to_owned(), true))
 }
 
 fn source(path: &str) -> Value { json!({"kind": "workspace", "path": path}) }
@@ -572,9 +603,10 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     let args: ReadArgs = match parse(args) { Ok(v) => v, Err(err) => return Ok(err) };
     if args.pattern.is_some() { return read_search(ctx, journal, run, &args); }
     let mut dir_meta = None;
+    let mut lossy_replacements = None;
     let artifact = match (&args.path, &args.result_ref) {
         (Some(path), None) => {
-            let (file, path) = match workspace_path(ctx, path, ResolvePath::Existing) { Ok(p) => p, Err(e) => return Ok(e) };
+            let (file, path, external) = match read_target(ctx, path) { Ok(p) => p, Err(e) => return Ok(e) };
             if file.is_dir() {
                 let ignore = super::ignore::Ignore::read(ctx.root());
                 let (entries, complete) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
@@ -583,12 +615,14 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
                 if !complete { listing.push_str("... (truncated at file limit)\n"); }
                 journal.artifact(run, json!({"kind": "directory", "path": path}), listing.as_bytes())?
             } else {
-                let bytes = match file_bytes(&file, ctx.config().max_file_bytes) {
-                    Ok(Some(bytes)) => bytes,
+                let (bytes, replacements) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
+                    Ok(Some(read)) => read,
                     Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")),
                     Err(e) => return Ok(e),
                 };
-                file_snapshot(journal, run, &path, &bytes)?
+                if replacements > 0 { lossy_replacements = Some(replacements); }
+                let source = if external { json!({"kind": "external", "path": path}) } else { source(&path) };
+                journal.artifact(run, source, &bytes)?
             }
         }
         (path, Some(reference)) => match journal.resolve(reference) {
@@ -602,6 +636,10 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     if let Some((n, complete)) = dir_meta {
         res["directory_entries"] = json!(n);
         res["directory_complete"] = json!(complete);
+    }
+    if let Some(replacements) = lossy_replacements {
+        res["encoding"] = json!("utf-8-lossy");
+        res["replacement_chars"] = json!(replacements);
     }
     Ok(res)
 }
@@ -681,7 +719,7 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
     };
     let label = match (&args.path, &args.result_ref) {
         (Some(p), None) => {
-            let (file, rel) = match workspace_path(ctx, p, ResolvePath::Existing) { Ok(v) => v, Err(e) => return Ok(e) };
+            let (file, rel, _) = match read_target(ctx, p) { Ok(v) => v, Err(e) => return Ok(e) };
             if file.is_dir() {
                 let ignore = super::ignore::Ignore::read(ctx.root());
                 let (files, _) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
@@ -698,10 +736,11 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
                     }
                 }
             } else {
-                let bytes = match file_bytes(&file, ctx.config().max_file_bytes) {
+                let (bytes, _) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
                     Ok(Some(b)) => b, Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")), Err(e) => return Ok(e),
                 };
-                scan_text(&rel, std::str::from_utf8(&bytes).map_err(|e| e.to_string())?, MAX_SEARCH_HITS);
+                let text = std::str::from_utf8(&bytes).unwrap_or_default();
+                scan_text(&rel, text, MAX_SEARCH_HITS);
             }
             rel
         }

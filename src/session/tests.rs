@@ -848,7 +848,7 @@ fn exec_cancel_flag_aborts_and_records_cancelled_receipt() {
 }
 
 #[test]
-fn replay_filter_drops_unencrypted_reasoning_but_preserves_encrypted_and_tools() {
+fn replay_filter_keeps_reasoning_summaries_and_drops_only_empty_items() {
     let plaintext = json!({
         "id": "rs_1", "type": "reasoning", "status": "completed",
         "summary": [{"type": "summary_text", "text": "long chain of thought"}]
@@ -864,13 +864,15 @@ fn replay_filter_drops_unencrypted_reasoning_but_preserves_encrypted_and_tools()
     let call = json!({"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"});
     let msg = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]});
 
-    assert!(!super::should_replay_output_item(&plaintext));
+    // A gateway that does not return encrypted tokens still gives the model its
+    // prior checkpoint back through the summary; dropping it loses the plan.
+    assert!(super::should_replay_output_item(&plaintext));
     assert!(!super::should_replay_output_item(&empty_enc));
     assert!(super::should_replay_output_item(&encrypted));
     assert!(super::should_replay_output_item(&call));
     assert!(super::should_replay_output_item(&msg));
 
-    // Verify checkpoint replay also omits plaintext reasoning while keeping encrypted reasoning & messages.
+    // Verify checkpoint replay keeps summary reasoning while dropping empty items.
     let root = tempfile::tempdir().unwrap();
     let mut session = Session::open(root.path(), "reason-replay", Options::default()).unwrap();
     let ws = super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
@@ -884,9 +886,114 @@ fn replay_filter_drops_unencrypted_reasoning_but_preserves_encrypted_and_tools()
     })).unwrap();
 
     let cp = session.checkpoint().unwrap();
-    assert_eq!(cp.input.len(), 3, "expected user + encrypted reasoning + message: {:?}", cp.input);
-    assert_eq!(cp.input[1]["id"], "rs_3");
-    assert_eq!(cp.input[2]["type"], "message");
+    assert_eq!(cp.input.len(), 4, "expected user + summary reasoning + encrypted reasoning + message: {:?}", cp.input);
+    assert_eq!(cp.input[1]["id"], "rs_1");
+    assert_eq!(cp.input[2]["id"], "rs_3");
+    assert_eq!(cp.input[3]["type"], "message");
+}
+
+#[test]
+fn read_returns_lossy_text_for_non_utf8_logs_instead_of_failing_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("mixed.log"), [b"ok\n".as_slice(), &[0xff, 0xfe], b"\nafter\n"].concat()).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let result = read(&ctx, &mut journal, 1, &json!({"path": "mixed.log"})).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["encoding"], "utf-8-lossy", "{result}");
+    assert!(result["replacement_chars"].as_u64().unwrap() >= 1);
+    assert!(result["content"].as_str().unwrap().contains("ok"));
+    assert!(result["content"].as_str().unwrap().contains("after"));
+}
+
+#[test]
+fn read_accepts_an_absolute_file_outside_the_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let path = external.path().join("history.log");
+    fs::write(&path, "external evidence\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let result = read(&ctx, &mut journal, 1, &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["source"]["kind"], "external", "{result}");
+    assert!(result["content"].as_str().unwrap().contains("external evidence"));
+}
+
+#[test]
+fn read_only_exec_skips_workspace_snapshots_and_reports_no_change() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "alpha\nbeta\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let result = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &json!({"command": "sed -n 1p a.txt"}),
+        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
+    ).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["read_only"], true, "{result}");
+    assert_eq!(result["before_workspace_revision"], "", "{result}");
+    assert_eq!(result["workspace_revision"], "", "{result}");
+    assert_eq!(result["changed"], json!([]), "{result}");
+}
+
+#[test]
+fn exec_rejects_recursive_scan_of_an_ignored_build_directory() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("out")).unwrap();
+    fs::write(root.path().join("out/big.bin"), "junk").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let result = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &json!({"command": "du -sh out"}),
+        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
+    ).unwrap();
+    assert_eq!(result["code"], "EXEC_IGNORED_DIRECTORY", "{result}");
+    assert_eq!(result["directory"], "out");
+}
+
+#[test]
+fn parallel_scheduler_batches_read_only_execs_without_validation_checks() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let call = |operation: &str, name: &str, args: Value| super::Call {
+        operation: operation.to_owned(), call_id: format!("call-{operation}"),
+        name: name.to_owned(), raw_args: args.to_string(),
+    };
+    let mut pending = std::collections::VecDeque::from(vec![
+        call("1.1.1", "exec", json!({"command": "grep -n fn src/main.rs"})),
+        call("1.1.2", "exec", json!({"command": "sed -n 1,5p README.md"})),
+    ]);
+    assert_eq!(session.parallel_prefix_len(&pending), 2, "two read-only execs must form a batch even with no validate tool");
+    pending.push_back(call("1.1.3", "exec", json!({"command": "cargo test"})));
+    assert_eq!(session.parallel_prefix_len(&pending), 2, "a mutating command ends the parallel prefix");
+}
+
+#[test]
+fn background_job_start_and_poll_roundtrip_through_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let started = session.start_background(1, "1.1.1", &json!({"command": "echo background-ok", "background": true})).unwrap();
+    assert_eq!(started["code"], "JOB_STARTED", "{started}");
+    let id = started["job_id"].as_str().unwrap().to_owned();
+    let result = session.handle_job(1, &json!({"action": "wait", "id": id, "timeout_seconds": 10})).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert!(result["content"].as_str().unwrap().contains("background-ok"), "{result}");
+    assert!(session.jobs.is_empty());
+}
+
+#[test]
+fn progress_nudge_fires_after_a_read_only_streak() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    session.journal.append(1, "user", json!({"text": "Assess this.", "profile": {}})).unwrap();
+    let mut cp = session.checkpoint().unwrap();
+    cp.round = 20;
+    let mut last_nudge = 0;
+    session.progress_nudge(&mut cp, 1, &mut last_nudge).unwrap();
+    assert_eq!(last_nudge, 20);
+    assert!(cp.input.last().unwrap()["content"].as_str().unwrap().contains("Progress check"));
+    assert!(session.journal.events.iter().any(|event| event.kind == "progress_nudge"));
 }
 
 #[test]

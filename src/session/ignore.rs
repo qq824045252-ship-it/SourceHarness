@@ -17,9 +17,13 @@ struct Rule {
     directory_only: bool,
 }
 
-const BUILT_IN: [&str; 16] = [
+const BUILT_IN: [&str; 22] = [
     ".git", ".sourceharness", "target", ".env", ".env.local", "node_modules", "__pycache__", ".venv", "venv", "dist", "build",
     ".pytest_cache", ".mypy_cache", ".next", "coverage", ".idea",
+    // Production/build trees seen in real workspaces. Without these every exec
+    // snapshot hashed and retained multi-GB output directories (out/ alone was
+    // 229 GB in the evaluated workspace), and directory scans timed out at 303 s.
+    "out", "release", "vendor", "artifacts", ".cache", ".turbo",
 ];
 
 impl Ignore {

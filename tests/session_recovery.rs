@@ -1255,3 +1255,131 @@ fn retries_transient_500_and_503_before_succeeding() {
     assert_eq!(events.iter().filter(|e| e["kind"] == "model_error").count(), 2);
     assert_eq!(events.iter().filter(|e| e["kind"] == "model_request").count(), 3);
 }
+
+#[test]
+fn replays_reasoning_summaries_and_requests_encrypted_content() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "alpha\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let body = request(&mut first);
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        respond_many(first, vec![
+            json!({
+                "type": "reasoning", "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "CHECKPOINT_TOKEN"}],
+            }),
+            call("read-1", "read", json!({"path": "a.txt"})),
+        ]);
+        let (mut second, _) = listener.accept().unwrap();
+        let body = request(&mut second);
+        let replayed = body["input"].as_array().unwrap().iter().any(|item| {
+            item["type"] == "reasoning"
+                && item["summary"][0]["text"] == "CHECKPOINT_TOKEN"
+        });
+        assert!(replayed, "reasoning summary must survive into the next request: {body}");
+        respond(second, answer("Checkpoint preserved."));
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "acceptance", "--prompt", "Inspect."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env("OPENAI_REASONING_EFFORT", "low")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Checkpoint preserved.");
+    server.join().unwrap();
+}
+
+#[test]
+fn retries_an_upstream_524_proxy_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut failed, _) = listener.accept().unwrap();
+        let _ = request(&mut failed);
+        let payload = json!({
+            "type": "response.failed",
+            "response": {"error": {"code": "server_error", "message": "HTTP 524 Proxy Read Timeout"}},
+        });
+        let sse = format!("event: response.failed\ndata: {payload}\n\n");
+        write!(failed, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+        let (mut ok, _) = listener.accept().unwrap();
+        let _ = request(&mut ok);
+        respond(ok, answer("Recovered after 524."));
+    });
+    let done = invoke(root.path(), &gateway, false, &["agent", "--prompt", "Say hello."]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "Recovered after 524.");
+    server.join().unwrap();
+    let events = session_events(root.path());
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_error").count(), 1);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_request").count(), 2);
+}
+
+#[test]
+fn partial_sse_keeps_completed_tool_calls_and_continues() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "alpha\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let _ = request(&mut first);
+        let item = json!({
+            "type": "function_call", "call_id": "read-1", "name": "read",
+            "arguments": "{\"path\":\"a.txt\"}",
+        });
+        let sse = format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item})
+        );
+        write!(first, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+        let (mut second, _) = listener.accept().unwrap();
+        let body = request(&mut second);
+        assert!(last_output(&body).contains("alpha"), "the completed read call must be replayed: {body}");
+        respond(second, answer("Partial turn completed."));
+    });
+    let done = invoke(root.path(), &gateway, false, &["agent", "--prompt", "Inspect a.txt."]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "Partial turn completed.");
+    server.join().unwrap();
+    let events = session_events(root.path());
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_partial").count(), 1);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "model_error").count(), 0);
+}
+
+#[test]
+fn omits_the_include_field_when_a_gateway_rejects_it() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut rejected, _) = listener.accept().unwrap();
+        let body = request(&mut rejected);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        let error = json!({"error": {"message": "Unknown parameter: include"}}).to_string();
+        write!(rejected, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len()).unwrap();
+        let (mut fallback, _) = listener.accept().unwrap();
+        let body = request(&mut fallback);
+        assert!(body.get("include").is_none(), "the retry must drop include: {body}");
+        respond(fallback, answer("Fallback accepted."));
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "acceptance", "--prompt", "Inspect."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env("OPENAI_REASONING_EFFORT", "low")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Fallback accepted.");
+    server.join().unwrap();
+}

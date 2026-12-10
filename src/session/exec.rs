@@ -163,17 +163,115 @@ struct Args {
     argv: Option<Vec<String>>,
     timeout_seconds: Option<u64>,
     stdin: Option<String>,
+    #[serde(default)]
+    allow_large_scan: bool,
+    #[serde(default)]
+    background: bool,
+}
+
+/// Conservative read-only classifier. It is used to skip the expensive
+/// before/after workspace snapshots and to allow parallel execution. Any shell
+/// metacharacter that can write (`>`, `<`, `$(...)`, backticks) disqualifies the
+/// command; unknown programs are treated as mutators.
+pub(super) fn is_read_only_command(command: &str) -> bool {
+    if command.contains(['>', '<', '`']) || command.contains("$(") { return false; }
+    split_shell_segments(command).iter().all(|segment| {
+        let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
+        let Some(first) = words.next() else { return true; };
+        is_read_only_program(first, words)
+    })
+}
+
+fn is_read_only_program<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    let name = normalize_prog_stem(program);
+    match name.as_str() {
+        "cd" | "pwd" | "true" | "echo" | "printf" => args.all(|arg| !arg.contains(['>', '<'])),
+        "grep" | "egrep" | "fgrep" | "rg" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "df" | "stat" | "file" => true,
+        "sed" => !args.any(|arg| arg == "-i" || arg.starts_with("--in-place")),
+        "find" => !args.any(|arg| matches!(arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf")),
+        "git" => {
+            if args.by_ref().any(|arg| arg.starts_with("--output")) { return false; }
+            let Some(sub) = args.find(|arg| !arg.starts_with('-')) else { return false; };
+            matches!(sub, "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "grep" | "blame")
+        }
+        _ => false,
+    }
+}
+
+fn is_read_only_argv(program: &Path, args: &[String]) -> bool {
+    if let Some(script) = super::runner::unwrap_posix_shell_launch(program, args) {
+        return is_read_only_command(script);
+    }
+    let name = program.to_string_lossy();
+    is_read_only_program(&name, args.iter().map(String::as_str))
+}
+
+/// Recursive scans of an ignored build/output directory are what turned a
+/// 2-second inspection into a 303-second timeout in the evaluated workspace.
+fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<String> {
+    let command = args.command.as_deref().unwrap_or("");
+    let segments = if command.is_empty() { Vec::new() } else { split_shell_segments(command) };
+    let mut recursive = false;
+    let mut candidates = Vec::new();
+    for segment in segments {
+        let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
+        let Some(program) = words.next() else { continue; };
+        let name = normalize_prog_stem(program);
+        let rest: Vec<&str> = words.collect();
+        match name.as_str() {
+            "du" => recursive = true,
+            "grep" | "egrep" | "fgrep" => {
+                if rest.iter().any(|w| matches!(*w, "-r" | "-R" | "-rn" | "-Rn" | "--recursive") || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('r'))) {
+                    recursive = true;
+                }
+            }
+            "rg" => recursive = true,
+            "find" => {
+                let bounded = rest.iter().any(|w| *w == "-maxdepth" || w.starts_with("-maxdepth="));
+                if !bounded { recursive = true; }
+            }
+            "ls" if rest.contains(&"-R") => recursive = true,
+            _ => continue,
+        }
+        for word in rest {
+            let word = word.trim_matches(['"', '\'']);
+            if word.starts_with('-') || word.contains('*') || word.contains('?') { continue; }
+            if Path::new(word).is_absolute() { continue; }
+            candidates.push(word.to_owned());
+        }
+    }
+    if !recursive { return None; }
+    let ignore = super::ignore::Ignore::read(ctx.root());
+    candidates.into_iter().find(|rel| {
+        let path = ctx.root().join(rel);
+        path.is_dir() && ignore.ignored(&rel.replace('\\', "/"), true)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value, observer: &mut dyn RunObserver, cancel: Option<&AtomicBool>, limits: &RuntimeLimits) -> Reply {
     let args: Args = match parse(args) { Ok(args) => args, Err(error) => return Ok(error) };
+    if args.background {
+        return Ok(rejected("INVALID_ARGUMENT", "Background exec is started through the session job dispatcher."));
+    }
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
     let timeout = args.timeout_seconds.unwrap_or(default_timeout);
     let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
     if !(1..=max_timeout).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES {
         return Ok(rejected("INVALID_ARGUMENT", &format!("Supply optional stdin up to {MAX_STDIN_BYTES} bytes and a timeout of 1–{max_timeout} seconds.")));
+    }
+    if !args.allow_large_scan {
+        if let Some(directory) = recursive_ignored_scan(ctx, &args) {
+            return Ok(json!({
+                "status": "error",
+                "code": "EXEC_IGNORED_DIRECTORY",
+                "reason": format!(
+                    "`{directory}` is a build/vendor/output directory excluded from workspace snapshots. Recursively scanning it is usually minutes of I/O and can time out. Inspect a specific file or subdirectory, or pass allow_large_scan=true if the full scan is intentional."
+                ),
+                "directory": directory,
+            }));
+        }
     }
     let (launch_mode, tool_family, is_search_cmd) = match (&args.command, &args.argv) {
         (Some(cmd), None) => {
@@ -210,14 +308,23 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
             return Ok(rejected("INVALID_ARGUMENT", "Supply either command (shell string) or argv (program and arguments array), not both."));
         }
     };
+    let read_only = match (&args.command, &args.argv) {
+        (Some(cmd), None) => is_read_only_command(cmd),
+        (None, Some(argv)) => is_read_only_argv(Path::new(&argv[0]), &argv[1..]),
+        _ => false,
+    };
     if let Some(saved) = journal.events.iter().find(|e| e.kind == "exec_receipt" && e.data["operation"] == operation) {
         return Ok(saved.data.clone());
     }
-    let before_workspace_revision = save_workspace(ctx, journal)?;
+    // Read-only commands cannot change the workspace, so the two full-repo
+    // snapshots only added I/O and let a concurrent process's edits look like
+    // this command's output. Mutating commands keep the safety net.
+    let before_workspace_revision = if read_only { String::new() } else { save_workspace(ctx, journal)? };
     if !journal.events.iter().any(|e| e.kind == "exec_intent" && e.data["operation"] == operation) {
         let mut intent = json!({
             "operation": operation, "timeout_seconds": timeout,
             "stdin_bytes": stdin_bytes, "before_workspace_revision": before_workspace_revision,
+            "read_only": read_only,
         });
         if let Some(cmd) = &args.command { intent["command"] = json!(cmd); }
         if let Some(argv) = &args.argv { intent["argv"] = json!(argv); }
@@ -242,6 +349,17 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         cancel,
         on_progress: Some(&mut report_progress),
     })?;
+    let workspace_revision = if read_only { String::new() } else { save_workspace(ctx, journal)? };
+    finish(journal, run, operation, outcome, &before_workspace_revision, &workspace_revision, read_only, is_search_cmd, tool_family)
+}
+
+/// Turn a finished process into the same receipt shape as a foreground exec.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish(
+    journal: &mut Journal, run: usize, operation: &str, outcome: super::runner::RunOutcome,
+    before_workspace_revision: &str, workspace_revision: &str, read_only: bool,
+    is_search_cmd: bool, tool_family: output::ToolFamily,
+) -> Reply {
     if let Some(error) = outcome.launch_error {
         return Ok(rejected("EXEC_UNAVAILABLE", &format!("Command launch failed: {error}")));
     }
@@ -262,15 +380,19 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         preview = "No matches (exit 1).".to_owned();
     }
     let folded = clipped || !complete;
-    let workspace_revision = save_workspace(ctx, journal)?;
     // The model must be told when a command it believed was read-only wrote to
     // the workspace, otherwise a silent overwrite looks like the file's content.
-    let changed = changed_paths(journal, &before_workspace_revision, &workspace_revision);
+    let changed = if read_only || before_workspace_revision.is_empty() || workspace_revision.is_empty() {
+        Vec::new()
+    } else {
+        changed_paths(journal, before_workspace_revision, workspace_revision)
+    };
     let artifact = journal.artifact(run, json!({"kind": "exec", "operation": operation}), text.as_bytes())?;
     let mut receipt = json!({
         "status": if ok { "ok" } else { "error" }, "operation": operation,
         "backend": outcome.backend,
         "before_workspace_revision": before_workspace_revision, "workspace_revision": workspace_revision,
+        "read_only": read_only,
         "changed": changed,
         "exit_code": code, "timed_out": timed_out,
         "streams": {"stdout": journal.put(&out)?, "stderr": journal.put(&err)?},
@@ -291,6 +413,144 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     }
     journal.append(run, "exec_receipt", receipt.clone())?;
     Ok(receipt)
+}
+
+pub(super) struct BackgroundStart {
+    pub job: super::runner::BackgroundJob,
+    pub timeout: u64,
+    pub label: String,
+    pub read_only: bool,
+    pub is_search: bool,
+    pub family: output::ToolFamily,
+}
+
+/// A read-only exec that can run concurrently with its siblings. It owns its
+/// arguments so a worker thread does not borrow the session.
+pub(super) struct ParallelExec {
+    command: Option<String>,
+    argv: Option<Vec<String>>,
+    stdin: Option<String>,
+    timeout_secs: u64,
+    pub family: output::ToolFamily,
+    pub is_search: bool,
+}
+
+pub(super) fn prepare_parallel(ctx: &WorkspaceContext, args: &Value, limits: &RuntimeLimits) -> Result<Option<ParallelExec>, Value> {
+    let args: Args = parse(args)?;
+    if args.background { return Ok(None); }
+    if !args.allow_large_scan {
+        if let Some(directory) = recursive_ignored_scan(ctx, &args) {
+            return Err(rejected("EXEC_IGNORED_DIRECTORY", &format!("`{directory}` is a build/vendor/output directory excluded from workspace snapshots. Inspect a specific file or subdirectory, or pass allow_large_scan=true.")));
+        }
+    }
+    let max_timeout = limits.exec_max_timeout_seconds.max(1);
+    let timeout_secs = args.timeout_seconds.unwrap_or(limits.exec_default_timeout_seconds.clamp(1, max_timeout));
+    let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
+    if !(1..=max_timeout).contains(&timeout_secs) || stdin_bytes > MAX_STDIN_BYTES {
+        return Ok(None);
+    }
+    let (family, is_search, read_only, command, argv) = match (args.command, args.argv) {
+        (Some(command), None) => {
+            if command.trim().is_empty() || command.len() > MAX_COMMAND_BYTES { return Ok(None); }
+            (
+                output::detect_tool_from_command(&command), is_search_command(&command),
+                is_read_only_command(&command), Some(command), None,
+            )
+        }
+        (None, Some(argv)) => {
+            if argv.is_empty() || argv[0].trim().is_empty()
+                || argv.iter().map(String::len).sum::<usize>() > MAX_COMMAND_BYTES
+                || argv.iter().any(|arg| arg.contains('\0'))
+            {
+                return Ok(None);
+            }
+            let program = argv.first().map(|p| Path::new(p.as_str())).unwrap_or_else(|| Path::new(""));
+            (
+                output::detect_tool_from_argv(&argv), is_search_argv(program, &argv[1..]),
+                is_read_only_argv(program, &argv[1..]), None, Some(argv),
+            )
+        }
+        _ => return Ok(None),
+    };
+    if !read_only || command.as_deref().is_some_and(|cmd| cmd.trim().is_empty()) || argv.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(None);
+    }
+    Ok(Some(ParallelExec { command, argv, stdin: args.stdin, timeout_secs, family, is_search }))
+}
+
+pub(super) fn run_parallel(ctx: &WorkspaceContext, prep: &ParallelExec, limits: &RuntimeLimits) -> Result<super::runner::RunOutcome, String> {
+    let launch = match (&prep.command, &prep.argv) {
+        (Some(command), None) => super::runner::Launch::Shell(command),
+        (None, Some(argv)) => super::runner::Launch::Direct { program: Path::new(&argv[0]), args: &argv[1..] },
+        _ => return Err("Parallel exec has no command".to_owned()),
+    };
+    super::runner::run(&mut super::runner::RunSpec {
+        launch, cwd: ctx.root(), timeout: Duration::from_secs(prep.timeout_secs),
+        poll_interval: Duration::from_millis(20), stdin: prep.stdin.as_deref().map(str::as_bytes),
+        stream_limit: limits.exec_stream_limit_bytes, env_overrides: &[], cancel: None, on_progress: None,
+    })
+}
+
+/// Parse and spawn a background exec. The returned job owns the process tree;
+/// the session stores it until the model polls, waits, or kills it.
+pub(super) fn start_background(
+    ctx: &WorkspaceContext, args: &Value, limits: &RuntimeLimits,
+) -> Result<BackgroundStart, Value> {
+    let args: Args = parse(args)?;
+    let max_timeout = limits.exec_max_timeout_seconds.max(1);
+    let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
+    let timeout = args.timeout_seconds.unwrap_or(default_timeout);
+    let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
+    if !(1..=max_timeout).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES {
+        return Err(rejected("INVALID_ARGUMENT", &format!("Supply optional stdin up to {MAX_STDIN_BYTES} bytes and a timeout of 1–{max_timeout} seconds.")));
+    }
+    if !args.allow_large_scan {
+        if let Some(directory) = recursive_ignored_scan(ctx, &args) {
+            return Err(rejected(
+                "EXEC_IGNORED_DIRECTORY",
+                &format!("`{directory}` is a build/vendor/output directory excluded from workspace snapshots. Inspect a specific file or subdirectory, or pass allow_large_scan=true."),
+            ));
+        }
+    }
+    let (launch, family, is_search, read_only) = match (&args.command, &args.argv) {
+        (Some(cmd), None) => {
+            if cmd.trim().is_empty() || cmd.len() > MAX_COMMAND_BYTES {
+                return Err(rejected("INVALID_ARGUMENT", &format!("Supply a non-empty command of at most {MAX_COMMAND_BYTES} bytes.")));
+            }
+            (super::runner::Launch::Shell(cmd.as_str()), output::detect_tool_from_command(cmd), is_search_command(cmd), is_read_only_command(cmd))
+        }
+        (None, Some(argv)) => {
+            let total_bytes: usize = argv.iter().map(String::len).sum();
+            if argv.is_empty() || argv[0].trim().is_empty() || total_bytes > MAX_COMMAND_BYTES || argv.iter().any(|a| a.contains('\0')) {
+                return Err(rejected("INVALID_ARGUMENT", "Supply a non-empty argv array with a valid program."));
+            }
+            let program = Path::new(&argv[0]);
+            let family = match super::runner::unwrap_posix_shell_launch(program, &argv[1..]) {
+                Some(script) => output::detect_tool_from_command(script),
+                None => output::detect_tool_from_argv(argv),
+            };
+            let label = argv.join(" ");
+            let start = BackgroundStart {
+                job: super::runner::start(&mut super::runner::RunSpec {
+                    launch: super::runner::Launch::Direct { program, args: &argv[1..] },
+                    cwd: ctx.root(), timeout: Duration::from_secs(timeout), poll_interval: Duration::from_millis(100),
+                    stdin: args.stdin.as_deref().map(str::as_bytes), stream_limit: limits.exec_stream_limit_bytes,
+                    env_overrides: &[], cancel: None, on_progress: None,
+                }).map_err(|error| rejected("EXEC_UNAVAILABLE", &error))?,
+                timeout, label, read_only: is_read_only_argv(program, &argv[1..]),
+                is_search: is_search_argv(program, &argv[1..]), family,
+            };
+            return Ok(start);
+        }
+        _ => return Err(rejected("INVALID_ARGUMENT", "Supply either command (shell string) or argv (program and arguments array), not both.")),
+    };
+    let label = args.command.as_deref().unwrap_or_default().lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_owned();
+    let job = super::runner::start(&mut super::runner::RunSpec {
+        launch, cwd: ctx.root(), timeout: Duration::from_secs(timeout), poll_interval: Duration::from_millis(100),
+        stdin: args.stdin.as_deref().map(str::as_bytes), stream_limit: limits.exec_stream_limit_bytes,
+        env_overrides: &[], cancel: None, on_progress: None,
+    }).map_err(|error| rejected("EXEC_UNAVAILABLE", &error))?;
+    Ok(BackgroundStart { job, timeout, label, read_only, is_search, family })
 }
 
 #[cfg(test)]

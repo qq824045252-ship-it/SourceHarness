@@ -24,11 +24,11 @@ const ROT_GC_ROLLBACK_BYTES: u64 = 4096;
 /// Maximum rendered UTF-8 bytes for active ledger entries (excluding section headers).
 const MAX_LEDGER_BYTES: usize = 6 * 1024;
 /// Maximum rendered UTF-8 bytes for L1 working set preloads (excluding section header).
-const MAX_WORKING_SET_BYTES: usize = 32 * 1024;
+const MAX_WORKING_SET_BYTES: usize = 16 * 1024;
 /// Maximum bytes per preloaded workspace file snippet in L1.
 const MAX_WORKING_FILE_BYTES: usize = 6 * 1024;
 /// Maximum workspace files preloaded into L1.
-const MAX_WORKING_FILES: usize = 8;
+const MAX_WORKING_FILES: usize = 4;
 /// Maximum bytes for the latest failed non-stale validation preview in L1.
 const MAX_WORKING_FAILURE_BYTES: usize = 6 * 1024;
 /// The out-of-band turn asks for one compact JSON note and no tool calls.
@@ -587,6 +587,16 @@ impl Session {
         }
         let pre_tokens = pre_handoff_input_tokens(&self.journal, cp.run);
         let (semantics, degraded, note_usage) = self.request_semantic_note(client, cp);
+        // A failed summarization call used to clear the whole transcript anyway.
+        // For an automatic handoff that is strictly worse than keeping the
+        // context: skip it and retry on the next eligible round. A manual or
+        // hard-budget handoff still proceeds with deterministic facts.
+        if degraded && matches!(trigger, HandoffTrigger::SoftMilestone | HandoffTrigger::ContextRotGc) {
+            self.journal.append(cp.run, "handoff_skipped", json!({
+                "round": cp.round, "trigger": trigger.as_str(), "reason": "SUMMARY_UNAVAILABLE",
+            }))?;
+            return Ok(());
+        }
         let (info, seed_input) = record(
             self, cp, trigger, semantics, degraded, note_usage, Some(client.config().rot_gc_pct),
         )?;
@@ -1068,11 +1078,9 @@ fn render_seed(packet: &HandoffPacket) -> String {
         if text.len() <= MAX_SEED_BYTES {
             return text;
         }
-        // Retention priority: prompt -> steering -> ledger -> touched_files -> working_set(L1) -> semantics.
-        if semantics.is_some() {
-            semantics = None;
-            continue;
-        }
+        // Retention priority: prompt -> steering -> semantics -> ledger -> touched_files -> working_set(L1).
+        // The semantic note is the model's own "what I decided / what is left";
+        // it is more valuable than another source-file snippet.
         if !working_set.files.is_empty() {
             working_set.files.pop();
             continue;
@@ -1087,6 +1095,10 @@ fn render_seed(packet: &HandoffPacket) -> String {
         }
         if !ledger.is_empty() {
             evict_oldest_ledger_entry(&mut ledger);
+            continue;
+        }
+        if semantics.is_some() {
+            semantics = None;
             continue;
         }
         if steering.len() > 1 {
@@ -1520,6 +1532,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_summary_skips_a_soft_handoff_and_keeps_the_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Keep working.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+        session.journal.append(1, "validation_receipt", json!({
+            "check": "unit", "passed": true, "workspace_changed_during_check": false,
+        })).unwrap();
+        let mut cp = session.checkpoint().unwrap();
+        cp.round = 5;
+        cp.last_input_tokens = 700;
+        let before = cp.input.clone();
+        let client = ResponsesClient::new(gateway_config(1000));
+        session.maybe_handoff(&client, &mut cp, &mut NoopRunObserver).unwrap();
+        assert_eq!(cp.input, before, "a failed summary must not clear the transcript");
+        assert_eq!(cp.epoch, 0);
+        let skipped = session.journal.events.iter().find(|e| e.kind == "handoff_skipped").expect("skip is recorded");
+        assert_eq!(skipped.data["reason"], "SUMMARY_UNAVAILABLE");
+        assert!(!session.journal.events.iter().any(|e| e.kind == "handoff"));
+    }
+
+    #[test]
     fn ledger_assigns_ids_applies_supersedes_and_inherits_on_manual_handoff() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
@@ -1623,7 +1660,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_truncation_keeps_ledger_over_semantics_and_touched_files() {
+    fn seed_truncation_keeps_semantics_and_ledger_over_touched_files() {
         let ledger = merge_ledger(
             Ledger::default(),
             Some(&SemanticNote {
@@ -1669,7 +1706,7 @@ mod tests {
         assert!(seed.contains("Core correction"));
         assert!(seed.contains("KEEP_THIS_DECISION"), "{seed}");
         assert!(seed.contains("KEEP_THIS_DEAD_END"), "{seed}");
-        assert!(!seed.contains("DROP_ME_SEMANTICS"));
+        assert!(seed.contains("DROP_ME_SEMANTICS"), "the model's own note outranks source snippets: {seed}");
     }
 
     #[test]
@@ -1727,10 +1764,11 @@ mod tests {
         assert!(seed.contains("assertion failed: alpha() == 99"), "{seed}");
         assert!(seed.contains("## f1.rs (1 lines, full)"), "{seed}");
         assert!(seed.contains("pub fn f1() -> i32 { 1 }"), "{seed}");
-        assert!(seed.contains("## f8.rs (1 lines, full)"), "{seed}");
-        assert!(!seed.contains("## alpha.rs"), "cap of 8 working set files must exclude 9th candidate alpha.rs: {seed}");
+        assert!(seed.contains("## f4.rs (1 lines, full)"), "{seed}");
+        assert!(!seed.contains("## f5.rs"), "cap of 4 working set files must exclude the 5th candidate: {seed}");
+        assert!(!seed.contains("## alpha.rs"), "the cap excludes the later touched-file candidate alpha.rs: {seed}");
         let packet = stored_packet(&session);
-        assert_eq!(packet["working_set"]["files"].as_array().unwrap().len(), 8);
+        assert_eq!(packet["working_set"]["files"].as_array().unwrap().len(), 4);
         assert_eq!(packet["working_set"]["failed_check"]["check"], "unit");
 
         // Reopen replay stays byte-identical even if disk changes afterward.

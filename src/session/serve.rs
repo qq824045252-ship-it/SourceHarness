@@ -714,7 +714,7 @@ fn run_session_loop(
 
     if let Some(session) = session_slot.as_mut() {
         if session.is_pending()? && (!session.is_loop_paused()? || session.has_inbox_steering()?) {
-            paused_on_error = !run_observed_turn(session, client, &name, cfg, None, observer);
+            paused_on_error = !run_observed_turn(session, client, &name, cfg, None, false, observer);
         }
     }
 
@@ -722,7 +722,7 @@ fn run_session_loop(
         if !paused_on_error {
             if let Some(session) = session_slot.as_mut() {
                 if let Some(id) = session.next_inbox_prompt()? {
-                    if run_observed_turn(session, client, &name, cfg, Some(id), observer) {
+                    if run_observed_turn(session, client, &name, cfg, Some(id), false, observer) {
                         continue;
                     }
                     // Stop auto-retrying an unconsumed prompt after an error (e.g.
@@ -738,11 +738,20 @@ fn run_session_loop(
             LoopSignal::Exit => break,
             LoopSignal::Prompt => {
                 paused_on_error = false;
+                // A prompt that arrives while a run is pending used to sit in
+                // the inbox forever: `next_inbox_prompt` refuses to start a new
+                // run, and nothing resumed the old one. Treat it as steering
+                // for the pending run so "继续" actually continues.
+                if let Some(session) = session_slot.as_mut() {
+                    if session.is_pending()? && !run_observed_turn(session, client, &name, cfg, None, true, observer) {
+                        paused_on_error = true;
+                    }
+                }
             }
             LoopSignal::Resume => {
                 paused_on_error = false;
                 if let Some(session) = session_slot.as_mut() {
-                    if !run_observed_turn(session, client, &name, cfg, None, observer) {
+                    if !run_observed_turn(session, client, &name, cfg, None, false, observer) {
                         paused_on_error = true;
                     }
                 }
@@ -756,7 +765,7 @@ fn run_session_loop(
                 if has_steer {
                     paused_on_error = false;
                     if let Some(session) = session_slot.as_mut() {
-                        if !run_observed_turn(session, client, &name, cfg, None, observer) {
+                        if !run_observed_turn(session, client, &name, cfg, None, false, observer) {
                             paused_on_error = true;
                         }
                     }
@@ -1450,13 +1459,15 @@ fn run_observed_turn(
     name: &str,
     cfg: &GatewayConfig,
     prompt_id: Option<usize>,
+    continue_pending: bool,
     observer: &mut JsonlObserver,
 ) -> bool {
     let started = Instant::now();
     observer.emit_run_start(name, &cfg.model, cfg.context_window);
-    let res = match prompt_id {
-        Some(id) => session.run_inbox_prompt(client, id, observer),
-        None => session.run_observed(client, None, observer, &mut || None),
+    let res = match (prompt_id, continue_pending) {
+        (Some(id), _) => session.run_inbox_prompt(client, id, observer),
+        (None, true) => session.continue_pending_observed(client, None, observer),
+        (None, false) => session.run_observed(client, None, observer, &mut || None),
     };
     let wall_ms = started.elapsed().as_millis();
     match res {

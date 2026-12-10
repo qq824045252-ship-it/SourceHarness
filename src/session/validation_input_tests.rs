@@ -149,3 +149,16 @@ fn ignored_directories_stay_out_of_the_validation_snapshot() {
     assert_eq!(result["passed"], true);
     assert!(!root.join(".sourceharness/check-probe/out/generated.bin").exists());
 }
+
+#[test]
+fn large_binaries_are_hashed_for_change_detection_without_retaining_a_blob() {
+    let root = tempfile::tempdir().unwrap();
+    let big = vec![0x5Au8; MAX_RETAINED_SNAPSHOT_BYTES as usize + 1];
+    fs::write(root.path().join("large.bin"), &big).unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let manifest_ref = save_workspace(&ctx, &journal).unwrap();
+    let manifest: BTreeMap<String, String> = serde_json::from_slice(&journal.get(&manifest_ref).unwrap()).unwrap();
+    let hash = manifest.get("large.bin").expect("the large file is still part of the manifest");
+    assert!(journal.get(hash).is_err(), "the 8 MiB+ binary must not be copied into blobs/");
+}

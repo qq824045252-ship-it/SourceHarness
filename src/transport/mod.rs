@@ -9,13 +9,7 @@ use std::time::Duration;
 
 pub const MAX_REQUEST_ATTEMPTS: usize = 6;
 const RETRY_BACKOFF_MS: [u64; 5] = [1000, 2000, 4000, 8000, 15000];
-const RETRYABLE_HTTP_PREFIXES: [&str; 5] = [
-    "HTTP 429:",
-    "HTTP 500:",
-    "HTTP 502:",
-    "HTTP 503:",
-    "HTTP 504:",
-];
+const RETRYABLE_HTTP_CODES: [u16; 8] = [429, 500, 502, 503, 504, 520, 522, 524];
 
 #[derive(Debug)]
 pub enum TransportError {
@@ -31,9 +25,11 @@ impl TransportError {
     /// with the exact same idempotent request payload.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Http(detail) => RETRYABLE_HTTP_PREFIXES
-                .iter()
-                .any(|prefix| detail.starts_with(prefix)),
+            Self::Http(detail) => detail
+                .strip_prefix("HTTP ")
+                .and_then(|rest| rest.split(':').next())
+                .and_then(|code| code.parse::<u16>().ok())
+                .is_some_and(|code| RETRYABLE_HTTP_CODES.contains(&code)),
             Self::Io(err) => matches!(
                 err.kind(),
                 std::io::ErrorKind::ConnectionReset
@@ -44,7 +40,16 @@ impl TransportError {
                     | std::io::ErrorKind::Interrupted
                     | std::io::ErrorKind::WouldBlock
             ),
-            Self::Upstream(_) | Self::Protocol(_) | Self::MaxTurnsExceeded(_) => false,
+            // `response.failed` can carry a proxy timeout that an HTTP status would have reported.
+            Self::Upstream(detail) => {
+                let lower = detail.to_ascii_lowercase();
+                ["http 520", "http 522", "http 524", "server_error", "overloaded", "proxy read timeout", "rate_limit_exceeded"]
+                    .iter()
+                    .any(|needle| lower.contains(needle))
+            }
+            // A clean EOF before the first item is a safe-to-replay dropped connection.
+            Self::Protocol(detail) => detail.contains("ended before response.completed"),
+            Self::MaxTurnsExceeded(_) => false,
         }
     }
 
@@ -202,11 +207,38 @@ impl ResponsesClient {
     pub(crate) fn request_body(&self, input: &[Value], instructions: Option<&str>, tools: &[Value]) -> Value {
         let mut body = json!({"model": self.config.model, "input": input, "tools": tools, "stream": true});
         if let Some(instructions) = instructions { body["instructions"] = json!(instructions); }
-        if let Some(effort) = &self.config.reasoning_effort { body["reasoning"] = json!({"effort": effort}); }
+        if let Some(effort) = &self.config.reasoning_effort {
+            body["reasoning"] = json!({"effort": effort});
+            // Stateless replay needs the opaque token, not just the summary. Without
+            // this include the gateway returns summary-only reasoning, which cannot
+            // be replayed and used to be dropped entirely on the next turn.
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
         body
     }
 
     pub(crate) fn send_turn(&self, body: &Value, observer: &mut dyn RunObserver) -> Result<ParsedResponse, TransportError> {
+        match self.send_once(body, observer) {
+            // Retry once without `include` when a gateway rejects the field.
+            Err(TransportError::Http(detail))
+                if detail.starts_with("HTTP 400:")
+                    && body.get("include").is_some()
+                    && {
+                        let lower = detail.to_ascii_lowercase();
+                        lower.contains("include") || lower.contains("reasoning")
+                    } =>
+            {
+                let mut fallback = body.clone();
+                if let Some(object) = fallback.as_object_mut() {
+                    object.remove("include");
+                }
+                self.send_once(&fallback, observer)
+            }
+            other => other,
+        }
+    }
+
+    fn send_once(&self, body: &Value, observer: &mut dyn RunObserver) -> Result<ParsedResponse, TransportError> {
         let url = format!("{}/responses", self.config.base_url.trim_end_matches('/'));
         let resp = self.agent.post(&url)
             .set("Authorization", &format!("Bearer {}", self.config.api_key))
@@ -248,7 +280,10 @@ mod tests {
 
     #[test]
     fn retry_policy_retries_transient_http_and_io_with_exponential_backoff() {
-        for status in ["HTTP 429: rate", "HTTP 500: err", "HTTP 502: gw", "HTTP 503: unavail", "HTTP 504: timeout"] {
+        for status in [
+            "HTTP 429: rate", "HTTP 500: err", "HTTP 502: gw", "HTTP 503: unavail", "HTTP 504: timeout",
+            "HTTP 520: origin", "HTTP 522: timed out", "HTTP 524: proxy read timeout",
+        ] {
             let err = TransportError::Http(status.to_owned());
             assert_eq!(err.retry_delay(1), Some(Duration::from_millis(1000)));
             assert_eq!(err.retry_delay(2), Some(Duration::from_millis(2000)));
@@ -269,5 +304,27 @@ mod tests {
         assert_eq!(bad_req.retry_delay(1), None);
         let proto = TransportError::Protocol("malformed sse".to_owned());
         assert_eq!(proto.retry_delay(1), None);
+        let truncated = TransportError::Protocol("SSE stream ended before response.completed".to_owned());
+        assert_eq!(truncated.retry_delay(1), Some(Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn upstream_proxy_timeout_is_transient_but_permanent_failures_are_not() {
+        let proxy = TransportError::Upstream(
+            r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"HTTP 524 Proxy Read Timeout"}}}"#
+                .to_owned(),
+        );
+        assert_eq!(proxy.retry_delay(1), Some(Duration::from_millis(1000)));
+        let bad_request = TransportError::Upstream(r#"{"error":{"code":"invalid_request_error"}}"#.to_owned());
+        assert_eq!(bad_request.retry_delay(1), None);
+    }
+
+    #[test]
+    fn reasoning_requests_include_encrypted_content_for_stateless_replay() {
+        let config = GatewayConfig { reasoning_effort: Some("low".to_owned()), ..GatewayConfig::from_env() };
+        let client = ResponsesClient::new(config);
+        let body = client.request_body(&[], None, &[]);
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     }
 }

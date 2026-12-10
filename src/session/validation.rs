@@ -11,6 +11,12 @@ use std::time::Duration;
 
 type InputRevisions = BTreeMap<PathBuf, String>;
 
+/// Content-addressed snapshot blobs are for diff/rollback of source files.
+/// Retaining a multi-hundred-MB executable buys nothing: it cannot be shown to
+/// the model and rollback rarely needs it. Larger files still get a stable
+/// metadata hash so change detection works, but their bytes stay on disk once.
+const MAX_RETAINED_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Commands(pub BTreeMap<String, Validation>);
@@ -134,6 +140,11 @@ fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, reta
             atomic_write_durable(&dest, &bytes)?;
             fs::set_permissions(dest, meta.permissions()).map_err(|e| e.to_string())?;
             if retain { journal.put(&bytes)? } else { revision(&bytes) }
+        } else if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
+            let mtime_ns = meta.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos()).unwrap_or(0);
+            revision(format!("{name}\0{}\0{mtime_ns}", meta.len()).as_bytes())
         } else {
             journal.hash_cached_file(&path, &meta, retain)?
         };
