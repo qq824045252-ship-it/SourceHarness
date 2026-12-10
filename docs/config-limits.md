@@ -1,6 +1,6 @@
 # SourceHarness 限制参数修改指南
 
-版本基准：`source_harness 2.7.1`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
+版本基准：`source_harness 2.7.2`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
 
 ## 1. 改哪里
 

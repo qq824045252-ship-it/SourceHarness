@@ -1,5 +1,56 @@
 # Changelog
 
+## v2.7.2 — 2026-12-10
+
+### Fixed
+
+- `exec(background=true)` now snapshots the workspace *before* the child starts.
+  `Session::start_background` used to call `exec::start_background`, which had
+  already spawned the process, and only then recorded
+  `before_workspace_revision`: a command that wrote on startup landed inside its
+  own "before" revision, `changed` under-reported it, and a failed snapshot left
+  a live process behind. `exec::prepare_background` now only validates and
+  classifies, and `spawn_background` runs after the snapshot. Read-only jobs
+  still skip the snapshot, and argument / `EXEC_IGNORED_DIRECTORY` rejections
+  still return before any disk work or spawn.
+- Read-only foreground and background execs now receive `GIT_OPTIONAL_LOCKS=0`,
+  matching the parallel path. A background `git` command and the next turn's
+  read-only `git status` / `git diff` could still race on `.git/index.lock`. The
+  override only drops git's optional index-refresh lock; the mandatory locks of
+  `git add` / `commit` / `checkout` are unaffected.
+- Cargo and pytest success distillation reserves the budget for the mandatory
+  rows first — every `test result:`, every `===` block, plus the log tail — and
+  only spends the remainder on `Finished ` / `Running ` / `warning:` context. A
+  noisy multi-target log no longer pushes the aggregate line out of the 8 KiB
+  preview and provokes a full `cargo test | grep` rerun. When the mandatory set
+  alone overflows the budget (hundreds of test binaries), the newest rows are
+  kept instead of truncating from the top.
+- `prepare_parallel` resolves the tool family through the same
+  `sh -c` / `bash -c` unwrapping as the serial and background paths, so a shell
+  wrapper can no longer hide `cargo` / `pytest` / `npm` from the distiller.
+- The `job` schema no longer promises that a finished job is "reported once and
+  then forgotten", which contradicted the v2.7.0 idempotent replay. It now
+  documents the first full receipt plus the later `result_ref` summaries.
+- `read(history=true)` states its real scope: workspace checkpoints, snapshots,
+  edits, and exec/validate/rollback receipts. It deliberately does not replay
+  per-call tool arguments, so `rollback(to_event=...)` targets stay small.
+- Folded `exec` / `job` output now advertises
+  `read(result_ref=..., pattern="...")` beside the plain pointer, so a model can
+  filter the saved output instead of rerunning a slow command with `| grep`.
+- An excluded-directory scan reports `excluded directory
+  (build/vendor/VCS/output)` instead of calling a `.git` scan a build directory,
+  and the read-only `history` path skips the manifest diff when both revisions
+  are empty.
+
+### Tests
+
+- Fifteen new regressions: pre-spawn snapshot with accurate `changed` and a clean
+  rollback, read-only jobs still skipping the snapshot, the read-only
+  environment decision, both distillation overflow shapes, the byte-identical
+  fitting case, the tight-budget omission-marker invariant, the newest-row
+  fallback, folded-output hints, shell-wrapped family detection, and the `job` /
+  `history` contracts.
+
 ## v2.7.1 — 2026-12-10
 
 ### Fixed
