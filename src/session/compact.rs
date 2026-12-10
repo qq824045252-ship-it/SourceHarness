@@ -303,7 +303,14 @@ pub(super) fn present_with_ranges(tool: &str, result: &Value, warning: Option<&V
         }
         text
     } else {
-        result_text(tool, result, budget).0
+        let (text, delivered) = result_text(tool, result, budget);
+        if let Some(shown) = delivered.filter(|&n| n > 0) {
+            let start = result["range"]["byte_start"].as_u64().unwrap_or(0) as usize;
+            if result["status"] == "ok" && result["source"]["kind"] == "workspace" && result["deduped"] != true {
+                shown_ranges.push(Some((start, start + shown)));
+            }
+        }
+        text
     };
     Presented { text: json!(format!("{text}{footer}")), shown_ranges }
 }
@@ -498,6 +505,7 @@ fn numbered_text(result: &Value, budget: usize) -> (String, usize) {
     let reserve = 256 + outline_block.len();
     if text.len() + reserve >= budget { text = format!("{}\n", result["result_ref"].as_str().unwrap_or("Output")); }
     let mut consumed = 0;
+    let mut last_line = None;
     for (offset, line) in content.split_inclusive('\n').enumerate() {
         let prefix = format!("{}\t", start + offset as u64);
         let available = budget.saturating_sub(reserve + text.len() + prefix.len());
@@ -505,8 +513,17 @@ fn numbered_text(result: &Value, budget: usize) -> (String, usize) {
         let (part, clipped) = truncate_utf8_bytes(line, available);
         text.push_str(&prefix);
         text.push_str(part);
+        last_line = Some(start + offset as u64);
         consumed += part.len();
         if clipped { break; }
+    }
+    if let (Some(rendered_end), Some(tot_l)) = (last_line, result["total_lines"].as_u64()) {
+        let requested_end = result["range"]["end_line"].as_u64().unwrap_or(rendered_end);
+        if rendered_end < requested_end {
+            let old = format!("lines {start}-{requested_end}/{tot_l}");
+            let new = format!("lines {start}-{rendered_end}/{tot_l}");
+            text = text.replacen(&old, &new, 1);
+        }
     }
     let remaining = result["coverage"]["requested_bytes"].as_u64().unwrap_or(0) > consumed as u64;
     if remaining || result["coverage"]["complete"] == false {
@@ -617,6 +634,22 @@ mod tests {
         })).unwrap();
         assert_eq!(batch["status"], "ok", "{batch}");
         let presentation = present_with_ranges("read", &batch, None);
+        let rendered = presentation.text.as_str().unwrap();
+        let first_file = rendered.split("\n\n").next().unwrap();
+        let header = first_file.lines().next().unwrap();
+        let header_end = header
+            .split("(lines 1-")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|end| end.parse::<u64>().ok())
+            .expect("workspace header reports a line range");
+        let last_rendered = first_file
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|(number, _)| number.parse::<u64>().ok())
+            .max()
+            .expect("numbered content");
+        assert_eq!(header_end, last_rendered, "header must match the last rendered line");
         let files = batch["files"].as_array().unwrap();
         let observations = batch_observations(files, &presentation.shown_ranges);
         assert_eq!(observations.len(), 4, "{observations:?}");

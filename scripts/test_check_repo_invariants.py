@@ -1,8 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+import subprocess
 
-from check_repo_invariants import check_repo
+from check_repo_invariants import check_repo, check_tracked_artifacts
 
 
 class RepoInvariantsTests(unittest.TestCase):
@@ -54,6 +55,21 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertIn("[single-arch", tags)
         self.assertIn("[permissive-input", tags)
         self.assertIn("[no-daemon", tags)
+
+    def test_tracked_artifacts_reject_large_files_and_new_report_traces(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+        (root / "big.bin").write_bytes(b"x" * (100 * 1024 + 1))
+        trace = root / "reports" / "live-new" / "results.jsonl"
+        trace.parent.mkdir(parents=True)
+        trace.write_text("{}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+
+        tags = {v.split("]", 1)[0] for v in check_tracked_artifacts(root)}
+        self.assertIn("[repo-size", tags)
+        self.assertIn("[raw-trace", tags)
 
 
 if __name__ == "__main__":

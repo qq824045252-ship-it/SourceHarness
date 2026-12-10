@@ -237,10 +237,24 @@ pub(super) fn is_read_only_command(command: &str) -> bool {
     let cleaned = strip_harmless_redirections(command);
     if cleaned.contains(['>', '<', '`']) || cleaned.contains("$(") { return false; }
     split_shell_segments(&cleaned).iter().all(|segment| {
+        if is_posix_for_header(segment) { return true; }
         let mut words = command_tokens(segment);
         let Some(first) = words.next() else { return true; };
         is_read_only_program(first, words)
     })
+}
+
+/// `for name in words...` is a loop header, not a command. The body is split
+/// into its own `do ...` segments and validated separately. Requiring `in`
+/// keeps implicit-`$@` headers on the conservative side.
+fn is_posix_for_header(segment: &str) -> bool {
+    let mut words = segment.split_ascii_whitespace();
+    if words.next() != Some("for") { return false; }
+    let Some(name) = words.next() else { return false; };
+    let mut chars = name.chars();
+    let valid_name = chars.next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+    valid_name && words.next() == Some("in")
 }
 
 /// Skip leading shell structure (`do`, `then`, `{`, ...) and `VAR=value`
@@ -252,7 +266,7 @@ fn command_tokens(segment: &str) -> impl Iterator<Item = &str> {
         matches!(
             *token,
             "do" | "then" | "else" | "elif" | "fi" | "done" | "esac" | "{" | "}" | "(" | ")" | "!"
-                | "time" | "command" | "exec" | "nohup"
+                | "time" | "command" | "exec"
         ) || (token.contains('=')
             && !token.starts_with('=')
             && !token.starts_with('-')
@@ -268,7 +282,7 @@ fn is_read_only_program<'a>(program: &str, args: impl Iterator<Item = &'a str>) 
         "cd" | "pwd" | "true" | "echo" | "printf" => args.iter().all(|arg| !arg.contains(['>', '<'])),
         "grep" | "egrep" | "fgrep" | "rg" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "df"
         | "stat" | "file" | "cut" | "tr" | "which" | "where"
-        | "realpath" | "readlink" | "basename" | "dirname" | "uname" | "paste" | "column" => true,
+        | "realpath" | "readlink" | "basename" | "dirname" | "uname" | "paste" | "column" | "expr" => true,
         "sort" => !args.iter().any(|arg| {
             *arg == "-o"
                 || *arg == "--output"
@@ -332,7 +346,11 @@ fn is_read_only_program<'a>(program: &str, args: impl Iterator<Item = &'a str>) 
                 is_read_only_program(args[i], args[i + 1..].iter().copied())
             }
         }
-        "sed" => !args.iter().any(|arg| *arg == "-i" || arg.starts_with("--in-place")),
+        "sed" => !args.iter().any(|arg| {
+            *arg == "-i"
+                || arg.starts_with("--in-place")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('i'))
+        }),
         "find" => !args.iter().any(|arg| matches!(*arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf")),
         "xargs" => xargs_is_read_only(&args),
         "git" => {
@@ -347,7 +365,8 @@ fn is_read_only_program<'a>(program: &str, args: impl Iterator<Item = &'a str>) 
                 if tok.starts_with('-') { index += 1; continue; }
                 let rest = &args[index + 1..];
                 return match tok {
-                    "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "grep" | "blame" => true,
+                    "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "grep" | "blame"
+                    | "for-each-ref" | "rev-list" | "shortlog" | "describe" | "ls-tree" | "cat-file" | "name-rev" => true,
                     "branch" => git_branch_is_read_only(rest),
                     "tag" => git_tag_is_read_only(rest),
                     _ => false,
@@ -1094,6 +1113,16 @@ mod tests {
             "xargs --eof=END cat",
             "xargs",
             "time grep -n foo src/lib.rs",
+            "for d in docs/*; do ls \"$d\"; done",
+            "for d in docs/evidence/*/; do ls \"$d\" | head -8; done",
+            "for f in a b; do grep -n x \"$f\"; done",
+            "git for-each-ref --format='%(refname)' refs/heads",
+            "git shortlog -sne",
+            "git rev-list --count HEAD",
+            "git describe --tags",
+            "git ls-tree -r HEAD",
+            "git cat-file -p HEAD",
+            "expr 23122 - 1276",
         ] {
             assert!(is_read_only_command(command), "expected read-only: {command}");
         }
@@ -1116,7 +1145,14 @@ mod tests {
             "xargs -n1 sed -i 's/a/b/'",
             "xargs --replace rm",
             "xargs --eof rm",
+            "sed -i.bak 's/a/b/' f.txt",
+            "sed -i'' 's/a/b/' f.txt",
+            "sed -Ei 's/a/b/' f.txt",
+            "sed -ri 's/a/b/' f.txt",
+            "nohup cat a.txt",
             "for f in a; do rm $f; done",
+            "for f in a; do sed -i.bak 's/x/y/' $f; done",
+            "for f in a; do nohup cat $f; done",
         ] {
             assert!(!is_read_only_command(command), "expected mutating: {command}");
         }

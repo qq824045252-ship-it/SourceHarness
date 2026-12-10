@@ -1038,7 +1038,7 @@ impl Session {
         }))
     }
 
-    fn handle_job(&mut self, _run: usize, args: &Value) -> Result<Value, String> {
+    fn handle_job(&mut self, run: usize, args: &Value) -> Result<Value, String> {
         let action = args["action"].as_str().unwrap_or("");
         if !matches!(action, "list" | "poll" | "wait" | "kill") {
             return Ok(json!({"status":"error","code":"INVALID_ARGUMENT","reason":"Use action=\"poll\", \"wait\", \"kill\", or \"list\"."}));
@@ -1059,9 +1059,9 @@ impl Session {
                     Some(outcome) => outcome,
                     None => entry.job.kill_and_collect()?,
                 },
-                None => return Ok(self.lost_job(id)),
+                None => return Ok(self.lost_job(run, id)),
             };
-            return self.finalize_job(id, outcome);
+            return self.finalize_job(run, id, outcome);
         }
         let wait_secs = args["timeout_seconds"].as_u64().unwrap_or(30).clamp(1, 300);
         let deadline = Instant::now() + Duration::from_secs(wait_secs);
@@ -1069,14 +1069,14 @@ impl Session {
             if self.cancel.load(Ordering::Relaxed) {
                 let outcome = match self.jobs.get_mut(id) {
                     Some(entry) => entry.job.kill_and_collect()?,
-                    None => return Ok(self.lost_job(id)),
+                    None => return Ok(self.lost_job(run, id)),
                 };
-                return self.finalize_job(id, outcome);
+                return self.finalize_job(run, id, outcome);
             }
             let mut finished = None;
             let mut running = None;
             {
-                let Some(entry) = self.jobs.get_mut(id) else { return Ok(self.lost_job(id)); };
+                let Some(entry) = self.jobs.get_mut(id) else { return Ok(self.lost_job(run, id)); };
                 if entry.job.elapsed_ms() / 1000 >= entry.timeout_secs as u128 {
                     finished = Some(entry.job.timeout_and_collect()?);
                 } else {
@@ -1097,7 +1097,7 @@ impl Session {
                     }
                 }
             }
-            if let Some(outcome) = finished { return self.finalize_job(id, outcome); }
+            if let Some(outcome) = finished { return self.finalize_job(run, id, outcome); }
             if action != "wait" { return Ok(running.unwrap_or_else(|| json!({"status":"ok","code":"JOB_RUNNING","job_id":id}))); }
             if Instant::now() >= deadline {
                 return Ok(running.unwrap_or_else(|| json!({"status":"ok","code":"JOB_RUNNING","job_id":id})));
@@ -1106,8 +1106,8 @@ impl Session {
         }
     }
 
-    fn finalize_job(&mut self, id: &str, outcome: runner::RunOutcome) -> Result<Value, String> {
-        let Some(entry) = self.jobs.remove(id) else { return Ok(self.lost_job(id)); };
+    fn finalize_job(&mut self, run: usize, id: &str, outcome: runner::RunOutcome) -> Result<Value, String> {
+        let Some(entry) = self.jobs.remove(id) else { return Ok(self.lost_job(run, id)); };
         let after_workspace_revision = if entry.read_only { String::new() } else { validation::save_workspace(&self.ctx, &self.journal)? };
         let receipt = exec::finish(
             &mut self.journal, entry.run, &entry.operation, outcome,
@@ -1122,7 +1122,7 @@ impl Session {
         Ok(receipt)
     }
 
-    fn lost_job(&self, id: &str) -> Value {
+    fn lost_job(&self, run: usize, id: &str) -> Value {
         let mut started = false;
         let mut finished = None;
         for event in &self.journal.events {
@@ -1151,6 +1151,17 @@ impl Session {
                     if !receipt.data[field].is_null() { result[field] = receipt.data[field].clone(); }
                 }
                 if receipt.data["status"] == "error" { result["status"] = json!("error"); }
+            }
+            if done.run == run {
+                let exit = done.data["exit_code"].as_i64()
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                result["preview"] = json!(format!(
+                    "Already finished (exit {exit}); full output stays at the result_ref and is not repeated."
+                ));
+                result["delivery"] = json!("folded");
+                result["total_bytes"] = Value::Null;
+                result["total_lines"] = Value::Null;
             }
             return result;
         }
@@ -1269,7 +1280,7 @@ impl Session {
             data["live_observations"] = json!(compact::batch_observations(files, &shown_ranges));
         }
         if call.name == "read" && observed && result["deduped"] != true {
-            if let (Some(a), Some(b)) = (result["range"]["byte_start"].as_u64(), result["range"]["byte_end"].as_u64()) {
+            if let Some((a, b)) = shown_ranges.first().copied().flatten().filter(|(a, b)| b > a) {
                 data["read_range"] = json!([a, b]);
             }
         }

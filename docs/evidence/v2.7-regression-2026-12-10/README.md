@@ -36,7 +36,9 @@ one transient retry. Selected IDs are in `ab-prefix-selected.json`.
 | Wall time | 1,074.4s | 1,046.0s | **-2.6%** |
 
 Gate: pass rate must stay within -0.5 pp and effective cost within +2%.
-**Decision: KEEP** (exit 0). Raw pair rows are in `ab-prefix-summary.json`.
+**Decision: KEEP** (exit 0). Raw pair rows stay in the local run directory
+(`tmp-ab-phase3/summary.json`) and the CI artifact; only the Markdown summary
+and provenance are committed.
 
 ## Final kernel gates
 
@@ -49,7 +51,8 @@ Gate: pass rate must stay within -0.5 pp and effective cost within +2%.
 | `python -B -m unittest discover -s scripts -p "test_*.py"` | 35 tests pass (6 skipped) |
 | GitHub Actions `48473693591` | Windows, Ubuntu, macOS all `success` |
 
-The corpus `results.json` is committed as `corpus-results.json`.
+The corpus `results.json` is uploaded as a CI artifact and kept in the local
+run directory (`tmp-v27-corpus/`); it is not committed.
 
 ## Pure-move refactors
 

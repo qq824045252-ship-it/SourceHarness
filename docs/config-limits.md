@@ -1,6 +1,6 @@
 # SourceHarness 限制参数修改指南
 
-版本基准：`source_harness 2.7.0`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
+版本基准：`source_harness 2.7.1`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
 
 ## 1. 改哪里
 
@@ -15,8 +15,7 @@
 | 5 | `~/.sourceharness/config.json` | 全局限制（`$SOURCE_HARNESS_HOME` 可改写目录） |
 | 6 | 内置默认值 | `RuntimeLimits::default()` |
 
-- 全局目录默认 `~/.sourceharness`，本机实际存在且 `config.json` 内容就是下表默认值。
-- 工作区 `C:\Users\servi\Documents\GitHub\SourceHarness\.sourceharness\` 目前**没有** `config.json`，只有 `sessions/`、`last_session`、`workspace.lock`，所以当前只有全局配置在起作用。
+- 全局目录默认 `~/.sourceharness`；其中的 `config.json` 按需覆盖下表默认值。
 - 工作区配置按字段覆盖全局配置，不是整文件替换：`merged.extend(obj)`。
 - `.sourceharness/` 已列入 `.gitignore`，配置改动不会进版本库。
 - 首次生成默认文件：`source_harness init`（全局）或 `source_harness init --root <dir>`（工作区 `.sourceharness/`）。两者都不覆盖已存在文件。
@@ -83,9 +82,9 @@
 | exec stdin 上限 | 1048576 字节（1 MiB） | `src/session/exec.rs` `MAX_STDIN_BYTES` |
 | 单次 read 批量文件数 | 32 | `src/session/compact.rs` `MAX_READ_PATHS` |
 | 搜索命中总数 / 单文件命中 / 目录分布文件数 | 500 / 100 / 100 | `src/session/tools.rs` |
-| handoff 种子上限 / 触碰文件数 / 最小间隔轮数 | 64 KiB / 150 / 3 | `src/session/handoff.rs` |
-| handoff ledger / 工作集 / 单文件 / 工作文件数 / 失败预览 | 6 KiB / 16 KiB / 6 KiB / 4 / 6 KiB | `src/session/handoff.rs` |
-| RotGC 触发下限（输入占比 / 工具输出字节 / 单次回滚字节） | 35% / 1024 / 4096 | `src/session/handoff.rs` |
+| handoff 种子上限 / 触碰文件数 / 最小间隔轮数 | 64 KiB / 150 / 3 | `src/session/handoff/` |
+| handoff ledger / 工作集 / 单文件 / 工作文件数 / 失败预览 | 6 KiB / 16 KiB / 6 KiB / 4 / 6 KiB | `src/session/handoff/` |
+| RotGC 触发下限（输入占比 / 工具输出字节 / 单次回滚字节） | 35% / 1024 / 4096 | `src/session/handoff/` |
 | HTTP 重试次数 / 退避毫秒 | 6 次 / `[1000, 2000, 4000, 8000, 15000]` | `src/transport/mod.rs` |
 | MCP 默认请求超时 | 180 秒 | `src/mcp.rs` `DEFAULT_MCP_TIMEOUT_SECS` |
 | Skill 目录简介截断 | 600 字节 | `src/skills.rs` `MAX_CATALOG_DESC_BYTES` |
@@ -98,9 +97,3 @@
 2. 改完重启进程；配置在启动时一次性加载，热改文件不生效。
 3. 排错顺序：先看是否有环境变量覆盖（`SOURCE_HARNESS_*`、`OPENAI_TIMEOUT_SECS`、`OPENAI_CONTEXT_WINDOW`），再看 `model.json` 是否覆盖了 `context_window` / `timeout_secs`，最后看是否是第 4 节的硬编码常量。
 4. `config.json` / `model.json` 的 JSON 解析错误或类型错误会以“Invalid `<path>`: ...”报错退出（退出码 3），不会静默回退默认值；只有「未知字段」是静默忽略。`api_key_env` 指向的变量缺失也走退出码 3（`src/main.rs` 的 `classify_error_exit_code`）。
-
-## 6. 本机现状快照
-
-- `C:\Users\servi\.sourceharness\config.json` 已按日常生产使用配置：`max_turns` 0（不限）、`timeout_secs` 600、`context_window` 160000、`handoff_soft_pct` 70、`handoff_hard_pct` 85、`max_handoffs_per_run` 0（不限）、`rot_gc_pct` 0、`exec_default_timeout_seconds` 300、`exec_max_timeout_seconds` 1800、`exec_stream_limit_bytes` 4194304（4 MiB）、`max_file_bytes` 33554432（32 MiB）、`max_list_entries` 100000、`max_replay_turns` 0（全部回放）、`loop_guard_threshold` 0（关闭自动强停）。
-- `C:\Users\servi\.sourceharness\model.json`（`deepseek` 预设）已更新为：`reasoning_effort` `"high"`、`context_window` 160000、`timeout_secs` 600。
-- 工作区未设置 `config.json`，无额外覆盖。

@@ -57,6 +57,7 @@ pub(super) fn compact_signal(
     let diagnostic = revision(detail.to_string().as_bytes());
     let fingerprint = revision(format!("{workspace}/{diagnostic}").as_bytes());
     let mut exact = HashSet::from([round as u64]);
+    let mut job_rounds = HashSet::from([round as u64]);
     let mut stalled = exact.clone();
     let (mut same_exact, mut same_stall) = (true, stall.is_some());
     for event in journal.events.iter().rev().take_while(|e| e.run == run) {
@@ -72,23 +73,34 @@ pub(super) fn compact_signal(
         let prev = &event.data["guard"];
         same_exact &= prev["fingerprint"] == fingerprint;
         same_stall &= prev["stall"].as_str() == stall && prev["workspace_revision"] == workspace;
+        if tool == "job" && prev["fingerprint"] == fingerprint {
+            job_rounds.insert(prior);
+        }
         if same_exact { exact.insert(prior); }
         if same_stall { stalled.insert(prior); }
         if !same_exact && !same_stall { break; }
     }
     let (mut kind, mut count, mut state) = ("REPEATED_FAILURE", exact.len(), guard_state(exact.len(), pause_threshold));
     if let Some(stall) = stall {
-        let exec_threshold = pause_threshold.saturating_mul(2);
-        let threshold = match tool {
-            "exec" => exec_threshold,
-            "job" => pause_threshold.min(3),
-            _ => pause_threshold,
-        };
-        let stalled_state = guard_state(stalled.len(), threshold);
-        if stalled_state > state {
-            kind = stall;
-            count = stalled.len();
-            state = stalled_state;
+        if tool == "job" {
+            // The fingerprint includes the job id, so `exact` keeps b1 and b2
+            // separate. Counting `stalled` here would let one extra poll of two
+            // different finished jobs masquerade as a single stuck loop.
+            let job_state = guard_state(job_rounds.len(), pause_threshold.min(3));
+            if job_state > state {
+                kind = stall;
+                count = job_rounds.len();
+                state = job_state;
+            }
+        } else {
+            let exec_threshold = pause_threshold.saturating_mul(2);
+            let threshold = if tool == "exec" { exec_threshold } else { pause_threshold };
+            let stalled_state = guard_state(stalled.len(), threshold);
+            if stalled_state > state {
+                kind = stall;
+                count = stalled.len();
+                state = stalled_state;
+            }
         }
     }
     json!({"kind":kind,"state":state.label(),"count":count,"workspace_revision":workspace,
@@ -241,6 +253,23 @@ mod tests {
             }
             journal.append(1, "tool_result", json!({"name":"job","round":round,"guard":signal})).unwrap();
         }
+    }
+
+    #[test]
+    fn finished_job_stall_does_not_cross_different_job_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        let first = json!({"action":"poll","id":"b1"});
+        let second = json!({"action":"poll","id":"b2"});
+        let result = json!({"status":"ok","code":"JOB_ALREADY_FINISHED","exit_code":0});
+        let first_signal = compact_signal(&journal, 1, 1, "job", &first, &result, "ws-1", 5);
+        journal.append(1, "tool_result", json!({"name":"job","round":1,"guard":first_signal})).unwrap();
+        let second_signal = compact_signal(&journal, 1, 2, "job", &second, &result, "ws-1", 5);
+        assert_eq!(second_signal["state"], "observe", "a different job id must not inherit the stall: {second_signal}");
+        journal.append(1, "tool_result", json!({"name":"job","round":2,"guard":second_signal})).unwrap();
+        let first_again = compact_signal(&journal, 1, 3, "job", &first, &result, "ws-1", 5);
+        assert_eq!(first_again["kind"], "EXEC_WITHOUT_PROGRESS", "{first_again}");
+        assert_eq!(first_again["state"], "warn", "{first_again}");
     }
 
     #[test]

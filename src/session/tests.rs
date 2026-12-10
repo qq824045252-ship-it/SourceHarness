@@ -1019,6 +1019,11 @@ fn finished_background_job_is_idempotent_and_survives_reopen() {
         assert_eq!(again["status"], "ok", "{again}");
         assert_eq!(again["exit_code"], 0, "{again}");
         assert_eq!(again["result_ref"], reference, "{again}");
+        let presented = compact::present("job", &again, None);
+        let text = presented.as_str().unwrap();
+        assert!(text.len() < 512, "same-run repeat must not resend the preview: {text}");
+        assert!(text.contains("Already finished"), "{text}");
+        assert!(text.contains("read(result_ref="), "{text}");
         (id, reference)
     };
 
@@ -1189,6 +1194,36 @@ fn batch_read_journals_delivered_ranges_end_to_end_through_the_session() {
     let text = output["output"].as_str().unwrap();
     assert!(!text.contains("Unchanged since"), "{text}");
     assert!(text.contains("file0 line"), "{text}");
+}
+
+#[test]
+fn single_read_journals_rendered_bytes_when_the_page_is_budget_truncated() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("short-lines.txt"), "\n".repeat(60_000)).unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let call = |operation: &str, args: Value| super::Call {
+        operation: operation.to_owned(), call_id: format!("call-{operation}"),
+        name: "read".to_owned(), raw_args: args.to_string(),
+    };
+    let page = call("1.1.1", json!({
+        "path": "short-lines.txt", "start_line": 1, "line_count": 60000
+    }));
+    let (output, _) = session.execute(1, 1, &page, &mut crate::transport::NoopRunObserver).unwrap();
+    let text = output["output"].as_str().unwrap();
+    assert!(!text.contains("lines 1-49152/60000"), "header must report rendered lines: {text}");
+
+    let recorded_end = session.journal.events.iter()
+        .find(|event| event.kind == "tool_result" && event.data["operation"] == "1.1.1")
+        .and_then(|event| event.data["read_range"][1].as_u64())
+        .expect("single live read must journal read_range");
+    assert!(recorded_end < 30_000, "journal claimed undelivered bytes: {recorded_end}");
+
+    let tail = call("1.1.2", json!({
+        "path": "short-lines.txt", "start_byte": 30_000, "end_byte": 40_000
+    }));
+    let (output, _) = session.execute(1, 1, &tail, &mut crate::transport::NoopRunObserver).unwrap();
+    let text = output["output"].as_str().unwrap();
+    assert!(!text.contains("Unchanged since"), "unrendered tail must not dedup: {text}");
 }
 
 #[test]

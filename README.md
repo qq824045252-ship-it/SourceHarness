@@ -44,13 +44,17 @@ $env:OPENAI_MODEL    = "gpt-4.1"
 
 ```powershell
 source_harness --version
-source_harness agent --root <dir> [--session <name>] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
-source_harness chat --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
+source_harness init [--root <dir>]
+source_harness agent --root <dir> [--session <name> | --new [<prefix>]] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
+source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>]
+source_harness chat --root <dir> [--session <name> | --new [<prefix>]] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
 source_harness session <list|new|show|switch|rename|title|pin|unpin|archive|unarchive|delete|prune|export> [args...]
 source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq> | --timeline]
 source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>
 source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]
+source_harness handoff --root <dir> [--session <name>] [--note <text>]
 source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>
+source_harness worker rebase --root <main-dir> --worker <worker-dir>
 source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]
 ```
 
