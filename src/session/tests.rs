@@ -1021,6 +1021,17 @@ fn rollback_succeeds_after_read_only_exec_receipt() {
     assert_eq!(ro["read_only"], true, "{ro}");
     assert_eq!(ro["workspace_revision"], "", "{ro}");
 
+    // Second edit after the read-only exec so `rollback(to_event=...)` must walk
+    // across the empty-revision `exec_receipt` in `reconstruct_manifest_at`.
+    let edit2 = compact::modify(&ctx, &mut journal, 1, "1.2.2", "edit", &json!({
+        "path": "a.txt", "changes": [{"old_text": "after", "new_text": "third"}]
+    })).unwrap();
+    assert_eq!(edit2["status"], "ok", "{edit2}");
+    let edit2_seq = journal.events.iter().rev().find(|e| e.kind == "edit_receipt").unwrap().seq;
+    let rb_to = super::rollback::run(&ctx, &mut journal, 1, "1.2.3", &json!({"to_event": edit2_seq})).unwrap();
+    assert_eq!(rb_to["status"], "ok", "{rb_to}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "after\n");
+
     let rb = super::rollback::run(&ctx, &mut journal, 1, "1.3.1", &json!({})).unwrap();
     assert_eq!(rb["status"], "ok", "{rb}");
     assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "before\n");

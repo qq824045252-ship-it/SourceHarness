@@ -169,10 +169,61 @@ struct Args {
     background: bool,
 }
 
+fn is_shell_boundary(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')')
+}
+
+fn match_harmless_redirection(rest: &str) -> Option<usize> {
+    const PATS: &[&str] = &[
+        "2>&1", "1>&2", "2>/dev/null", "2> /dev/null", "2>nul", "2> nul",
+        "</dev/null", "< /dev/null", "<nul", "< nul",
+    ];
+    let bytes = rest.as_bytes();
+    for pat in PATS {
+        let n = pat.len();
+        if bytes.len() >= n
+            && rest.is_char_boundary(n)
+            && rest[..n].eq_ignore_ascii_case(pat)
+            && (bytes.len() == n || is_shell_boundary(bytes[n]))
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
 fn strip_harmless_redirections(command: &str) -> String {
-    let mut out = command.to_owned();
-    for pat in ["2>&1", "1>&2", "2>/dev/null", "2> /dev/null", "2>nul", "2>NUL", "2> nul", "</dev/null", "< /dev/null", "<nul", "<NUL"] {
-        out = out.replace(pat, " ");
+    let bytes = command.as_bytes();
+    let mut out = String::with_capacity(command.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !escaped && !in_single && !in_double && (i == 0 || is_shell_boundary(bytes[i - 1])) {
+            if let Some(len) = match_harmless_redirection(&command[i..]) {
+                out.push(' ');
+                i += len;
+                continue;
+            }
+        }
+        let ch = command[i..].chars().next().unwrap();
+        if escaped {
+            escaped = false;
+        } else if in_single {
+            if b == b'\'' { in_single = false; }
+        } else if b == b'\\' {
+            escaped = true;
+        } else if in_double {
+            if b == b'"' { in_double = false; }
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -208,7 +259,34 @@ fn is_read_only_program<'a>(program: &str, args: impl Iterator<Item = &'a str>) 
         "cd" | "pwd" | "true" | "echo" | "printf" => args.iter().all(|arg| !arg.contains(['>', '<'])),
         "grep" | "egrep" | "fgrep" | "rg" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "df"
         | "stat" | "file" | "sort" | "uniq" | "cut" | "tr" | "diff" | "which" | "where"
-        | "realpath" | "readlink" | "basename" | "dirname" | "env" | "uname" => true,
+        | "realpath" | "readlink" | "basename" | "dirname" | "uname" => true,
+        "env" => {
+            let mut i = 0;
+            while i < args.len() {
+                let tok = args[i];
+                if matches!(tok, "-u" | "-C" | "--unset" | "--chdir" | "-S" | "--split-string") {
+                    i += 2;
+                    continue;
+                }
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if tok.starts_with('-')
+                    || (tok.contains('=') && !tok.starts_with('='))
+                {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if i >= args.len() {
+                // Bare `env` prints the environment without running a subcommand.
+                true
+            } else {
+                is_read_only_program(args[i], args[i + 1..].iter().copied())
+            }
+        }
         "sed" => !args.iter().any(|arg| *arg == "-i" || arg.starts_with("--in-place")),
         "find" => !args.iter().any(|arg| matches!(*arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf")),
         "git" => {
@@ -237,7 +315,21 @@ fn is_read_only_argv(program: &Path, args: &[String]) -> bool {
     is_read_only_program(&name, args.iter().map(String::as_str))
 }
 
-fn check_scan_segment(program: &str, rest: &[&str], candidates: &mut Vec<String>) -> bool {
+const HEAVY_BUILD_DIRS: &[&str] = &[
+    "out", "release", "vendor", "artifacts", "target", "node_modules", "dist", "build",
+    ".venv", "venv", ".next", ".cache", ".turbo",
+];
+
+enum RootScanKind {
+    /// Tools that ignore `.gitignore` (`du`, `find`, `grep -r`, `ls -R`).
+    IgnoresGitignore { excluded: Vec<String> },
+    /// `rg`, which respects `.gitignore` unless `-u` / `--no-ignore` is passed.
+    Ripgrep { no_ignore: bool },
+}
+
+fn check_scan_segment(
+    program: &str, rest: &[&str], candidates: &mut Vec<String>, root_scans: &mut Vec<RootScanKind>,
+) -> bool {
     let name = normalize_prog_stem(program);
     let recursive = match name.as_str() {
         "du" | "rg" => true,
@@ -250,15 +342,88 @@ fn check_scan_segment(program: &str, rest: &[&str], candidates: &mut Vec<String>
         _ => false,
     };
     if !recursive { return false; }
+
+    let mut positionals: Vec<String> = Vec::new();
+    let mut grep_excluded: Vec<String> = Vec::new();
+    let mut skip_next = false;
+    let mut has_explicit_pattern = false;
+    let mut rg_no_ignore = false;
+    let mut find_pruned = false;
     for word in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         let word = word.trim_matches(['"', '\'']);
-        if word.is_empty() || word.starts_with('-') { continue; }
-        let prefix = match word.find(['*', '?']) {
-            Some(idx) => word[..idx].trim_end_matches(['/', '\\']),
-            None => word,
+        if word.is_empty() { continue; }
+        if name == "find" && word == "-prune" {
+            find_pruned = true;
+            continue;
+        }
+        if matches!(name.as_str(), "grep" | "egrep" | "fgrep") {
+            if let Some(ex) = word.strip_prefix("--exclude-dir=") {
+                grep_excluded.push(ex.trim_matches(['"', '\'', '/']).to_owned());
+                continue;
+            }
+            if matches!(word, "-e" | "-f" | "--regexp" | "--file") {
+                has_explicit_pattern = true;
+                skip_next = true;
+                continue;
+            }
+            if matches!(word, "-m" | "-A" | "-B" | "-C" | "--include" | "--exclude") {
+                skip_next = true;
+                continue;
+            }
+        }
+        if name == "rg" {
+            if matches!(word, "-u" | "-uu" | "-uuu" | "--no-ignore" | "--unrestricted") {
+                rg_no_ignore = true;
+                continue;
+            }
+            if matches!(word, "-e" | "-f" | "--regexp" | "--file") {
+                has_explicit_pattern = true;
+                skip_next = true;
+                continue;
+            }
+            if matches!(word, "-g" | "--glob" | "-t" | "--type" | "-T" | "--type-not" | "-m" | "-A" | "-B" | "-C") {
+                skip_next = true;
+                continue;
+            }
+        }
+        if name == "find" && matches!(word, "-name" | "-iname" | "-path" | "-ipath" | "-type" | "-mindepth" | "-size" | "-mtime") {
+            skip_next = true;
+            continue;
+        }
+        if word.starts_with('-') { continue; }
+        positionals.push(word.to_owned());
+    }
+
+    let paths: &[String] = match name.as_str() {
+        "grep" | "egrep" | "fgrep" | "rg" if !has_explicit_pattern && !positionals.is_empty() => &positionals[1..],
+        _ => &positionals[..],
+    };
+
+    let mut scans_root = paths.is_empty();
+    for raw in paths {
+        if raw == "." || raw == "./" || raw == ".\\" || raw == "*" || raw == "./*" {
+            scans_root = true;
+            continue;
+        }
+        let prefix = match raw.find(['*', '?']) {
+            Some(idx) => raw[..idx].trim_end_matches(['/', '\\']),
+            None => raw.as_str(),
         };
-        if !prefix.is_empty() {
+        if prefix.is_empty() || prefix == "." {
+            scans_root = true;
+        } else {
             candidates.push(prefix.to_owned());
+        }
+    }
+    if scans_root && !find_pruned {
+        if name == "rg" {
+            root_scans.push(RootScanKind::Ripgrep { no_ignore: rg_no_ignore });
+        } else {
+            root_scans.push(RootScanKind::IgnoresGitignore { excluded: grep_excluded });
         }
     }
     true
@@ -269,12 +434,13 @@ fn check_scan_segment(program: &str, rest: &[&str], candidates: &mut Vec<String>
 fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<String> {
     let mut recursive = false;
     let mut candidates = Vec::new();
+    let mut root_scans = Vec::new();
     if let Some(command) = args.command.as_deref() {
         for segment in split_shell_segments(command) {
             let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
             let Some(program) = words.next() else { continue; };
             let rest: Vec<&str> = words.collect();
-            recursive |= check_scan_segment(program, &rest, &mut candidates);
+            recursive |= check_scan_segment(program, &rest, &mut candidates, &mut root_scans);
         }
     } else if let Some(argv) = args.argv.as_deref() {
         if let Some(first) = argv.first() {
@@ -284,17 +450,17 @@ fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<String>
                     let mut words = segment.split_ascii_whitespace().filter(|w| !w.is_empty());
                     let Some(prog) = words.next() else { continue; };
                     let rest: Vec<&str> = words.collect();
-                    recursive |= check_scan_segment(prog, &rest, &mut candidates);
+                    recursive |= check_scan_segment(prog, &rest, &mut candidates, &mut root_scans);
                 }
             } else {
                 let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-                recursive |= check_scan_segment(first, &rest, &mut candidates);
+                recursive |= check_scan_segment(first, &rest, &mut candidates, &mut root_scans);
             }
         }
     }
     if !recursive { return None; }
     let ignore = super::ignore::Ignore::read(ctx.root());
-    candidates.into_iter().find_map(|raw| {
+    if let Some(direct) = candidates.into_iter().find_map(|raw| {
         let path = if Path::new(&raw).is_absolute() {
             crate::workspace::canonicalize_clean(Path::new(&raw)).ok()?
         } else {
@@ -302,13 +468,53 @@ fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<String>
         };
         if !path.is_dir() { return None; }
         let rel = if Path::new(&raw).is_absolute() {
-            path.strip_prefix(ctx.root()).ok()?.to_string_lossy().replace('\\', "/")
+            let stripped = path.strip_prefix(ctx.root()).ok()?;
+            if stripped.as_os_str().is_empty() {
+                root_scans.push(RootScanKind::IgnoresGitignore { excluded: Vec::new() });
+                return None;
+            }
+            stripped.to_string_lossy().replace('\\', "/")
         } else {
             raw.replace('\\', "/")
         };
         let rel = rel.trim_start_matches("./").trim_end_matches('/');
         (!rel.is_empty() && ignore.ignored(rel, true)).then(|| rel.to_owned())
-    })
+    }) {
+        return Some(direct);
+    }
+    if root_scans.is_empty() { return None; }
+    let Ok(entries) = std::fs::read_dir(ctx.root()) else { return None; };
+    let mut heavy_present: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            if e.file_type().ok()?.is_dir()
+                && HEAVY_BUILD_DIRS.iter().any(|h| name.eq_ignore_ascii_case(h))
+            {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    heavy_present.sort();
+    for scan in root_scans {
+        for dir in &heavy_present {
+            match &scan {
+                RootScanKind::IgnoresGitignore { excluded } => {
+                    if !excluded.iter().any(|ex| ex.eq_ignore_ascii_case(dir)) {
+                        return Some(dir.clone());
+                    }
+                }
+                RootScanKind::Ripgrep { no_ignore } => {
+                    if *no_ignore || !ignore.ignored_by_gitignore(dir, true) {
+                        return Some(dir.clone());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -665,7 +871,14 @@ mod tests {
         assert!(is_read_only_command("grep -rn foo src/ 2>/dev/null | sort | uniq -c"));
         assert!(is_read_only_command("find src -name '*.rs' 2>&1 | head -20"));
         assert!(is_read_only_command("LC_ALL=C rg -n needle src/"));
+        assert!(is_read_only_command("env"));
+        assert!(is_read_only_command("env LC_ALL=C grep -n \"中文\" src/ 2>/dev/null"));
+        assert!(is_read_only_command("cat a.txt </dev/null 2>/dev/null"));
 
+        assert!(!is_read_only_command("env RUST_BACKTRACE=1 cargo test"));
+        assert!(!is_read_only_command("env PYTHONUTF8=1 python gen.py"));
+        assert!(!is_read_only_command("echo hi 2>null.txt"));
+        assert!(!is_read_only_command("echo hi 2>nul_err.log"));
         assert!(!is_read_only_command("git diff --output=patch.diff"));
         assert!(!is_read_only_command("echo hi > out.txt"));
         assert!(!is_read_only_command("sed -i 's/a/b/' file.txt"));
@@ -673,40 +886,44 @@ mod tests {
     }
 
     #[test]
-    fn recursive_ignored_scan_catches_argv_absolute_and_glob_paths() {
+    fn recursive_ignored_scan_catches_argv_absolute_glob_and_root_scans() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
         let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
+        let cmd = |s: &str| Args {
+            command: Some(s.to_owned()), argv: None, timeout_seconds: None,
+            stdin: None, allow_large_scan: false, background: false,
+        };
 
         let argv_args = Args {
             command: None,
             argv: Some(vec!["du".to_owned(), "-sh".to_owned(), "out".to_owned()]),
-            timeout_seconds: None,
-            stdin: None,
-            allow_large_scan: false,
-            background: false,
+            timeout_seconds: None, stdin: None, allow_large_scan: false, background: false,
         };
         assert_eq!(recursive_ignored_scan(&ctx, &argv_args).as_deref(), Some("out"));
 
         let abs_out = ctx.root().join("out").display().to_string();
-        let abs_args = Args {
-            command: Some(format!("rg foo \"{abs_out}\"")),
-            argv: None,
-            timeout_seconds: None,
-            stdin: None,
-            allow_large_scan: false,
-            background: false,
-        };
-        assert_eq!(recursive_ignored_scan(&ctx, &abs_args).as_deref(), Some("out"));
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd(&format!("rg foo \"{abs_out}\""))).as_deref(), Some("out"));
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("du -sh out/*")).as_deref(), Some("out"));
 
-        let glob_args = Args {
-            command: Some("du -sh out/*".to_owned()),
-            argv: None,
-            timeout_seconds: None,
-            stdin: None,
-            allow_large_scan: false,
-            background: false,
-        };
-        assert_eq!(recursive_ignored_scan(&ctx, &glob_args).as_deref(), Some("out"));
+        // Root scans into unignored `out/` are caught.
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("du -sh .")).as_deref(), Some("out"));
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("du -sh")).as_deref(), Some("out"));
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("find . -name '*.rs'")).as_deref(), Some("out"));
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("grep -rn foo .")).as_deref(), Some("out"));
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg foo")).as_deref(), Some("out"));
+
+        // Bounded / excluded / scoped scans remain allowed.
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("find . -maxdepth 2 -name '*.rs'")), None);
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("find . -path ./out -prune -o -name '*.rs'")), None);
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("grep -rn --exclude-dir=out foo .")), None);
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg foo src/")), None);
+
+        // Once `out/` is in `.gitignore`, normal `rg foo` is allowed while `rg -u foo` and `du -sh .` stay blocked.
+        std::fs::write(dir.path().join(".gitignore"), "out/\n").unwrap();
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg foo")), None);
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg -u foo")).as_deref(), Some("out"));
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("du -sh .")).as_deref(), Some("out"));
     }
 }

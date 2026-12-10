@@ -41,6 +41,11 @@ impl Ignore {
         if relative.split('/').any(|part| BUILT_IN.iter().any(|reserved| part.eq_ignore_ascii_case(reserved))) {
             return true;
         }
+        self.ignored_by_gitignore(relative, directory)
+    }
+
+    /// True when `.gitignore` rules alone exclude this path (excluding `BUILT_IN`).
+    pub(super) fn ignored_by_gitignore(&self, relative: &str, directory: bool) -> bool {
         let mut ignored = false;
         for rule in &self.rules {
             if rule.matches(relative, directory) { ignored = !rule.negated; }

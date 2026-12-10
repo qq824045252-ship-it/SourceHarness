@@ -83,7 +83,7 @@ pub fn parse_sse_stream_with_observer<R: BufRead, O: SseObserver + ?Sized>(
         }
         None => {
             let mut items: Vec<Value> = done_items.values().cloned().collect();
-            if items.is_empty() && !streamed_text.trim().is_empty() {
+            if !streamed_text.trim().is_empty() {
                 items.push(partial_text_item(&streamed_text));
             }
             json!({"status":"incomplete","output":items})
@@ -134,6 +134,9 @@ fn process_sse_event<O: SseObserver + ?Sized>(
         }
         "response.output_item.done" => {
             if let Some(item) = payload.get("item") {
+                if item.get("type").and_then(Value::as_str) == Some("message") {
+                    streamed_text.clear();
+                }
                 let idx = payload.get("output_index").and_then(Value::as_u64).map(|n| n as usize).unwrap_or_else(|| done_items.len());
                 done_items.insert(idx, item.clone());
             }
@@ -152,10 +155,11 @@ fn process_sse_event<O: SseObserver + ?Sized>(
                 return Err(TransportError::Upstream(raw_data));
             }
             let mut items: Vec<Value> = done_items.values().cloned().collect();
-            if items.is_empty() && !streamed_text.trim().is_empty() {
+            if !streamed_text.trim().is_empty() {
                 items.push(partial_text_item(streamed_text));
             }
-            // Keep completed items or streamed text even when the upstream fails mid-stream.
+            // Keep completed items and any in-flight streamed text even when
+            // the upstream fails mid-stream after an earlier reasoning item.
             *completed_response = Some(json!({
                 "status": "incomplete",
                 "output": items,
@@ -272,6 +276,35 @@ mod tests {
         assert!(!parsed_fail.complete);
         assert_eq!(parsed_fail.output_items.len(), 1);
         assert_eq!(extract_partial_text(parsed_fail.output_items[0].clone()), "Draft report...");
+
+        // Reasoning item already completed in done_items + text deltas + 524/EOF must KEEP BOTH.
+        let reasoning_then_cut = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"ready\"}]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Half-written \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"evaluation\"}\n\n",
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"HTTP 524\"}}}\n\n",
+        );
+        let parsed_rc = parse_sse_stream(Cursor::new(reasoning_then_cut)).unwrap();
+        assert!(!parsed_rc.complete);
+        assert_eq!(parsed_rc.output_items.len(), 2);
+        assert_eq!(parsed_rc.output_items[0]["type"], "reasoning");
+        assert_eq!(extract_partial_text(parsed_rc.output_items[1].clone()), "Half-written evaluation");
+
+        // Completed message clears buffered deltas so it is never duplicated on later EOF.
+        let done_msg_then_eof = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done\"}]}}\n\n",
+        );
+        let parsed_done = parse_sse_stream(Cursor::new(done_msg_then_eof)).unwrap();
+        assert!(!parsed_done.complete);
+        assert_eq!(parsed_done.output_items.len(), 1);
+        assert_eq!(extract_partial_text(parsed_done.output_items[0].clone()), "Done");
     }
 
     fn extract_partial_text(item: Value) -> String {

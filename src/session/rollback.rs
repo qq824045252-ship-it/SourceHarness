@@ -93,12 +93,12 @@ pub(super) fn reconstruct_manifest_at(
                 }
             }
             "exec_receipt" | "changeset_receipt" | "merge_receipt" => {
-                if let Some(ah) = event.data["workspace_revision"].as_str() {
+                if let Some(ah) = event.data["workspace_revision"].as_str().filter(|h| !h.is_empty()) {
                     manifest = load_manifest_from(dir, ah)?;
                 }
             }
             "rollback_receipt" => {
-                if let Some(th) = event.data["target"].as_str() {
+                if let Some(th) = event.data["target"].as_str().filter(|h| !h.is_empty()) {
                     let restored = load_manifest_from(dir, th)?;
                     if let Some(paths) = event.data["paths"].as_array() {
                         for p in paths.iter().filter_map(Value::as_str) {
