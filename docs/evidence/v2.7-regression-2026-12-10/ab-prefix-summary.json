@@ -1,0 +1,4047 @@
+{
+  "generated_at": "2026-12-10T04:18:13.637758+00:00",
+  "model": "auto/deepseek-v4.1-flash-1017",
+  "base_url": "http://127.0.0.1:3425/v1",
+  "corpus": "scripts\\live_tasks.jsonl",
+  "selected": 100,
+  "workers": 6,
+  "retries": 1,
+  "baseline": {
+    "exe": "C:\\Users\\servi\\Documents\\GitHub\\SourceHarness\\target\\ab\\baseline.exe",
+    "sha256": "6ae4a6f29a629824f8b3125aa4a69014aefd790fe9c328853892a173e84ffe38",
+    "runs": 100,
+    "passed": 100,
+    "pass_rate": 1.0,
+    "mean_turns": 3.72,
+    "total_effective_cost": 456798.0,
+    "mean_effective_cost": 4567.98,
+    "reads": 161,
+    "execs": 40,
+    "read_exec_ratio": 4.025,
+    "total_wall_ms": 1074353,
+    "mean_wall_ms": 10743.53
+  },
+  "candidate": {
+    "exe": "C:\\Users\\servi\\Documents\\GitHub\\SourceHarness\\target\\ab\\candidate.exe",
+    "sha256": "bd130716623afa10e29ec89943fcc382655e7907b8479f90154ae7bd11f09ae6",
+    "runs": 100,
+    "passed": 100,
+    "pass_rate": 1.0,
+    "mean_turns": 3.68,
+    "total_effective_cost": 442147.2,
+    "mean_effective_cost": 4421.472,
+    "reads": 153,
+    "execs": 42,
+    "read_exec_ratio": 3.642857142857143,
+    "total_wall_ms": 1046018,
+    "mean_wall_ms": 10460.18
+  },
+  "delta": {
+    "pass_rate_pp": 0.0,
+    "effective_cost_pct": -3.207281993353734
+  },
+  "gate": {
+    "keep": true,
+    "pass_floor_pp": -0.5,
+    "cost_ceiling_pct": 2.0
+  },
+  "rows": [
+    {
+      "id": "LV-APPEND-0000",
+      "family": "append_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9568,
+        "cached_input_tokens": 4608,
+        "output_tokens": 318,
+        "effective_cost": 5420.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10462,
+        "family": "append_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 10107,
+        "cached_input_tokens": 7168,
+        "output_tokens": 362,
+        "effective_cost": 3655.8,
+        "tool_calls": {
+          "exec": 1,
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 1,
+        "wall_ms": 13243,
+        "family": "append_line"
+      }
+    },
+    {
+      "id": "LV-APPEND-0010",
+      "family": "append_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9784,
+        "cached_input_tokens": 4864,
+        "output_tokens": 375,
+        "effective_cost": 5406.4,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 11144,
+        "family": "append_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9864,
+        "cached_input_tokens": 7168,
+        "output_tokens": 389,
+        "effective_cost": 3412.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 13487,
+        "family": "append_line"
+      }
+    },
+    {
+      "id": "LV-APPEND-0020",
+      "family": "append_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9384,
+        "cached_input_tokens": 4352,
+        "output_tokens": 190,
+        "effective_cost": 5467.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9357,
+        "family": "append_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9502,
+        "cached_input_tokens": 6400,
+        "output_tokens": 209,
+        "effective_cost": 3742.0,
+        "tool_calls": {
+          "read": 2,
+          "exec": 1
+        },
+        "reads": 2,
+        "execs": 1,
+        "wall_ms": 12440,
+        "family": "append_line"
+      }
+    },
+    {
+      "id": "LV-APPEND-0030",
+      "family": "append_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7156,
+        "cached_input_tokens": 768,
+        "output_tokens": 374,
+        "effective_cost": 6464.8,
+        "tool_calls": {
+          "exec": 2,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 2,
+        "wall_ms": 8334,
+        "family": "append_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9762,
+        "cached_input_tokens": 6912,
+        "output_tokens": 321,
+        "effective_cost": 3541.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11452,
+        "family": "append_line"
+      }
+    },
+    {
+      "id": "LV-APPEND-0040",
+      "family": "append_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9424,
+        "cached_input_tokens": 6400,
+        "output_tokens": 232,
+        "effective_cost": 3664.0,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9717,
+        "family": "append_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9654,
+        "cached_input_tokens": 4864,
+        "output_tokens": 284,
+        "effective_cost": 5276.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11360,
+        "family": "append_line"
+      }
+    },
+    {
+      "id": "LV-APPEND-0050",
+      "family": "append_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 11995,
+        "cached_input_tokens": 6912,
+        "output_tokens": 334,
+        "effective_cost": 5774.2,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 15081,
+        "family": "append_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9706,
+        "cached_input_tokens": 4864,
+        "output_tokens": 329,
+        "effective_cost": 5328.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12951,
+        "family": "append_line"
+      }
+    },
+    {
+      "id": "LV-APPEND-0060",
+      "family": "append_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9834,
+        "cached_input_tokens": 5376,
+        "output_tokens": 412,
+        "effective_cost": 4995.599999999999,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 13576,
+        "family": "append_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9556,
+        "cached_input_tokens": 5120,
+        "output_tokens": 233,
+        "effective_cost": 4948.0,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10835,
+        "family": "append_line"
+      }
+    },
+    {
+      "id": "LV-APPEND-0070",
+      "family": "append_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9672,
+        "cached_input_tokens": 6912,
+        "output_tokens": 288,
+        "effective_cost": 3451.2,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 12160,
+        "family": "append_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 12163,
+        "cached_input_tokens": 7168,
+        "output_tokens": 285,
+        "effective_cost": 5711.8,
+        "tool_calls": {
+          "exec": 3,
+          "edit": 1
+        },
+        "reads": 0,
+        "execs": 3,
+        "wall_ms": 10835,
+        "family": "append_line"
+      }
+    },
+    {
+      "id": "LV-COUNT-0000",
+      "family": "count_words",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7043,
+        "cached_input_tokens": 2560,
+        "output_tokens": 437,
+        "effective_cost": 4739.0,
+        "tool_calls": {
+          "read": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 11052,
+        "family": "count_words"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6914,
+        "cached_input_tokens": 4352,
+        "output_tokens": 137,
+        "effective_cost": 2997.2,
+        "tool_calls": {
+          "exec": 1,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 7281,
+        "family": "count_words"
+      }
+    },
+    {
+      "id": "LV-COUNT-0010",
+      "family": "count_words",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4477,
+        "cached_input_tokens": 2304,
+        "output_tokens": 195,
+        "effective_cost": 2403.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5871,
+        "family": "count_words"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9385,
+        "cached_input_tokens": 6656,
+        "output_tokens": 195,
+        "effective_cost": 3394.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "exec": 1
+        },
+        "reads": 2,
+        "execs": 1,
+        "wall_ms": 11055,
+        "family": "count_words"
+      }
+    },
+    {
+      "id": "LV-COUNT-0020",
+      "family": "count_words",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6833,
+        "cached_input_tokens": 2304,
+        "output_tokens": 159,
+        "effective_cost": 4759.4,
+        "tool_calls": {
+          "exec": 1,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 8635,
+        "family": "count_words"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9526,
+        "cached_input_tokens": 4864,
+        "output_tokens": 255,
+        "effective_cost": 5148.4,
+        "tool_calls": {
+          "read": 2,
+          "exec": 1
+        },
+        "reads": 2,
+        "execs": 1,
+        "wall_ms": 8804,
+        "family": "count_words"
+      }
+    },
+    {
+      "id": "LV-COUNT-0030",
+      "family": "count_words",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4582,
+        "cached_input_tokens": 2304,
+        "output_tokens": 217,
+        "effective_cost": 2508.4,
+        "tool_calls": {
+          "read": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 6687,
+        "family": "count_words"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6947,
+        "cached_input_tokens": 4352,
+        "output_tokens": 195,
+        "effective_cost": 3030.2,
+        "tool_calls": {
+          "exec": 1,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 7795,
+        "family": "count_words"
+      }
+    },
+    {
+      "id": "LV-COUNT-0040",
+      "family": "count_words",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7037,
+        "cached_input_tokens": 2816,
+        "output_tokens": 196,
+        "effective_cost": 4502.6,
+        "tool_calls": {
+          "exec": 1,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 8495,
+        "family": "count_words"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4549,
+        "cached_input_tokens": 512,
+        "output_tokens": 120,
+        "effective_cost": 4088.2,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 8760,
+        "family": "count_words"
+      }
+    },
+    {
+      "id": "LV-CREATE-0000",
+      "family": "create_file",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9469,
+        "cached_input_tokens": 4864,
+        "output_tokens": 261,
+        "effective_cost": 5091.4,
+        "tool_calls": {
+          "read": 1,
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 13082,
+        "family": "create_file"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6936,
+        "cached_input_tokens": 4352,
+        "output_tokens": 145,
+        "effective_cost": 3019.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 11734,
+        "family": "create_file"
+      }
+    },
+    {
+      "id": "LV-CREATE-0010",
+      "family": "create_file",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6915,
+        "cached_input_tokens": 768,
+        "output_tokens": 184,
+        "effective_cost": 6223.8,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 10350,
+        "family": "create_file"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6987,
+        "cached_input_tokens": 768,
+        "output_tokens": 178,
+        "effective_cost": 6295.8,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 8195,
+        "family": "create_file"
+      }
+    },
+    {
+      "id": "LV-CREATE-0020",
+      "family": "create_file",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 12205,
+        "cached_input_tokens": 4864,
+        "output_tokens": 376,
+        "effective_cost": 7827.4,
+        "tool_calls": {
+          "read": 1,
+          "exec": 2,
+          "write": 1
+        },
+        "reads": 1,
+        "execs": 2,
+        "wall_ms": 14401,
+        "family": "create_file"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9847,
+        "cached_input_tokens": 5120,
+        "output_tokens": 260,
+        "effective_cost": 5239.0,
+        "tool_calls": {
+          "exec": 2,
+          "write": 1
+        },
+        "reads": 0,
+        "execs": 2,
+        "wall_ms": 12294,
+        "family": "create_file"
+      }
+    },
+    {
+      "id": "LV-CREATE-0030",
+      "family": "create_file",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6837,
+        "cached_input_tokens": 4352,
+        "output_tokens": 146,
+        "effective_cost": 2920.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 9223,
+        "family": "create_file"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6936,
+        "cached_input_tokens": 4352,
+        "output_tokens": 154,
+        "effective_cost": 3019.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 9699,
+        "family": "create_file"
+      }
+    },
+    {
+      "id": "LV-CREATE-0040",
+      "family": "create_file",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6859,
+        "cached_input_tokens": 256,
+        "output_tokens": 128,
+        "effective_cost": 6628.6,
+        "tool_calls": {
+          "write": 1,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 6758,
+        "family": "create_file"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6958,
+        "cached_input_tokens": 4352,
+        "output_tokens": 128,
+        "effective_cost": 3041.2,
+        "tool_calls": {
+          "write": 1,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 10685,
+        "family": "create_file"
+      }
+    },
+    {
+      "id": "LV-CREATE-0050",
+      "family": "create_file",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6904,
+        "cached_input_tokens": 512,
+        "output_tokens": 177,
+        "effective_cost": 6443.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 6630,
+        "family": "create_file"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6969,
+        "cached_input_tokens": 2560,
+        "output_tokens": 180,
+        "effective_cost": 4665.0,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 9804,
+        "family": "create_file"
+      }
+    },
+    {
+      "id": "LV-CREATE-0060",
+      "family": "create_file",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6894,
+        "cached_input_tokens": 4352,
+        "output_tokens": 174,
+        "effective_cost": 2977.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 7510,
+        "family": "create_file"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6949,
+        "cached_input_tokens": 4352,
+        "output_tokens": 158,
+        "effective_cost": 3032.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 10271,
+        "family": "create_file"
+      }
+    },
+    {
+      "id": "LV-CRLF-0000",
+      "family": "crlf_preserve",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9836,
+        "cached_input_tokens": 6912,
+        "output_tokens": 309,
+        "effective_cost": 3615.2,
+        "tool_calls": {
+          "exec": 2,
+          "edit": 1
+        },
+        "reads": 0,
+        "execs": 2,
+        "wall_ms": 13867,
+        "family": "crlf_preserve"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9560,
+        "cached_input_tokens": 3072,
+        "output_tokens": 258,
+        "effective_cost": 6795.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12129,
+        "family": "crlf_preserve"
+      }
+    },
+    {
+      "id": "LV-CRLF-0010",
+      "family": "crlf_preserve",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9474,
+        "cached_input_tokens": 6656,
+        "output_tokens": 270,
+        "effective_cost": 3483.5999999999995,
+        "tool_calls": {
+          "read": 1,
+          "edit": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 12924,
+        "family": "crlf_preserve"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9552,
+        "cached_input_tokens": 6912,
+        "output_tokens": 221,
+        "effective_cost": 3331.2,
+        "tool_calls": {
+          "read": 1,
+          "edit": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 9208,
+        "family": "crlf_preserve"
+      }
+    },
+    {
+      "id": "LV-CRLF-0020",
+      "family": "crlf_preserve",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9472,
+        "cached_input_tokens": 6656,
+        "output_tokens": 244,
+        "effective_cost": 3481.5999999999995,
+        "tool_calls": {
+          "read": 1,
+          "edit": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 10957,
+        "family": "crlf_preserve"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9995,
+        "cached_input_tokens": 4864,
+        "output_tokens": 410,
+        "effective_cost": 5617.4,
+        "tool_calls": {
+          "read": 1,
+          "exec": 2,
+          "edit": 1
+        },
+        "reads": 1,
+        "execs": 2,
+        "wall_ms": 11314,
+        "family": "crlf_preserve"
+      }
+    },
+    {
+      "id": "LV-CRLF-0030",
+      "family": "crlf_preserve",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9430,
+        "cached_input_tokens": 4864,
+        "output_tokens": 226,
+        "effective_cost": 5052.4,
+        "tool_calls": {
+          "read": 1,
+          "edit": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 9381,
+        "family": "crlf_preserve"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 10075,
+        "cached_input_tokens": 3072,
+        "output_tokens": 289,
+        "effective_cost": 7310.2,
+        "tool_calls": {
+          "exec": 2,
+          "edit": 1
+        },
+        "reads": 0,
+        "execs": 2,
+        "wall_ms": 10943,
+        "family": "crlf_preserve"
+      }
+    },
+    {
+      "id": "LV-DELETE-0000",
+      "family": "delete_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9396,
+        "cached_input_tokens": 4608,
+        "output_tokens": 211,
+        "effective_cost": 5248.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11143,
+        "family": "delete_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9575,
+        "cached_input_tokens": 6912,
+        "output_tokens": 243,
+        "effective_cost": 3354.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10633,
+        "family": "delete_line"
+      }
+    },
+    {
+      "id": "LV-DELETE-0010",
+      "family": "delete_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9588,
+        "cached_input_tokens": 4608,
+        "output_tokens": 309,
+        "effective_cost": 5440.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10643,
+        "family": "delete_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9688,
+        "cached_input_tokens": 6912,
+        "output_tokens": 292,
+        "effective_cost": 3467.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9320,
+        "family": "delete_line"
+      }
+    },
+    {
+      "id": "LV-DELETE-0020",
+      "family": "delete_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9621,
+        "cached_input_tokens": 6912,
+        "output_tokens": 275,
+        "effective_cost": 3400.2,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 8798,
+        "family": "delete_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9540,
+        "cached_input_tokens": 6912,
+        "output_tokens": 210,
+        "effective_cost": 3319.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12632,
+        "family": "delete_line"
+      }
+    },
+    {
+      "id": "LV-DELETE-0030",
+      "family": "delete_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9460,
+        "cached_input_tokens": 6656,
+        "output_tokens": 248,
+        "effective_cost": 3469.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11570,
+        "family": "delete_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9748,
+        "cached_input_tokens": 6912,
+        "output_tokens": 316,
+        "effective_cost": 3527.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9230,
+        "family": "delete_line"
+      }
+    },
+    {
+      "id": "LV-DELETE-0040",
+      "family": "delete_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9392,
+        "cached_input_tokens": 4352,
+        "output_tokens": 211,
+        "effective_cost": 5475.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10518,
+        "family": "delete_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9572,
+        "cached_input_tokens": 3072,
+        "output_tokens": 239,
+        "effective_cost": 6807.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9124,
+        "family": "delete_line"
+      }
+    },
+    {
+      "id": "LV-DELETE-0050",
+      "family": "delete_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9414,
+        "cached_input_tokens": 4864,
+        "output_tokens": 222,
+        "effective_cost": 5036.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 7994,
+        "family": "delete_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9626,
+        "cached_input_tokens": 6656,
+        "output_tokens": 252,
+        "effective_cost": 3635.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12167,
+        "family": "delete_line"
+      }
+    },
+    {
+      "id": "LV-DELETE-0060",
+      "family": "delete_line",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9450,
+        "cached_input_tokens": 4864,
+        "output_tokens": 239,
+        "effective_cost": 5072.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11825,
+        "family": "delete_line"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9632,
+        "cached_input_tokens": 2560,
+        "output_tokens": 263,
+        "effective_cost": 7328.0,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 13800,
+        "family": "delete_line"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0000",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9448,
+        "cached_input_tokens": 6400,
+        "output_tokens": 249,
+        "effective_cost": 3688.0,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11330,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9915,
+        "cached_input_tokens": 7168,
+        "output_tokens": 413,
+        "effective_cost": 3463.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11299,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0010",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 12085,
+        "cached_input_tokens": 6656,
+        "output_tokens": 307,
+        "effective_cost": 6094.599999999999,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 14806,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9538,
+        "cached_input_tokens": 6912,
+        "output_tokens": 211,
+        "effective_cost": 3317.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9637,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0020",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9368,
+        "cached_input_tokens": 4096,
+        "output_tokens": 196,
+        "effective_cost": 5681.6,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 8814,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9610,
+        "cached_input_tokens": 4864,
+        "output_tokens": 247,
+        "effective_cost": 5232.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9687,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0030",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9412,
+        "cached_input_tokens": 4352,
+        "output_tokens": 234,
+        "effective_cost": 5495.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 15901,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9516,
+        "cached_input_tokens": 6656,
+        "output_tokens": 210,
+        "effective_cost": 3525.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10109,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0040",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9544,
+        "cached_input_tokens": 6656,
+        "output_tokens": 285,
+        "effective_cost": 3553.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 13208,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9570,
+        "cached_input_tokens": 2816,
+        "output_tokens": 251,
+        "effective_cost": 7035.6,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 8998,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0050",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9368,
+        "cached_input_tokens": 4608,
+        "output_tokens": 193,
+        "effective_cost": 5220.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10894,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9704,
+        "cached_input_tokens": 6912,
+        "output_tokens": 255,
+        "effective_cost": 3483.2,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 11309,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0060",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9369,
+        "cached_input_tokens": 6656,
+        "output_tokens": 205,
+        "effective_cost": 3378.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 14304,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9516,
+        "cached_input_tokens": 6656,
+        "output_tokens": 214,
+        "effective_cost": 3525.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9787,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0070",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9420,
+        "cached_input_tokens": 4608,
+        "output_tokens": 239,
+        "effective_cost": 5272.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10824,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9680,
+        "cached_input_tokens": 6912,
+        "output_tokens": 297,
+        "effective_cost": 3459.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9114,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0080",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9476,
+        "cached_input_tokens": 4608,
+        "output_tokens": 286,
+        "effective_cost": 5328.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10597,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9652,
+        "cached_input_tokens": 4864,
+        "output_tokens": 278,
+        "effective_cost": 5274.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 13715,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITVAL-0090",
+      "family": "edit_value",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9400,
+        "cached_input_tokens": 4864,
+        "output_tokens": 215,
+        "effective_cost": 5022.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10355,
+        "family": "edit_value"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9532,
+        "cached_input_tokens": 6656,
+        "output_tokens": 234,
+        "effective_cost": 3541.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 8172,
+        "family": "edit_value"
+      }
+    },
+    {
+      "id": "LV-EDITWORD-0000",
+      "family": "edit_word",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9452,
+        "cached_input_tokens": 6656,
+        "output_tokens": 274,
+        "effective_cost": 3461.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11195,
+        "family": "edit_word"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9568,
+        "cached_input_tokens": 6912,
+        "output_tokens": 252,
+        "effective_cost": 3347.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9715,
+        "family": "edit_word"
+      }
+    },
+    {
+      "id": "LV-EDITWORD-0010",
+      "family": "edit_word",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9590,
+        "cached_input_tokens": 4864,
+        "output_tokens": 325,
+        "effective_cost": 5212.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9646,
+        "family": "edit_word"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 12692,
+        "cached_input_tokens": 9728,
+        "output_tokens": 457,
+        "effective_cost": 3936.7999999999993,
+        "tool_calls": {
+          "read": 1,
+          "exec": 2,
+          "write": 1
+        },
+        "reads": 1,
+        "execs": 2,
+        "wall_ms": 13773,
+        "family": "edit_word"
+      }
+    },
+    {
+      "id": "LV-EDITWORD-0020",
+      "family": "edit_word",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9506,
+        "cached_input_tokens": 6656,
+        "output_tokens": 279,
+        "effective_cost": 3515.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10040,
+        "family": "edit_word"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9721,
+        "cached_input_tokens": 6912,
+        "output_tokens": 317,
+        "effective_cost": 3500.2,
+        "tool_calls": {
+          "read": 2,
+          "write": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11733,
+        "family": "edit_word"
+      }
+    },
+    {
+      "id": "LV-EDITWORD-0030",
+      "family": "edit_word",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9434,
+        "cached_input_tokens": 4608,
+        "output_tokens": 245,
+        "effective_cost": 5286.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 13331,
+        "family": "edit_word"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9570,
+        "cached_input_tokens": 6912,
+        "output_tokens": 253,
+        "effective_cost": 3349.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9935,
+        "family": "edit_word"
+      }
+    },
+    {
+      "id": "LV-EDITWORD-0040",
+      "family": "edit_word",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9929,
+        "cached_input_tokens": 7168,
+        "output_tokens": 353,
+        "effective_cost": 3477.8,
+        "tool_calls": {
+          "exec": 3
+        },
+        "reads": 0,
+        "execs": 3,
+        "wall_ms": 10252,
+        "family": "edit_word"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9851,
+        "cached_input_tokens": 6912,
+        "output_tokens": 361,
+        "effective_cost": 3630.2,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 13324,
+        "family": "edit_word"
+      }
+    },
+    {
+      "id": "LV-EDITWORD-0050",
+      "family": "edit_word",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9482,
+        "cached_input_tokens": 6656,
+        "output_tokens": 259,
+        "effective_cost": 3491.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9314,
+        "family": "edit_word"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9626,
+        "cached_input_tokens": 6912,
+        "output_tokens": 264,
+        "effective_cost": 3405.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12018,
+        "family": "edit_word"
+      }
+    },
+    {
+      "id": "LV-EDITWORD-0060",
+      "family": "edit_word",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 12148,
+        "cached_input_tokens": 6912,
+        "output_tokens": 307,
+        "effective_cost": 5927.2,
+        "tool_calls": {
+          "read": 1,
+          "exec": 2,
+          "edit": 1
+        },
+        "reads": 1,
+        "execs": 2,
+        "wall_ms": 13688,
+        "family": "edit_word"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9604,
+        "cached_input_tokens": 6912,
+        "output_tokens": 260,
+        "effective_cost": 3383.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9155,
+        "family": "edit_word"
+      }
+    },
+    {
+      "id": "LV-EDITWORD-0070",
+      "family": "edit_word",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9678,
+        "cached_input_tokens": 6656,
+        "output_tokens": 362,
+        "effective_cost": 3687.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 13424,
+        "family": "edit_word"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9590,
+        "cached_input_tokens": 6912,
+        "output_tokens": 267,
+        "effective_cost": 3369.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 8732,
+        "family": "edit_word"
+      }
+    },
+    {
+      "id": "LV-INSERT-0000",
+      "family": "insert_after",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9415,
+        "cached_input_tokens": 6656,
+        "output_tokens": 251,
+        "effective_cost": 3424.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 14291,
+        "family": "insert_after"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 10100,
+        "cached_input_tokens": 2816,
+        "output_tokens": 479,
+        "effective_cost": 7565.6,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 13648,
+        "family": "insert_after"
+      }
+    },
+    {
+      "id": "LV-INSERT-0010",
+      "family": "insert_after",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9501,
+        "cached_input_tokens": 4864,
+        "output_tokens": 280,
+        "effective_cost": 5123.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10124,
+        "family": "insert_after"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9563,
+        "cached_input_tokens": 4864,
+        "output_tokens": 245,
+        "effective_cost": 5185.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9310,
+        "family": "insert_after"
+      }
+    },
+    {
+      "id": "LV-INSERT-0020",
+      "family": "insert_after",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9439,
+        "cached_input_tokens": 4864,
+        "output_tokens": 250,
+        "effective_cost": 5061.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10513,
+        "family": "insert_after"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9540,
+        "cached_input_tokens": 2816,
+        "output_tokens": 227,
+        "effective_cost": 7005.6,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9491,
+        "family": "insert_after"
+      }
+    },
+    {
+      "id": "LV-INSERT-0030",
+      "family": "insert_after",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9393,
+        "cached_input_tokens": 4352,
+        "output_tokens": 218,
+        "effective_cost": 5476.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 8817,
+        "family": "insert_after"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9566,
+        "cached_input_tokens": 3072,
+        "output_tokens": 245,
+        "effective_cost": 6801.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10275,
+        "family": "insert_after"
+      }
+    },
+    {
+      "id": "LV-INSERT-0040",
+      "family": "insert_after",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9424,
+        "cached_input_tokens": 4352,
+        "output_tokens": 243,
+        "effective_cost": 5507.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12285,
+        "family": "insert_after"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9639,
+        "cached_input_tokens": 4864,
+        "output_tokens": 271,
+        "effective_cost": 5261.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12941,
+        "family": "insert_after"
+      }
+    },
+    {
+      "id": "LV-INSERT-0050",
+      "family": "insert_after",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9550,
+        "cached_input_tokens": 6400,
+        "output_tokens": 322,
+        "effective_cost": 3790.0,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12664,
+        "family": "insert_after"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9547,
+        "cached_input_tokens": 6912,
+        "output_tokens": 223,
+        "effective_cost": 3326.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11692,
+        "family": "insert_after"
+      }
+    },
+    {
+      "id": "LV-INSERT-0060",
+      "family": "insert_after",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9439,
+        "cached_input_tokens": 4608,
+        "output_tokens": 237,
+        "effective_cost": 5291.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9731,
+        "family": "insert_after"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9664,
+        "cached_input_tokens": 6912,
+        "output_tokens": 238,
+        "effective_cost": 3443.2,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 13490,
+        "family": "insert_after"
+      }
+    },
+    {
+      "id": "LV-MULTI-0000",
+      "family": "multifile",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9706,
+        "cached_input_tokens": 6912,
+        "output_tokens": 323,
+        "effective_cost": 3485.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9607,
+        "family": "multifile"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9952,
+        "cached_input_tokens": 5376,
+        "output_tokens": 351,
+        "effective_cost": 5113.599999999999,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11437,
+        "family": "multifile"
+      }
+    },
+    {
+      "id": "LV-MULTI-0010",
+      "family": "multifile",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9779,
+        "cached_input_tokens": 4864,
+        "output_tokens": 361,
+        "effective_cost": 5401.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 15196,
+        "family": "multifile"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9929,
+        "cached_input_tokens": 5376,
+        "output_tokens": 453,
+        "effective_cost": 5090.599999999999,
+        "tool_calls": {
+          "read": 1,
+          "edit": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 18197,
+        "family": "multifile"
+      }
+    },
+    {
+      "id": "LV-MULTI-0020",
+      "family": "multifile",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9757,
+        "cached_input_tokens": 4864,
+        "output_tokens": 339,
+        "effective_cost": 5379.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 19828,
+        "family": "multifile"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9768,
+        "cached_input_tokens": 4864,
+        "output_tokens": 288,
+        "effective_cost": 5390.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9088,
+        "family": "multifile"
+      }
+    },
+    {
+      "id": "LV-MULTI-0030",
+      "family": "multifile",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9727,
+        "cached_input_tokens": 6912,
+        "output_tokens": 286,
+        "effective_cost": 3506.2,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 10825,
+        "family": "multifile"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 12662,
+        "cached_input_tokens": 7680,
+        "output_tokens": 399,
+        "effective_cost": 5750.0,
+        "tool_calls": {
+          "read": 1,
+          "exec": 2,
+          "edit": 1
+        },
+        "reads": 1,
+        "execs": 2,
+        "wall_ms": 15929,
+        "family": "multifile"
+      }
+    },
+    {
+      "id": "LV-MULTI-0040",
+      "family": "multifile",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 12578,
+        "cached_input_tokens": 7168,
+        "output_tokens": 452,
+        "effective_cost": 6126.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1,
+          "exec": 1
+        },
+        "reads": 2,
+        "execs": 1,
+        "wall_ms": 17350,
+        "family": "multifile"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9941,
+        "cached_input_tokens": 7168,
+        "output_tokens": 373,
+        "effective_cost": 3489.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1,
+          "exec": 1
+        },
+        "reads": 2,
+        "execs": 1,
+        "wall_ms": 10548,
+        "family": "multifile"
+      }
+    },
+    {
+      "id": "LV-MULTI-0050",
+      "family": "multifile",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9689,
+        "cached_input_tokens": 2816,
+        "output_tokens": 363,
+        "effective_cost": 7154.6,
+        "tool_calls": {
+          "read": 1,
+          "edit": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 14845,
+        "family": "multifile"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9833,
+        "cached_input_tokens": 5120,
+        "output_tokens": 347,
+        "effective_cost": 5225.0,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 13990,
+        "family": "multifile"
+      }
+    },
+    {
+      "id": "LV-MULTI-0060",
+      "family": "multifile",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9698,
+        "cached_input_tokens": 6912,
+        "output_tokens": 296,
+        "effective_cost": 3477.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10723,
+        "family": "multifile"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9770,
+        "cached_input_tokens": 5120,
+        "output_tokens": 244,
+        "effective_cost": 5162.0,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12016,
+        "family": "multifile"
+      }
+    },
+    {
+      "id": "LV-NESTED-0000",
+      "family": "create_nested",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9429,
+        "cached_input_tokens": 6656,
+        "output_tokens": 272,
+        "effective_cost": 3438.5999999999995,
+        "tool_calls": {
+          "read": 1,
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 11648,
+        "family": "create_nested"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6992,
+        "cached_input_tokens": 2560,
+        "output_tokens": 179,
+        "effective_cost": 4688.0,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 10053,
+        "family": "create_nested"
+      }
+    },
+    {
+      "id": "LV-NESTED-0010",
+      "family": "create_nested",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6894,
+        "cached_input_tokens": 4352,
+        "output_tokens": 165,
+        "effective_cost": 2977.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 7693,
+        "family": "create_nested"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6966,
+        "cached_input_tokens": 4352,
+        "output_tokens": 160,
+        "effective_cost": 3049.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 8707,
+        "family": "create_nested"
+      }
+    },
+    {
+      "id": "LV-NESTED-0020",
+      "family": "create_nested",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7033,
+        "cached_input_tokens": 2816,
+        "output_tokens": 234,
+        "effective_cost": 4498.6,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 9395,
+        "family": "create_nested"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7417,
+        "cached_input_tokens": 4608,
+        "output_tokens": 412,
+        "effective_cost": 3269.8,
+        "tool_calls": {
+          "exec": 2
+        },
+        "reads": 0,
+        "execs": 2,
+        "wall_ms": 9140,
+        "family": "create_nested"
+      }
+    },
+    {
+      "id": "LV-NESTED-0030",
+      "family": "create_nested",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 6,
+        "input_tokens": 15835,
+        "cached_input_tokens": 9728,
+        "output_tokens": 596,
+        "effective_cost": 7079.799999999999,
+        "tool_calls": {
+          "exec": 3,
+          "read": 1,
+          "write": 1
+        },
+        "reads": 1,
+        "execs": 3,
+        "wall_ms": 22427,
+        "family": "create_nested"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4606,
+        "cached_input_tokens": 2304,
+        "output_tokens": 142,
+        "effective_cost": 2532.4,
+        "tool_calls": {
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 5912,
+        "family": "create_nested"
+      }
+    },
+    {
+      "id": "LV-NESTED-0040",
+      "family": "create_nested",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6871,
+        "cached_input_tokens": 4352,
+        "output_tokens": 146,
+        "effective_cost": 2954.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 8442,
+        "family": "create_nested"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7017,
+        "cached_input_tokens": 4608,
+        "output_tokens": 158,
+        "effective_cost": 2869.8,
+        "tool_calls": {
+          "write": 1,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 6849,
+        "family": "create_nested"
+      }
+    },
+    {
+      "id": "LV-NESTED-0050",
+      "family": "create_nested",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9862,
+        "cached_input_tokens": 4608,
+        "output_tokens": 320,
+        "effective_cost": 5714.8,
+        "tool_calls": {
+          "exec": 2,
+          "write": 1
+        },
+        "reads": 0,
+        "execs": 2,
+        "wall_ms": 10997,
+        "family": "create_nested"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6994,
+        "cached_input_tokens": 4352,
+        "output_tokens": 175,
+        "effective_cost": 3077.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 10264,
+        "family": "create_nested"
+      }
+    },
+    {
+      "id": "LV-ORDER-0000",
+      "family": "reorder_lines",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9392,
+        "cached_input_tokens": 4864,
+        "output_tokens": 174,
+        "effective_cost": 5014.4,
+        "tool_calls": {
+          "read": 2,
+          "write": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10387,
+        "family": "reorder_lines"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9585,
+        "cached_input_tokens": 6912,
+        "output_tokens": 198,
+        "effective_cost": 3364.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 12251,
+        "family": "reorder_lines"
+      }
+    },
+    {
+      "id": "LV-ORDER-0010",
+      "family": "reorder_lines",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9504,
+        "cached_input_tokens": 6656,
+        "output_tokens": 235,
+        "effective_cost": 3513.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "write": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9676,
+        "family": "reorder_lines"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9530,
+        "cached_input_tokens": 2816,
+        "output_tokens": 182,
+        "effective_cost": 6995.6,
+        "tool_calls": {
+          "read": 2,
+          "write": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11457,
+        "family": "reorder_lines"
+      }
+    },
+    {
+      "id": "LV-ORDER-0020",
+      "family": "reorder_lines",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9392,
+        "cached_input_tokens": 4608,
+        "output_tokens": 177,
+        "effective_cost": 5244.8,
+        "tool_calls": {
+          "read": 2,
+          "write": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 7376,
+        "family": "reorder_lines"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9572,
+        "cached_input_tokens": 4864,
+        "output_tokens": 201,
+        "effective_cost": 5194.4,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9652,
+        "family": "reorder_lines"
+      }
+    },
+    {
+      "id": "LV-ORDER-0030",
+      "family": "reorder_lines",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9412,
+        "cached_input_tokens": 6656,
+        "output_tokens": 189,
+        "effective_cost": 3421.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "write": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10671,
+        "family": "reorder_lines"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9616,
+        "cached_input_tokens": 4864,
+        "output_tokens": 234,
+        "effective_cost": 5238.4,
+        "tool_calls": {
+          "read": 2,
+          "write": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9267,
+        "family": "reorder_lines"
+      }
+    },
+    {
+      "id": "LV-ORDER-0040",
+      "family": "reorder_lines",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9505,
+        "cached_input_tokens": 5120,
+        "output_tokens": 251,
+        "effective_cost": 4897.0,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10446,
+        "family": "reorder_lines"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9572,
+        "cached_input_tokens": 6912,
+        "output_tokens": 205,
+        "effective_cost": 3351.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9955,
+        "family": "reorder_lines"
+      }
+    },
+    {
+      "id": "LV-READ-0000",
+      "family": "read_answer",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4487,
+        "cached_input_tokens": 2304,
+        "output_tokens": 90,
+        "effective_cost": 2413.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5642,
+        "family": "read_answer"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4543,
+        "cached_input_tokens": 2304,
+        "output_tokens": 82,
+        "effective_cost": 2469.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 4497,
+        "family": "read_answer"
+      }
+    },
+    {
+      "id": "LV-READ-0010",
+      "family": "read_answer",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4477,
+        "cached_input_tokens": 2304,
+        "output_tokens": 88,
+        "effective_cost": 2403.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5900,
+        "family": "read_answer"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4543,
+        "cached_input_tokens": 2304,
+        "output_tokens": 86,
+        "effective_cost": 2469.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 4521,
+        "family": "read_answer"
+      }
+    },
+    {
+      "id": "LV-READ-0020",
+      "family": "read_answer",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4477,
+        "cached_input_tokens": 2304,
+        "output_tokens": 63,
+        "effective_cost": 2403.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 4769,
+        "family": "read_answer"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6921,
+        "cached_input_tokens": 2560,
+        "output_tokens": 156,
+        "effective_cost": 4617.0,
+        "tool_calls": {
+          "exec": 1,
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 7953,
+        "family": "read_answer"
+      }
+    },
+    {
+      "id": "LV-READ-0030",
+      "family": "read_answer",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4477,
+        "cached_input_tokens": 2048,
+        "output_tokens": 58,
+        "effective_cost": 2633.8,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5192,
+        "family": "read_answer"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4543,
+        "cached_input_tokens": 2304,
+        "output_tokens": 91,
+        "effective_cost": 2469.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 4456,
+        "family": "read_answer"
+      }
+    },
+    {
+      "id": "LV-READ-0040",
+      "family": "read_answer",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4482,
+        "cached_input_tokens": 2304,
+        "output_tokens": 79,
+        "effective_cost": 2408.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 4957,
+        "family": "read_answer"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4554,
+        "cached_input_tokens": 2304,
+        "output_tokens": 89,
+        "effective_cost": 2480.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5024,
+        "family": "read_answer"
+      }
+    },
+    {
+      "id": "LV-READ-0050",
+      "family": "read_answer",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4477,
+        "cached_input_tokens": 2304,
+        "output_tokens": 82,
+        "effective_cost": 2403.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 6175,
+        "family": "read_answer"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4548,
+        "cached_input_tokens": 2304,
+        "output_tokens": 98,
+        "effective_cost": 2474.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 4713,
+        "family": "read_answer"
+      }
+    },
+    {
+      "id": "LV-READ-0060",
+      "family": "read_answer",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4477,
+        "cached_input_tokens": 2304,
+        "output_tokens": 73,
+        "effective_cost": 2403.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5958,
+        "family": "read_answer"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4543,
+        "cached_input_tokens": 2304,
+        "output_tokens": 84,
+        "effective_cost": 2469.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5409,
+        "family": "read_answer"
+      }
+    },
+    {
+      "id": "LV-READ-0070",
+      "family": "read_answer",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4483,
+        "cached_input_tokens": 512,
+        "output_tokens": 155,
+        "effective_cost": 4022.2,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 7223,
+        "family": "read_answer"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4543,
+        "cached_input_tokens": 2304,
+        "output_tokens": 82,
+        "effective_cost": 2469.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 7320,
+        "family": "read_answer"
+      }
+    },
+    {
+      "id": "LV-RENAME-0000",
+      "family": "rename_key",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9412,
+        "cached_input_tokens": 4608,
+        "output_tokens": 247,
+        "effective_cost": 5264.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 11198,
+        "family": "rename_key"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9605,
+        "cached_input_tokens": 3072,
+        "output_tokens": 274,
+        "effective_cost": 6840.2,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9747,
+        "family": "rename_key"
+      }
+    },
+    {
+      "id": "LV-RENAME-0010",
+      "family": "rename_key",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 11881,
+        "cached_input_tokens": 6912,
+        "output_tokens": 291,
+        "effective_cost": 5660.2,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 13489,
+        "family": "rename_key"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9479,
+        "cached_input_tokens": 6656,
+        "output_tokens": 202,
+        "effective_cost": 3488.5999999999995,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10373,
+        "family": "rename_key"
+      }
+    },
+    {
+      "id": "LV-RENAME-0020",
+      "family": "rename_key",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 5,
+        "input_tokens": 11836,
+        "cached_input_tokens": 5120,
+        "output_tokens": 246,
+        "effective_cost": 7228.0,
+        "tool_calls": {
+          "read": 2,
+          "exec": 1,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 1,
+        "wall_ms": 12848,
+        "family": "rename_key"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9479,
+        "cached_input_tokens": 4608,
+        "output_tokens": 197,
+        "effective_cost": 5331.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 9940,
+        "family": "rename_key"
+      }
+    },
+    {
+      "id": "LV-RENAME-0030",
+      "family": "rename_key",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9512,
+        "cached_input_tokens": 4864,
+        "output_tokens": 233,
+        "effective_cost": 5134.4,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 10591,
+        "family": "rename_key"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 4,
+        "input_tokens": 9497,
+        "cached_input_tokens": 4608,
+        "output_tokens": 216,
+        "effective_cost": 5349.8,
+        "tool_calls": {
+          "read": 2,
+          "edit": 1
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 10081,
+        "family": "rename_key"
+      }
+    },
+    {
+      "id": "LV-ROLLBACK-0000",
+      "family": "rollback_restore",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 6,
+        "input_tokens": 14975,
+        "cached_input_tokens": 9728,
+        "output_tokens": 452,
+        "effective_cost": 6219.799999999999,
+        "tool_calls": {
+          "read": 4,
+          "edit": 1,
+          "rollback": 1
+        },
+        "reads": 4,
+        "execs": 0,
+        "wall_ms": 17146,
+        "family": "rollback_restore"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 7,
+        "input_tokens": 19933,
+        "cached_input_tokens": 13568,
+        "output_tokens": 940,
+        "effective_cost": 7721.799999999999,
+        "tool_calls": {
+          "exec": 3,
+          "read": 1,
+          "edit": 1,
+          "rollback": 2
+        },
+        "reads": 1,
+        "execs": 3,
+        "wall_ms": 19864,
+        "family": "rollback_restore"
+      }
+    },
+    {
+      "id": "LV-ROLLBACK-0010",
+      "family": "rollback_restore",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 7,
+        "input_tokens": 18016,
+        "cached_input_tokens": 10240,
+        "output_tokens": 529,
+        "effective_cost": 8800.0,
+        "tool_calls": {
+          "read": 4,
+          "edit": 1,
+          "rollback": 2
+        },
+        "reads": 4,
+        "execs": 0,
+        "wall_ms": 20029,
+        "family": "rollback_restore"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 6,
+        "input_tokens": 14945,
+        "cached_input_tokens": 9984,
+        "output_tokens": 436,
+        "effective_cost": 5959.4,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1,
+          "rollback": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 19421,
+        "family": "rollback_restore"
+      }
+    },
+    {
+      "id": "LV-ROLLBACK-0020",
+      "family": "rollback_restore",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 7,
+        "input_tokens": 17519,
+        "cached_input_tokens": 9472,
+        "output_tokens": 448,
+        "effective_cost": 8994.199999999999,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1,
+          "rollback": 2
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 22637,
+        "family": "rollback_restore"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 6,
+        "input_tokens": 14875,
+        "cached_input_tokens": 7936,
+        "output_tokens": 384,
+        "effective_cost": 7732.599999999999,
+        "tool_calls": {
+          "read": 3,
+          "edit": 1,
+          "rollback": 1
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 22407,
+        "family": "rollback_restore"
+      }
+    },
+    {
+      "id": "LV-ROLLBACK-0030",
+      "family": "rollback_restore",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 6,
+        "input_tokens": 15156,
+        "cached_input_tokens": 7424,
+        "output_tokens": 480,
+        "effective_cost": 8474.4,
+        "tool_calls": {
+          "read": 4,
+          "edit": 1,
+          "rollback": 1
+        },
+        "reads": 4,
+        "execs": 0,
+        "wall_ms": 19189,
+        "family": "rollback_restore"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 8,
+        "input_tokens": 22276,
+        "cached_input_tokens": 13056,
+        "output_tokens": 1016,
+        "effective_cost": 10525.6,
+        "tool_calls": {
+          "read": 4,
+          "edit": 1,
+          "rollback": 2,
+          "exec": 1
+        },
+        "reads": 4,
+        "execs": 1,
+        "wall_ms": 23216,
+        "family": "rollback_restore"
+      }
+    },
+    {
+      "id": "LV-SEARCH-0000",
+      "family": "search_report",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7079,
+        "cached_input_tokens": 2560,
+        "output_tokens": 258,
+        "effective_cost": 4775.0,
+        "tool_calls": {
+          "read": 3
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 11041,
+        "family": "search_report"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6971,
+        "cached_input_tokens": 768,
+        "output_tokens": 148,
+        "effective_cost": 6279.8,
+        "tool_calls": {
+          "read": 2
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 6065,
+        "family": "search_report"
+      }
+    },
+    {
+      "id": "LV-SEARCH-0010",
+      "family": "search_report",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4552,
+        "cached_input_tokens": 2304,
+        "output_tokens": 114,
+        "effective_cost": 2478.4,
+        "tool_calls": {
+          "read": 2
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 8390,
+        "family": "search_report"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4634,
+        "cached_input_tokens": 512,
+        "output_tokens": 160,
+        "effective_cost": 4173.2,
+        "tool_calls": {
+          "read": 2
+        },
+        "reads": 2,
+        "execs": 0,
+        "wall_ms": 6355,
+        "family": "search_report"
+      }
+    },
+    {
+      "id": "LV-SEARCH-0020",
+      "family": "search_report",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4490,
+        "cached_input_tokens": 2304,
+        "output_tokens": 93,
+        "effective_cost": 2416.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 4857,
+        "family": "search_report"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4556,
+        "cached_input_tokens": 512,
+        "output_tokens": 104,
+        "effective_cost": 4095.2,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5091,
+        "family": "search_report"
+      }
+    },
+    {
+      "id": "LV-SEARCH-0030",
+      "family": "search_report",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4481,
+        "cached_input_tokens": 2304,
+        "output_tokens": 73,
+        "effective_cost": 2407.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 8268,
+        "family": "search_report"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7124,
+        "cached_input_tokens": 2816,
+        "output_tokens": 204,
+        "effective_cost": 4589.6,
+        "tool_calls": {
+          "read": 3
+        },
+        "reads": 3,
+        "execs": 0,
+        "wall_ms": 8646,
+        "family": "search_report"
+      }
+    },
+    {
+      "id": "LV-SEARCH-0040",
+      "family": "search_report",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4506,
+        "cached_input_tokens": 2304,
+        "output_tokens": 112,
+        "effective_cost": 2432.4,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 4485,
+        "family": "search_report"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4572,
+        "cached_input_tokens": 512,
+        "output_tokens": 129,
+        "effective_cost": 4111.2,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 6507,
+        "family": "search_report"
+      }
+    },
+    {
+      "id": "LV-SEARCH-0050",
+      "family": "search_report",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4543,
+        "cached_input_tokens": 512,
+        "output_tokens": 145,
+        "effective_cost": 4082.2,
+        "tool_calls": {
+          "read": 1,
+          "exec": 1
+        },
+        "reads": 1,
+        "execs": 1,
+        "wall_ms": 6964,
+        "family": "search_report"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 2,
+        "input_tokens": 4555,
+        "cached_input_tokens": 512,
+        "output_tokens": 113,
+        "effective_cost": 4094.2,
+        "tool_calls": {
+          "read": 1
+        },
+        "reads": 1,
+        "execs": 0,
+        "wall_ms": 5443,
+        "family": "search_report"
+      }
+    },
+    {
+      "id": "LV-UTF8-0000",
+      "family": "unicode_write",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6935,
+        "cached_input_tokens": 4352,
+        "output_tokens": 183,
+        "effective_cost": 3018.2,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 7343,
+        "family": "unicode_write"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7228,
+        "cached_input_tokens": 2560,
+        "output_tokens": 340,
+        "effective_cost": 4924.0,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 10627,
+        "family": "unicode_write"
+      }
+    },
+    {
+      "id": "LV-UTF8-0010",
+      "family": "unicode_write",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6918,
+        "cached_input_tokens": 2560,
+        "output_tokens": 208,
+        "effective_cost": 4614.0,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 8792,
+        "family": "unicode_write"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7119,
+        "cached_input_tokens": 4608,
+        "output_tokens": 273,
+        "effective_cost": 2971.8,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 10066,
+        "family": "unicode_write"
+      }
+    },
+    {
+      "id": "LV-UTF8-0020",
+      "family": "unicode_write",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 6887,
+        "cached_input_tokens": 2560,
+        "output_tokens": 159,
+        "effective_cost": 4583.0,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 8028,
+        "family": "unicode_write"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7135,
+        "cached_input_tokens": 4608,
+        "output_tokens": 269,
+        "effective_cost": 2987.8,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 8551,
+        "family": "unicode_write"
+      }
+    },
+    {
+      "id": "LV-UTF8-0030",
+      "family": "unicode_write",
+      "baseline": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7069,
+        "cached_input_tokens": 4608,
+        "output_tokens": 290,
+        "effective_cost": 2921.8,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 7217,
+        "family": "unicode_write"
+      },
+      "candidate": {
+        "pass": true,
+        "failures": [],
+        "attempts": 1,
+        "turns": 3,
+        "input_tokens": 7287,
+        "cached_input_tokens": 2816,
+        "output_tokens": 332,
+        "effective_cost": 4752.6,
+        "tool_calls": {
+          "write": 1,
+          "exec": 1
+        },
+        "reads": 0,
+        "execs": 1,
+        "wall_ms": 10474,
+        "family": "unicode_write"
+      }
+    }
+  ]
+}
