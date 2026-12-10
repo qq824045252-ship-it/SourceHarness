@@ -1232,10 +1232,15 @@ fn prune_model_request_blobs(
 /// copies dominated disk use even after old tool output was folded. Replay does
 /// not depend on old request bodies (responses and tool results carry what the
 /// checkpoint rebuilds), so the tail is enough for debugging the latest turns.
+#[cfg(test)]
 pub(super) fn prune_request_blobs_for_session(dir: &Path, keep: usize) -> Result<usize, String> {
     let (events, _) = read_events(dir)?;
+    prune_request_blobs_for_events(dir, &events, keep)
+}
+
+pub(super) fn prune_request_blobs_for_events(dir: &Path, events: &[Event], keep: usize) -> Result<usize, String> {
     let mut requests: Vec<String> = Vec::new();
-    for event in &events {
+    for event in events {
         if event.kind == "model_request" {
             if let Some(hash) = event.data.get("input").and_then(Value::as_str) {
                 if is_sha256_hex(hash) { requests.push(hash.to_owned()); }
@@ -1244,7 +1249,7 @@ pub(super) fn prune_request_blobs_for_session(dir: &Path, keep: usize) -> Result
     }
     if requests.len() <= keep { return Ok(0); }
     let mut protected = HashSet::new();
-    for event in &events {
+    for event in events {
         if event.kind != "model_request" {
             collect_hashes_in_value(&event.data, &mut protected);
         }

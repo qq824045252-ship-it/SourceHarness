@@ -258,13 +258,49 @@ fn is_read_only_program<'a>(program: &str, args: impl Iterator<Item = &'a str>) 
     match name.as_str() {
         "cd" | "pwd" | "true" | "echo" | "printf" => args.iter().all(|arg| !arg.contains(['>', '<'])),
         "grep" | "egrep" | "fgrep" | "rg" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "df"
-        | "stat" | "file" | "sort" | "uniq" | "cut" | "tr" | "diff" | "which" | "where"
+        | "stat" | "file" | "cut" | "tr" | "which" | "where"
         | "realpath" | "readlink" | "basename" | "dirname" | "uname" => true,
+        "sort" => !args.iter().any(|arg| {
+            *arg == "-o"
+                || *arg == "--output"
+                || arg.starts_with("--output=")
+                || *arg == "--compress-program"
+                || arg.starts_with("--compress-program=")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('o'))
+        }),
+        "uniq" => {
+            let mut positionals = 0usize;
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < args.len() {
+                let tok = args[i];
+                if !after_dd {
+                    if tok == "--" { after_dd = true; i += 1; continue; }
+                    if matches!(tok, "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars") {
+                        i += 2;
+                        continue;
+                    }
+                    if tok.starts_with('-') && tok != "-" { i += 1; continue; }
+                }
+                positionals += 1;
+                i += 1;
+            }
+            // `uniq [INPUT [OUTPUT]]`: a 2nd positional argument writes OUTPUT.
+            positionals <= 1
+        }
+        "diff" => !args.iter().any(|arg| arg.starts_with("--output")),
         "env" => {
             let mut i = 0;
             while i < args.len() {
                 let tok = args[i];
-                if matches!(tok, "-u" | "-C" | "--unset" | "--chdir" | "-S" | "--split-string") {
+                if tok == "-S"
+                    || tok == "--split-string"
+                    || tok.starts_with("--split-string=")
+                    || (tok.starts_with('-') && !tok.starts_with("--") && tok[1..].contains('S'))
+                {
+                    return false;
+                }
+                if matches!(tok, "-u" | "-C" | "--unset" | "--chdir") {
                     i += 2;
                     continue;
                 }
@@ -345,20 +381,47 @@ fn check_scan_segment(
 
     let mut positionals: Vec<String> = Vec::new();
     let mut grep_excluded: Vec<String> = Vec::new();
+    let mut find_predicates: Vec<String> = Vec::new();
+    let mut find_pruned_dirs: Vec<String> = Vec::new();
     let mut skip_next = false;
+    let mut capture_find_pred = false;
     let mut has_explicit_pattern = false;
     let mut rg_no_ignore = false;
-    let mut find_pruned = false;
     for word in rest {
+        let word = word.trim_matches(['"', '\'']);
+        if capture_find_pred {
+            capture_find_pred = false;
+            let cleaned = word
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_end_matches(['/', '*'])
+                .to_owned();
+            if !cleaned.is_empty() {
+                find_predicates.push(cleaned);
+            }
+            continue;
+        }
         if skip_next {
             skip_next = false;
             continue;
         }
-        let word = word.trim_matches(['"', '\'']);
         if word.is_empty() { continue; }
-        if name == "find" && word == "-prune" {
-            find_pruned = true;
-            continue;
+        if name == "find" {
+            if matches!(word, "(" | ")" | "\\(" | "\\)" | "!") {
+                continue;
+            }
+            if word == "-prune" {
+                find_pruned_dirs.append(&mut find_predicates);
+                continue;
+            }
+            if matches!(word, "-name" | "-iname" | "-path" | "-ipath") {
+                capture_find_pred = true;
+                continue;
+            }
+            if matches!(word, "-type" | "-mindepth" | "-size" | "-mtime") {
+                skip_next = true;
+                continue;
+            }
         }
         if matches!(name.as_str(), "grep" | "egrep" | "fgrep") {
             if let Some(ex) = word.strip_prefix("--exclude-dir=") {
@@ -390,10 +453,6 @@ fn check_scan_segment(
                 continue;
             }
         }
-        if name == "find" && matches!(word, "-name" | "-iname" | "-path" | "-ipath" | "-type" | "-mindepth" | "-size" | "-mtime") {
-            skip_next = true;
-            continue;
-        }
         if word.starts_with('-') { continue; }
         positionals.push(word.to_owned());
     }
@@ -419,9 +478,11 @@ fn check_scan_segment(
             candidates.push(prefix.to_owned());
         }
     }
-    if scans_root && !find_pruned {
+    if scans_root {
         if name == "rg" {
             root_scans.push(RootScanKind::Ripgrep { no_ignore: rg_no_ignore });
+        } else if name == "find" {
+            root_scans.push(RootScanKind::IgnoresGitignore { excluded: find_pruned_dirs });
         } else {
             root_scans.push(RootScanKind::IgnoresGitignore { excluded: grep_excluded });
         }
@@ -874,7 +935,20 @@ mod tests {
         assert!(is_read_only_command("env"));
         assert!(is_read_only_command("env LC_ALL=C grep -n \"中文\" src/ 2>/dev/null"));
         assert!(is_read_only_command("cat a.txt </dev/null 2>/dev/null"));
+        assert!(is_read_only_command("sort -u a.txt | uniq -c"));
+        assert!(is_read_only_command("uniq -f 1 a.txt"));
+        assert!(is_read_only_command("diff -u a.txt b.txt"));
 
+        assert!(!is_read_only_command("sort -o out.txt a.txt"));
+        assert!(!is_read_only_command("sort -uo out.txt a.txt"));
+        assert!(!is_read_only_command("sort --output=out.txt a.txt"));
+        assert!(!is_read_only_command("sort --compress-program=sh a.txt"));
+        assert!(!is_read_only_command("uniq in.txt out.txt"));
+        assert!(!is_read_only_command("uniq -c in.txt out.txt"));
+        assert!(!is_read_only_command("diff --output=patch.diff a.txt b.txt"));
+        assert!(!is_read_only_command("env -S 'rm -rf src'"));
+        assert!(!is_read_only_command("env --split-string='python gen.py'"));
+        assert!(!is_read_only_command("env -iS 'touch x'"));
         assert!(!is_read_only_command("env RUST_BACKTRACE=1 cargo test"));
         assert!(!is_read_only_command("env PYTHONUTF8=1 python gen.py"));
         assert!(!is_read_only_command("echo hi 2>null.txt"));
@@ -919,6 +993,22 @@ mod tests {
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("find . -path ./out -prune -o -name '*.rs'")), None);
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("grep -rn --exclude-dir=out foo .")), None);
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg foo src/")), None);
+
+        // Pruning only `out` must NOT bypass root scan protection when `vendor` also exists.
+        std::fs::create_dir_all(dir.path().join("vendor")).unwrap();
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("find . -path ./out -prune -o -name '*.rs'")).as_deref(),
+            Some("vendor")
+        );
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("find . -prune")).as_deref(),
+            Some("out")
+        );
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("find . \\( -path ./out -o -path ./vendor \\) -prune -o -name '*.rs'")),
+            None
+        );
+        std::fs::remove_dir_all(dir.path().join("vendor")).unwrap();
 
         // Once `out/` is in `.gitignore`, normal `rg foo` is allowed while `rg -u foo` and `du -sh .` stay blocked.
         std::fs::write(dir.path().join(".gitignore"), "out/\n").unwrap();

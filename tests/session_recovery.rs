@@ -1383,3 +1383,74 @@ fn omits_the_include_field_when_a_gateway_rejects_it() {
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Fallback accepted.");
     server.join().unwrap();
 }
+
+#[test]
+fn strips_plaintext_reasoning_without_dropping_include_on_strict_400() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("note.txt"), "hello\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        // Turn 1: return a plaintext-only reasoning item (no encrypted_content) + tool call.
+        let (mut t1, _) = listener.accept().unwrap();
+        let b1 = request(&mut t1);
+        assert_eq!(b1["include"], json!(["reasoning.encrypted_content"]));
+        respond_many(
+            t1,
+            vec![
+                json!({"type":"reasoning","id":"rs_plain_1","summary":[{"type":"summary_text","text":"need note"}]}),
+                call("c1", "read", json!({"path":"note.txt"})),
+            ],
+        );
+
+        // Turn 2 attempt 1: strict endpoint rejects plaintext reasoning item lacking encrypted_content.
+        let (mut t2_fail, _) = listener.accept().unwrap();
+        let b2_fail = request(&mut t2_fail);
+        assert_eq!(b2_fail["include"], json!(["reasoning.encrypted_content"]));
+        assert!(b2_fail["input"].as_array().unwrap().iter().any(|i| i["id"] == "rs_plain_1"));
+        let err = json!({"error": {"message": "Item of type 'reasoning' was provided without its required 'encrypted_content'."}}).to_string();
+        write!(
+            t2_fail,
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+            err.len()
+        )
+        .unwrap();
+
+        // Turn 2 retry: must KEEP `include` and strip the plaintext reasoning item.
+        let (mut t2_ok, _) = listener.accept().unwrap();
+        let b2_ok = request(&mut t2_ok);
+        assert_eq!(b2_ok["include"], json!(["reasoning.encrypted_content"]), "must NOT disable include on reasoning-item 400: {b2_ok}");
+        assert!(
+            !b2_ok["input"].as_array().unwrap().iter().any(|i| i["type"] == "reasoning"),
+            "plaintext reasoning must be stripped on retry: {b2_ok}"
+        );
+        respond_many(
+            t2_ok,
+            vec![
+                json!({"type":"reasoning","id":"rs_plain_2","summary":[{"type":"summary_text","text":"second"}]}),
+                call("c2", "read", json!({"path":"note.txt","force":true})),
+            ],
+        );
+
+        // Turn 3: remembered strictness—keeps `include`, already omits plaintext reasoning on first try.
+        let (mut t3, _) = listener.accept().unwrap();
+        let b3 = request(&mut t3);
+        assert_eq!(b3["include"], json!(["reasoning.encrypted_content"]));
+        assert!(
+            !b3["input"].as_array().unwrap().iter().any(|i| i["type"] == "reasoning"),
+            "later turn should omit plaintext reasoning up front: {b3}"
+        );
+        respond(t3, answer("Strict endpoint ok."));
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", root.path().to_str().unwrap(), "--session", "strict400", "--prompt", "Read note."])
+        .env("SOURCE_HARNESS_HOME", root.path().join(".sourceharness-test-home"))
+        .env("OPENAI_BASE_URL", &gateway)
+        .env("OPENAI_MODEL", "fixture")
+        .env("OPENAI_REASONING_EFFORT", "low")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Strict endpoint ok.");
+    server.join().unwrap();
+}

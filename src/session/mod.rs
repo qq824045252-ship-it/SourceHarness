@@ -442,7 +442,7 @@ impl Session {
             if round % 8 == 0 {
                 // Bound the O(n²) full-input snapshots without touching the
                 // responses, artifacts or manifests that replay needs.
-                let _ = manage::prune_request_blobs_for_session(self.journal.dir(), 4);
+                let _ = manage::prune_request_blobs_for_events(self.journal.dir(), &self.journal.events, 4);
             }
             if final_text.is_some() && self.jobs.is_empty() { gate.active_run = None; }
             drop(gate);

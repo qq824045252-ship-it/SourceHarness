@@ -193,21 +193,51 @@ impl SseObserver for ObserverSseAdapter<'_> {
     fn on_reasoning_delta(&mut self, delta: &str) { self.inner.on_reasoning_delta(delta); }
 }
 
+fn is_plaintext_reasoning_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("reasoning")
+        && !item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn strip_plaintext_reasoning(body: &mut Value) -> bool {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = items.len();
+    items.retain(|item| !is_plaintext_reasoning_item(item));
+    items.len() != before
+}
+
 pub struct ResponsesClient {
     config: GatewayConfig,
     agent: ureq::Agent,
     include_rejected: AtomicBool,
+    plaintext_reasoning_rejected: AtomicBool,
 }
 
 impl ResponsesClient {
     pub fn new(config: GatewayConfig) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(config.timeout_secs)).build();
-        Self { config, agent, include_rejected: AtomicBool::new(false) }
+        Self {
+            config,
+            agent,
+            include_rejected: AtomicBool::new(false),
+            plaintext_reasoning_rejected: AtomicBool::new(false),
+        }
     }
     pub fn config(&self) -> &GatewayConfig { &self.config }
 
     pub(crate) fn request_body(&self, input: &[Value], instructions: Option<&str>, tools: &[Value]) -> Value {
-        let mut body = json!({"model": self.config.model, "input": input, "tools": tools, "stream": true});
+        let filtered_input: Vec<Value>;
+        let input_slice = if self.plaintext_reasoning_rejected.load(Ordering::Relaxed) {
+            filtered_input = input.iter().filter(|item| !is_plaintext_reasoning_item(item)).cloned().collect();
+            filtered_input.as_slice()
+        } else {
+            input
+        };
+        let mut body = json!({"model": self.config.model, "input": input_slice, "tools": tools, "stream": true});
         if let Some(instructions) = instructions { body["instructions"] = json!(instructions); }
         if let Some(effort) = &self.config.reasoning_effort {
             body["reasoning"] = json!({"effort": effort});
@@ -222,26 +252,38 @@ impl ResponsesClient {
     }
 
     pub(crate) fn send_turn(&self, body: &Value, observer: &mut dyn RunObserver) -> Result<ParsedResponse, TransportError> {
-        match self.send_once(body, observer) {
-            // Retry once without `include` when a gateway rejects the field,
-            // and remember that rejection so later turns skip the wasted 400.
-            Err(TransportError::Http(detail))
-                if detail.starts_with("HTTP 400:")
-                    && body.get("include").is_some()
-                    && {
-                        let lower = detail.to_ascii_lowercase();
-                        lower.contains("include") || lower.contains("reasoning")
-                    } =>
-            {
-                self.include_rejected.store(true, Ordering::Relaxed);
-                let mut fallback = body.clone();
-                if let Some(object) = fallback.as_object_mut() {
-                    object.remove("include");
+        let mut current = body.clone();
+        for _ in 0..3 {
+            match self.send_once(&current, observer) {
+                Err(TransportError::Http(detail)) if detail.starts_with("HTTP 400:") => {
+                    let lower = detail.to_ascii_lowercase();
+                    let has_plaintext = current
+                        .get("input")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| items.iter().any(is_plaintext_reasoning_item));
+                    let is_reasoning_item_error = has_plaintext
+                        && (lower.contains("without its required")
+                            || lower.contains("item of type 'reasoning'")
+                            || lower.contains("item of type \"reasoning\"")
+                            || (!lower.contains("include")
+                                && (lower.contains("encrypted_content") || lower.contains("reasoning"))));
+                    if is_reasoning_item_error && strip_plaintext_reasoning(&mut current) {
+                        self.plaintext_reasoning_rejected.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    if current.get("include").is_some() && lower.contains("include") {
+                        self.include_rejected.store(true, Ordering::Relaxed);
+                        if let Some(object) = current.as_object_mut() {
+                            object.remove("include");
+                        }
+                        continue;
+                    }
+                    return Err(TransportError::Http(detail));
                 }
-                self.send_once(&fallback, observer)
+                other => return other,
             }
-            other => other,
         }
+        self.send_once(&current, observer)
     }
 
     fn send_once(&self, body: &Value, observer: &mut dyn RunObserver) -> Result<ParsedResponse, TransportError> {
