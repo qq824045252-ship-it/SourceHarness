@@ -10,6 +10,28 @@ fn read(rel: &str) -> String {
     fs::read_to_string(repo().join(rel)).unwrap_or_else(|error| panic!("read {rel}: {error}"))
 }
 
+fn package_version(manifest: &str) -> String {
+    read(manifest)
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("version = ")
+                .map(|value| value.trim().trim_matches('"').to_owned())
+        })
+        .unwrap_or_else(|| panic!("{manifest} has no package version"))
+}
+
+fn changelog_version() -> String {
+    read("CHANGELOG.md")
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("## v")
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(str::to_owned)
+        })
+        .expect("CHANGELOG.md has no `## vX.Y.Z` heading")
+}
+
 /// Keep the model-visible limit table honest with the kernel defaults. The
 /// numeric source of truth stays in Rust; the docs promise the same numbers.
 #[test]
@@ -43,6 +65,24 @@ fn documented_limits_match_the_kernel_contract() {
     }
 }
 
+/// A release tag must not disagree with the binaries or the changelog. This
+/// catches the exact drift that forced v2.7.0's tag to be moved.
+#[test]
+fn release_version_is_consistent() {
+    let root = package_version("Cargo.toml");
+    let tui = package_version("tui/Cargo.toml");
+    let changelog = changelog_version();
+    assert_eq!(root, tui, "root and TUI package versions differ");
+    assert_eq!(root, changelog, "Cargo.toml and CHANGELOG.md versions differ");
+    assert!(read("docs/config-limits.md").contains(&format!("source_harness {root}")));
+
+    let lock = read("Cargo.lock").replace("\r\n", "\n");
+    for package in ["source_harness", "source_harness-tui"] {
+        let needle = format!("name = \"{package}\"\nversion = \"{root}\"");
+        assert!(lock.contains(&needle), "Cargo.lock is stale for {package}");
+    }
+}
+
 /// A module split must update the docs in the same change. Any `src/...` or
 /// `tui/src/...` path named in the three contract documents must exist.
 #[test]
@@ -61,16 +101,20 @@ fn documented_source_paths_exist() {
             )
     }) {
         let token = token.trim_end_matches(['.', ':']);
-        if !(token.starts_with("src/") || token.starts_with("tui/src/")) {
+        let raw = token.split(':').next().unwrap();
+        let is_dir = raw.ends_with('/');
+        let path = raw.trim_end_matches('/');
+        if path.is_empty() || !(path.starts_with("src/") || path.starts_with("tui/src/")) {
             continue;
         }
-        let path = token.split(':').next().unwrap().trim_end_matches('/');
         let is_source = path.ends_with(".rs") || path.ends_with(".md") || path.ends_with(".json");
-        if !is_source {
+        if !is_dir && !is_source {
             continue;
         }
         if checked.insert(path.to_owned()) {
-            assert!(repo().join(path).exists(), "documented path is gone: {path}");
+            let target = repo().join(path);
+            let exists = if is_dir { target.is_dir() } else { target.exists() };
+            assert!(exists, "documented path is gone: {path}");
         }
     }
     assert!(checked.len() >= 10, "only found {} documented source paths", checked.len());

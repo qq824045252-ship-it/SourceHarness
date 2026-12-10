@@ -1,5 +1,43 @@
 # Changelog
 
+## v2.7.1 — 2026-12-10
+
+### Fixed
+
+- Read-only classification now rejects every `sed` short option that owns `-i`
+  (`-i.bak`, `-Ei`, `-ri`, …) and no longer skips `nohup`, which can create
+  `nohup.out`. POSIX `for` headers, `git for-each-ref` / `rev-list` /
+  `shortlog` / `describe` / `ls-tree` / `cat-file` / `name-rev`, and `expr`
+  are recognised as read-only; loop bodies are still scanned and validated
+  individually.
+- Batch read headers report the last rendered line instead of the requested
+  range, and single-file reads journal `shown_ranges` rather than the requested
+  page. Both paths now share the same false-dedup guard.
+- Same-run repeats of `JOB_ALREADY_FINISHED` return one line plus a
+  `result_ref` pointer instead of resending the preview; the guard counts
+  repeats per job id so `b1` and `b2` cannot cross-contaminate the stall counter.
+
+### Changed
+
+- `architecture.html`, `config-limits.md`, and `README.md` now match the split
+  `handoff/` and `mini_shell/` modules, list `manage.rs` / `output.rs` /
+  `skills.rs` / `mcp.rs`, and drop personal machine paths and stale CLI gaps.
+- `tests/docs_contract.rs` locks the documented limits and source paths to the
+  kernel and keeps `Cargo.toml`, `tui/Cargo.toml`, and this changelog version in
+  sync. `check_repo_invariants.py` rejects tracked files over 100 KiB and new
+  raw `reports/*.jsonl|csv` traces outside an explicit historical whitelist.
+
+### Removed
+
+- Committed raw pair/corpus JSON under the v2.7 evidence directory and the
+  `reports/live-1000` result dumps. Markdown summaries and `provenance.json`
+  remain.
+
+### Tests
+
+- Windows MCP stdio test deadline raised from 10s to 30s for loaded runners.
+  Three-platform CI: Windows, Ubuntu, macOS all green.
+
 ## v2.7.0 — 2026-12-10
 
 ### Fixed
