@@ -1,0 +1,665 @@
+use super::super::journal::{Event, Journal};
+use super::super::validation;
+use super::super::{Checkpoint, Session};
+use super::ledger::{
+    evict_oldest_ledger_entry, ledger_entry_line, sort_ledger_entries, Ledger, LedgerEntry, LedgerKind,
+};
+use super::HandoffTrigger;
+use crate::budget::{truncate_head_tail_utf8, truncate_utf8_bytes};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
+
+/// Hard ceiling for the rendered seed. Deterministic truncation keeps replays byte-identical.
+pub(super) const MAX_SEED_BYTES: usize = 64 * 1024;
+/// Above this many changed files only the first entries are rendered; the full list becomes an artifact.
+const MAX_TOUCHED_FILES: usize = 150;
+
+/// Maximum rendered UTF-8 bytes for L1 working set preloads (excluding section header).
+const MAX_WORKING_SET_BYTES: usize = 16 * 1024;
+/// Maximum bytes per preloaded workspace file snippet in L1.
+const MAX_WORKING_FILE_BYTES: usize = 6 * 1024;
+/// Maximum workspace files preloaded into L1.
+const MAX_WORKING_FILES: usize = 4;
+/// Maximum bytes for the latest failed non-stale validation preview in L1.
+const MAX_WORKING_FAILURE_BYTES: usize = 6 * 1024;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct WorkingSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_check: Option<FailedCheckSnippet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<WorkingFileSnippet>,
+}
+
+impl WorkingSet {
+    pub fn is_empty(&self) -> bool {
+        self.failed_check.is_none() && self.files.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct FailedCheckSnippet {
+    pub check: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<String>,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct WorkingFileSnippet {
+    pub path: String,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct HandoffPacket {
+    pub epoch: usize,
+    pub run: usize,
+    pub from_event: usize,
+    pub trigger: HandoffTrigger,
+    pub pre_handoff_input_tokens: Option<u64>,
+    pub kernel: KernelFacts,
+    #[serde(default)]
+    pub ledger: Ledger,
+    #[serde(default, skip_serializing_if = "WorkingSet::is_empty")]
+    pub working_set: WorkingSet,
+    pub semantics: Option<SemanticNote>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct ActiveJobSummary {
+    pub id: String,
+    pub label: String,
+    pub timeout_seconds: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct KernelFacts {
+    pub original_prompt: String,
+    pub steering_history: Vec<String>,
+    pub workspace_revision: String,
+    pub touched_files: Vec<TouchedFile>,
+    pub touched_files_complete: bool,
+    pub check_states: Vec<CheckState>,
+    pub key_refs: Vec<AnchorRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_jobs: Vec<ActiveJobSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct TouchedFile {
+    pub path: String,
+    pub change: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eol: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct CheckState {
+    pub check: String,
+    pub passed: bool,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<String>,
+    pub event_seq: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct AnchorRef {
+    pub label: String,
+    pub kind: String,
+    pub event_seq: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct SemanticNote {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub in_progress: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_ends: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_reads: Vec<String>,
+}
+
+/// Derive the session label from the journal directory without re-parsing CLI arguments.
+pub(super) fn session_name(journal: &Journal) -> String {
+    journal.dir().file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned()
+}
+
+pub(super) fn pre_handoff_input_tokens(journal: &Journal, run: usize) -> Option<u64> {
+    journal.events.iter().rev()
+        .filter(|e| e.run == run && e.kind == "model_response")
+        .find_map(|e| e.data["usage"]["input_tokens"].as_u64())
+}
+
+pub(super) fn model_output_bytes(journal: &Journal, event: &Event) -> u64 {
+    let hash = event.data["model_output"]
+        .as_str()
+        .or_else(|| event.data["output"].as_str());
+    let Some(hash) = hash else { return 0; };
+    journal.get(hash).map_or(0, |bytes| bytes.len() as u64)
+}
+
+pub(super) fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: usize) -> Result<KernelFacts, String> {
+    let start = session.journal.events.iter().rev()
+        .find(|e| e.kind == "user" && e.run == cp.run)
+        .ok_or("The active run has no recorded user prompt")?;
+    let original_prompt = original_prompt(&session.journal.events, start);
+    let baseline = start.data["workspace_revision_at_start"].as_str()
+        .ok_or("The active run has no recorded workspace baseline")?.to_owned();
+    let steering_history: Vec<String> = session.journal.events.iter()
+        .filter(|e| e.run == cp.run && e.kind == "steer")
+        .filter_map(|e| e.data["text"].as_str().map(str::to_owned))
+        .collect();
+    let workspace_revision = validation::save_workspace(&session.ctx, &session.journal)?;
+    let (touched_files, touched_files_complete, touched_anchor) = touched_files(
+        &mut session.journal, session.ctx.root(), &baseline, &workspace_revision, cp.run, from_event,
+    )?;
+    let check_states = check_states(&session.journal, cp.run, &workspace_revision);
+    let key_refs = key_refs(&session.journal, cp.run, touched_anchor);
+    let mut active_jobs: Vec<ActiveJobSummary> = session.jobs.values().map(|entry| ActiveJobSummary {
+        id: entry.id.clone(),
+        label: entry.label.clone(),
+        timeout_seconds: entry.timeout_secs,
+    }).collect();
+    active_jobs.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(KernelFacts {
+        original_prompt,
+        steering_history,
+        workspace_revision,
+        touched_files,
+        touched_files_complete,
+        check_states,
+        key_refs,
+        active_jobs,
+    })
+}
+
+/// Follow `continuation.run` back to the root prompt so repeated `--continue` runs keep the task.
+fn original_prompt(events: &[Event], start: &Event) -> String {
+    let mut event = start;
+    let mut hops = 0;
+    while let Some(previous_run) = event.data["continuation"]["run"].as_u64() {
+        hops += 1;
+        if hops > events.len() {
+            break;
+        }
+        let Some(found) = events.iter().rev().find(|e| e.kind == "user" && e.run as u64 == previous_run) else {
+            break;
+        };
+        event = found;
+    }
+    event.data["text"].as_str().unwrap_or_default().to_owned()
+}
+
+pub(super) fn touched_files(
+    journal: &mut Journal, root: &Path, baseline: &str, current: &str, run: usize, from_event: usize,
+) -> Result<(Vec<TouchedFile>, bool, Option<AnchorRef>), String> {
+    let before: BTreeMap<String, String> = serde_json::from_slice(&journal.get(baseline)?).map_err(|e| e.to_string())?;
+    let after: BTreeMap<String, String> = serde_json::from_slice(&journal.get(current)?).map_err(|e| e.to_string())?;
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut files = Vec::new();
+    for name in names {
+        let change = match (before.get(name), after.get(name)) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            (Some(old), Some(new)) if old != new => "modified",
+            _ => continue,
+        };
+        let mut file = TouchedFile { path: name.clone(), change: change.to_owned(), lines: None, bytes: None, eol: None };
+        if after.contains_key(name) {
+            let full = root.join(name.as_str());
+            if let Ok(meta) = fs::metadata(&full) {
+                file.bytes = Some(meta.len());
+                if meta.len() <= validation::MAX_RETAINED_SNAPSHOT_BYTES {
+                    if let Ok(bytes) = fs::read(&full) {
+                        file.lines = Some(line_count(&bytes));
+                        file.eol = Some(eol_of(&bytes).to_owned());
+                    }
+                }
+            }
+        }
+        files.push(file);
+    }
+    let complete = files.len() <= MAX_TOUCHED_FILES;
+    let anchor = if complete {
+        None
+    } else {
+        let bytes = serde_json::to_vec(&files).map_err(|e| e.to_string())?;
+        let artifact = journal.artifact(
+            run,
+            json!({"kind":"touched_files","from_event":from_event,"workspace_revision":current}),
+            &bytes,
+        )?;
+        Some(AnchorRef {
+            label: "touched_files".to_owned(),
+            kind: "artifact".to_owned(),
+            event_seq: journal.events.len(),
+            result_ref: Some(artifact.result_ref),
+        })
+    };
+    files.truncate(MAX_TOUCHED_FILES);
+    Ok((files, complete, anchor))
+}
+
+/// Match the line count `read` reports: trailing newline terminates the final line instead of adding one.
+fn line_count(bytes: &[u8]) -> usize {
+    let newlines = bytes.iter().filter(|b| **b == b'\n').count();
+    if bytes.is_empty() || bytes.ends_with(b"\n") { newlines } else { newlines + 1 }
+}
+
+fn eol_of(bytes: &[u8]) -> &'static str {
+    let lf = bytes.iter().filter(|b| **b == b'\n').count();
+    if lf == 0 {
+        return "none";
+    }
+    let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
+    if crlf == 0 { "lf" } else if crlf == lf { "crlf" } else { "mixed" }
+}
+
+fn check_states(journal: &Journal, run: usize, current: &str) -> Vec<CheckState> {
+    let mut seen = HashSet::new();
+    let mut states = Vec::new();
+    for event in journal.events.iter().rev().filter(|e| e.run == run && e.kind == "validation_receipt") {
+        let Some(check) = event.data["check"].as_str() else { continue };
+        if !seen.insert(check.to_owned()) {
+            continue;
+        }
+        states.push(CheckState {
+            check: check.to_owned(),
+            passed: event.data["passed"] == true,
+            stale: event.data["workspace_revision"].as_str() != Some(current),
+            result_ref: event.data["result_ref"].as_str().map(str::to_owned),
+            event_seq: event.seq,
+        });
+    }
+    states.reverse();
+    states
+}
+
+fn key_refs(journal: &Journal, run: usize, touched: Option<AnchorRef>) -> Vec<AnchorRef> {
+    let mut refs = Vec::new();
+    if let Some(event) = journal.events.iter().rev()
+        .find(|e| e.run == run && e.kind == "validation_receipt" && e.data["passed"] == true)
+    {
+        refs.push(AnchorRef {
+            label: "last_green_check".to_owned(),
+            kind: "validation_receipt".to_owned(),
+            event_seq: event.seq,
+            result_ref: event.data["result_ref"].as_str().map(str::to_owned),
+        });
+    }
+    let failure = journal.events.iter().rev().find(|e| {
+        e.run == run && ((e.kind == "exec_receipt" && e.data["status"] != "ok")
+            || (e.kind == "validation_receipt" && e.data["passed"] == false))
+    });
+    if let Some(event) = failure {
+        refs.push(AnchorRef {
+            label: "last_failure".to_owned(),
+            kind: event.kind.clone(),
+            event_seq: event.seq,
+            result_ref: event.data["result_ref"].as_str().map(str::to_owned),
+        });
+    }
+    if let Some(anchor) = touched {
+        refs.push(anchor);
+    }
+    refs
+}
+
+fn render_failed_check(failed: &FailedCheckSnippet) -> String {
+    let mut out = format!("## Failed Check: {}", failed.check);
+    if let Some(code) = failed.exit_code {
+        out.push_str(&format!(" (exit {code})"));
+    }
+    if let Some(reference) = &failed.result_ref {
+        out.push_str(&format!(" [{reference}]"));
+    }
+    out.push('\n');
+    out.push_str(failed.preview.trim_end());
+    out.push('\n');
+    out
+}
+
+fn render_working_file(file: &WorkingFileSnippet) -> String {
+    let status = if file.truncated { "truncated" } else { "full" };
+    let mut out = format!("## {} ({} lines, {status})\n", file.path, file.total_lines);
+    out.push_str(file.snippet.trim_end());
+    out.push('\n');
+    out
+}
+
+fn rendered_working_set_bytes(ws: &WorkingSet) -> usize {
+    let failed = ws.failed_check.as_ref().map_or(0, |f| render_failed_check(f).len());
+    let files: usize = ws.files.iter().map(|f| render_working_file(f).len()).sum();
+    failed + files
+}
+
+pub(super) fn build_working_set(
+    journal: &Journal, run: usize, kernel: &KernelFacts, semantics: Option<&SemanticNote>,
+) -> WorkingSet {
+    let mut ws = WorkingSet::default();
+    // 1. Latest failed non-stale validation check preview.
+    if let Some(failed_state) = kernel.check_states.iter().rev().find(|s| !s.passed && !s.stale) {
+        if let Some(event) = journal.events.iter().rev().find(|e| e.seq == failed_state.event_seq) {
+            let raw = event.data["reason"]
+                .as_str()
+                .or_else(|| event.data["preview"].as_str())
+                .unwrap_or("")
+                .trim();
+            if !raw.is_empty() {
+                let (preview, _) = truncate_head_tail_utf8(raw, MAX_WORKING_FAILURE_BYTES, 1536);
+                let candidate = FailedCheckSnippet {
+                    check: failed_state.check.clone(),
+                    exit_code: event.data["exit_code"].as_i64().map(|c| c as i32),
+                    result_ref: failed_state.result_ref.clone(),
+                    preview,
+                };
+                if render_failed_check(&candidate).len() <= MAX_WORKING_SET_BYTES {
+                    ws.failed_check = Some(candidate);
+                }
+            }
+        }
+    }
+    // 2. Active workspace file snippets from the current verified workspace_revision manifest.
+    let manifest: BTreeMap<String, String> = journal
+        .get(&kernel.workspace_revision)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if manifest.is_empty() {
+        return ws;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_candidate = |raw: &str| {
+        let norm = raw.trim().replace('\\', "/");
+        let norm = norm.strip_prefix("./").unwrap_or(&norm).to_owned();
+        if !norm.is_empty() && manifest.contains_key(&norm) && seen.insert(norm.clone()) {
+            candidates.push(norm);
+        }
+    };
+    if let Some(note) = semantics {
+        for path in &note.next_reads {
+            push_candidate(path);
+        }
+    }
+    for event in journal.events.iter().rev().filter(|e| e.run == run) {
+        match event.kind.as_str() {
+            "edit_receipt" if event.data["status"] == "ok" => {
+                if let Some(path) = event.data["source"]["path"].as_str() {
+                    push_candidate(path);
+                }
+            }
+            "changeset_receipt" if event.data["status"] == "ok" => {
+                if let Some(items) = event.data["files"].as_array() {
+                    for item in items {
+                        if let Some(path) = item["source"]["path"].as_str() {
+                            push_candidate(path);
+                        }
+                    }
+                }
+            }
+            "tool_result" if event.data["live_observation"] == true => {
+                if let Some(path) = event.data["source"]["path"].as_str() {
+                    push_candidate(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    for file in &kernel.touched_files {
+        if file.change != "removed" {
+            push_candidate(&file.path);
+        }
+    }
+    for path in candidates {
+        if ws.files.len() >= MAX_WORKING_FILES {
+            break;
+        }
+        let Some(blob_hash) = manifest.get(&path) else { continue; };
+        let Ok(bytes) = journal.get(blob_hash) else { continue; };
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue; };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let (snippet, truncated) = truncate_head_tail_utf8(text, MAX_WORKING_FILE_BYTES, 3584);
+        let entry = WorkingFileSnippet {
+            path,
+            total_lines: line_count(&bytes),
+            truncated,
+            snippet,
+        };
+        let next_bytes = rendered_working_set_bytes(&ws) + render_working_file(&entry).len();
+        if next_bytes > MAX_WORKING_SET_BYTES {
+            continue;
+        }
+        ws.files.push(entry);
+    }
+    ws
+}
+
+/// Render the deterministic handoff seed. Everything here is derived from the packet, never from the clock.
+pub(super) fn render_seed(packet: &HandoffPacket) -> String {
+    let mut prompt = packet.kernel.original_prompt.clone();
+    let mut steering = packet.kernel.steering_history.clone();
+    let mut ledger = packet.ledger.entries.clone();
+    sort_ledger_entries(&mut ledger);
+    let mut files = packet.kernel.touched_files.clone();
+    let mut working_set = packet.working_set.clone();
+    let mut semantics = packet.semantics.as_ref();
+    loop {
+        let text = compose(packet, &prompt, &steering, &ledger, &files, &working_set, semantics);
+        if text.len() <= MAX_SEED_BYTES {
+            return text;
+        }
+        // Retention priority: prompt -> steering -> semantics -> ledger -> touched_files -> working_set(L1).
+        // The semantic note is the model's own "what I decided / what is left";
+        // it is more valuable than another source-file snippet.
+        if !working_set.files.is_empty() {
+            working_set.files.pop();
+            continue;
+        }
+        if working_set.failed_check.is_some() {
+            working_set.failed_check = None;
+            continue;
+        }
+        if !files.is_empty() {
+            files.truncate(files.len() / 2);
+            continue;
+        }
+        if !ledger.is_empty() {
+            evict_oldest_ledger_entry(&mut ledger);
+            continue;
+        }
+        if semantics.is_some() {
+            semantics = None;
+            continue;
+        }
+        if steering.len() > 1 {
+            steering.truncate(steering.len() / 2);
+            continue;
+        }
+        if prompt.len() > 1024 {
+            prompt = truncate_utf8_bytes(&prompt, prompt.len() / 2).0.to_owned();
+            continue;
+        }
+        if !steering.is_empty() {
+            steering.clear();
+            continue;
+        }
+        return truncate_utf8_bytes(&text, MAX_SEED_BYTES).0.to_owned();
+    }
+}
+
+fn compose(
+    packet: &HandoffPacket, prompt: &str, steering: &[String], ledger: &[LedgerEntry],
+    files: &[TouchedFile], working_set: &WorkingSet, semantics: Option<&SemanticNote>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# Original Task\n");
+    out.push_str(prompt.trim_end());
+    out.push_str("\n\n# User Corrections\n");
+    if steering.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for text in steering {
+        out.push_str("- ");
+        out.push_str(text.trim());
+        out.push('\n');
+    }
+    out.push_str("\n# Verified Workspace State\n");
+    out.push_str("revision: ");
+    out.push_str(&packet.kernel.workspace_revision);
+    out.push('\n');
+    if files.is_empty() {
+        out.push_str("(no changed files)\n");
+    }
+    for file in files {
+        out.push_str("- ");
+        out.push_str(&file_line(file));
+        out.push('\n');
+    }
+    if !packet.kernel.touched_files_complete {
+        out.push_str("- (more files changed than shown)\n");
+    }
+    out.push_str("\n# Check Status\n");
+    if packet.kernel.check_states.is_empty() {
+        out.push_str("(no checks recorded)\n");
+    }
+    for state in &packet.kernel.check_states {
+        out.push_str("- ");
+        out.push_str(&state.check);
+        out.push_str(if state.passed { ": passed" } else { ": failed" });
+        out.push_str(if state.stale { " (stale)" } else { "" });
+        if let Some(reference) = &state.result_ref {
+            out.push_str(" [");
+            out.push_str(reference);
+            out.push(']');
+        }
+        out.push('\n');
+    }
+    out.push_str("\n# Decisions\n");
+    let mut has_decisions = false;
+    for entry in ledger.iter().filter(|e| e.kind == LedgerKind::Decision) {
+        out.push_str(&ledger_entry_line(entry));
+        has_decisions = true;
+    }
+    if !has_decisions {
+        out.push_str("(none)\n");
+    }
+    out.push_str("\n# Dead Ends\n");
+    let mut has_dead_ends = false;
+    for entry in ledger.iter().filter(|e| e.kind == LedgerKind::DeadEnd) {
+        out.push_str(&ledger_entry_line(entry));
+        has_dead_ends = true;
+    }
+    if !has_dead_ends {
+        out.push_str("(none)\n");
+    }
+    if !working_set.is_empty() {
+        out.push_str("\n# Working Set\n");
+        if let Some(failed) = &working_set.failed_check {
+            out.push_str(&render_failed_check(failed));
+        }
+        for file in &working_set.files {
+            out.push_str(&render_working_file(file));
+        }
+    }
+    out.push_str("\n# Progress & Notes\n");
+    let mut noted = false;
+    if let Some(note) = semantics {
+        noted |= render_items(&mut out, "Completed", &note.completed);
+        if !note.in_progress.trim().is_empty() {
+            out.push_str("In progress:\n");
+            out.push_str(note.in_progress.trim());
+            out.push('\n');
+            noted = true;
+        }
+        noted |= render_items(&mut out, "Next steps", &note.next_steps);
+        noted |= render_items(&mut out, "Read next", &note.next_reads);
+    }
+    if !noted {
+        out.push_str("(none)\n");
+    }
+    if !packet.kernel.active_jobs.is_empty() {
+        out.push_str("\n# Active Background Jobs\n");
+        for job in &packet.kernel.active_jobs {
+            out.push_str(&format!(
+                "- {}: {} (timeout {}s) — poll with job(action=\"poll\", id=\"{}\"), wait with job(action=\"wait\", id=\"{}\"), or kill with job(action=\"kill\", id=\"{}\")\n",
+                job.id, job.label, job.timeout_seconds, job.id, job.id, job.id
+            ));
+        }
+    }
+    out.push_str("\n# Anchors\n");
+    if packet.kernel.key_refs.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for anchor in &packet.kernel.key_refs {
+        out.push_str("- ");
+        out.push_str(&anchor.label);
+        out.push_str(": ");
+        out.push_str(anchor.result_ref.as_deref().unwrap_or("no result_ref"));
+        out.push_str(" (event ");
+        out.push_str(&anchor.event_seq.to_string());
+        out.push_str(")\n");
+    }
+    out
+}
+
+fn render_items(out: &mut String, label: &str, items: &[String]) -> bool {
+    let items: Vec<&str> = items.iter().map(|item| item.trim()).filter(|item| !item.is_empty()).collect();
+    if items.is_empty() {
+        return false;
+    }
+    out.push_str(label);
+    out.push_str(":\n");
+    for item in items {
+        out.push_str("- ");
+        out.push_str(item);
+        out.push('\n');
+    }
+    true
+}
+
+fn file_line(file: &TouchedFile) -> String {
+    let mut line = format!("{} ({})", file.path, file.change);
+    if let Some(lines) = file.lines {
+        line.push_str(&format!(", {lines} lines"));
+    }
+    if let Some(bytes) = file.bytes {
+        line.push_str(&format!(", {bytes} bytes"));
+    }
+    if let Some(eol) = &file.eol {
+        line.push_str(&format!(", {eol}"));
+    }
+    line
+}
+
+/// Test-only access to the packet blob stored by a handoff event.
+#[cfg(test)]
+pub(super) fn stored_packet(session: &Session) -> serde_json::Value {
+    let event = session.journal.events.iter().rev().find(|e| e.kind == "handoff").unwrap();
+    session.journal.load_json(&event.data["packet"]).unwrap()
+}
