@@ -16,10 +16,32 @@ Replaces prose-only rules with executable checks run both locally and in CI:
 
 import argparse
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 TEST_MARKER = "#[cfg(test)]"
+MAX_TRACKED_BYTES = 100 * 1024
+
+# Corpora and compressed historical case archives are intentional inputs.
+LARGE_FILE_WHITELIST = {
+    "scripts/harness_tasks.jsonl",
+    "scripts/live_tasks.jsonl",
+    "docs/evidence/phase14-1000-2026-11-29/cases-trackA.jsonl.gz",
+    "docs/evidence/v21-regression-2026-11-29/cases.jsonl.gz",
+    "docs/evidence/v21-phase3-regression-2026-11-29/cases-trackA.jsonl.gz",
+}
+
+# Pre-policy report traces kept as historical baselines. New report dumps must
+# stay local or be attached to a release.
+REPORT_TRACE_WHITELIST = {
+    "reports/live-crlf-after/results.jsonl",
+    "reports/live-crlf-nodesc/results.jsonl",
+    "reports/live-multifile-100/results.jsonl",
+    "reports/live-rollback-baseline/results.jsonl",
+    "reports/live-rollback-feedback/results.jsonl",
+    "reports/tool-calls-2026-12-02.jsonl",
+}
 
 SANDBOX_RE = re.compile(
     r"\b(?:bwrap|bubblewrap|seccomp|openat2|setrlimit|RLIMIT_[A-Z0-9_]+|"
@@ -146,12 +168,46 @@ def check_repo(root: Path) -> list[str]:
     return violations
 
 
+def check_tracked_artifacts(root: Path) -> list[str]:
+    """Keep multi-megabyte dumps and fresh raw report traces out of Git.
+
+    ``git ls-files`` is the source of truth; a source tarball without ``.git``
+    skips this gate rather than failing on an unavailable VCS.
+    """
+    try:
+        listing = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    violations = []
+    for raw in listing.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", "surrogateescape")
+        path = root / rel
+        if not path.is_file():
+            continue
+        if path.stat().st_size > MAX_TRACKED_BYTES and rel not in LARGE_FILE_WHITELIST:
+            violations.append(
+                f"[repo-size] {rel}: over 100 KiB; keep raw data local or attach it to a release"
+            )
+        if rel.startswith("reports/") and rel.endswith((".jsonl", ".csv")) and rel not in REPORT_TRACE_WHITELIST:
+            violations.append(
+                f"[raw-trace] {rel}: raw report traces stay local; commit Markdown summaries and provenance"
+            )
+    return violations
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = ap.parse_args()
 
-    violations = check_repo(args.root.resolve())
+    root = args.root.resolve()
+    violations = check_repo(root) + check_tracked_artifacts(root)
     if violations:
         print("repo invariants failed:")
         for item in violations:

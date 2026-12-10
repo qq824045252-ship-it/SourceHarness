@@ -42,7 +42,7 @@
       "wall_ms_candidate": 1046018,
       "decision": "keep"
     },
-    "summary_sha256": "70115189e49bd3566991feea6b00948e9505ae55fa8d9e3511e58c530a203634"
+    "raw_summary": "local-only: tmp-ab-phase3/summary.json"
   },
   "phase4": {
     "handoff": {
@@ -62,8 +62,7 @@
     "repo_invariants": "pass",
     "script_unittests": "35 pass (6 skipped)",
     "scripted_corpus": {
-      "path": "docs/evidence/v2.7-regression-2026-12-10/corpus-results.json",
-      "sha256": "105584e4fd03e03d8736aa550112d52391fe50fe06ed6c46ac04211e37d24c86",
+      "raw_results": "local-only: tmp-v27-corpus/results.json (CI artifact)",
       "corpus": "scripts/harness_tasks.jsonl",
       "corpus_sha256": "5380cbef475628f0a22a6252e8fc726080c39a215b9c41f34efdd0123f1de9df",
       "passed": 1000,

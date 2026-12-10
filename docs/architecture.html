@@ -192,10 +192,10 @@
     <tr><td class="file">main.rs</td>
         <td>CLI 解析与分发：<code>agent</code> <code>chat</code> <code>serve</code> <code>history</code> <code>fork</code> <code>branch</code> <code>handoff</code> <code>orchestrate</code> <code>worker spawn|merge|rebase</code></td></tr>
     <tr><td class="file">lib.rs</td><td>库入口（供测试与 TUI 复用）</td></tr>
-    <tr><td class="file">tui/src/main.rs</td><td class="num">800+</td><td>单进程终端界面主循环：直接内嵌会话工作线程、键盘/鼠标交互与 Windows VT 输入</td></tr>
-    <tr><td class="file">tui/src/protocol.rs</td><td class="num">330+</td><td>内存 <code>mpsc</code> 通道桥接（<code>InProcessHandle</code>）与 <code>sh.event.v1</code> 事件解码</td></tr>
-    <tr><td class="file">tui/src/state.rs</td><td>界面状态机：时间线、工具卡片折叠、待处理事件归并</td></tr>
-    <tr><td class="file">tui/src/ui.rs</td><td>渲染（纯展示层，不含业务判断）</td></tr>
+    <tr><td class="file">tui/src/main.rs</td><td>单进程终端界面主循环：直接内嵌会话工作线程、键盘/鼠标交互与 Windows VT 输入</td></tr>
+    <tr><td class="file">tui/src/protocol.rs</td><td>内存 <code>mpsc</code> 通道桥接（<code>InProcessHandle</code>）与 <code>sh.event.v1</code> 事件解码</td></tr>
+    <tr><td class="file">tui/src/state/</td><td>界面状态机：时间线、工具卡片折叠、待处理事件归并</td></tr>
+    <tr><td class="file">tui/src/ui/</td><td>渲染（纯展示层，不含业务判断）</td></tr>
   </tbody>
 </table>
 
@@ -206,7 +206,7 @@
     <tr><td class="file">session/mod.rs</td>
         <td>核心状态机：<code>open</code> / <code>run</code> / <code>run_observed</code> / <code>continue_pending</code> /
             <code>inspect</code> / <code>fork_snapshot</code>；持有 <code>Options</code>、<code>Checkpoint</code>、inbox 与护栏</td></tr>
-    <tr><td class="file">session/handoff.rs</td>
+    <tr><td class="file">session/handoff/</td>
         <td>上下文交接：epoch 台账（completed / in_progress / remaining / decisions / dead_ends）、
             L0+L1 双层 seed 渲染、<code>ContextRotGc</code> 触发与截断（<code>MAX_SEED_BYTES = 64 KiB</code>）</td></tr>
     <tr><td class="file">session/merge.rs</td>
@@ -217,7 +217,7 @@
     <tr><td class="file">session/events_out.rs</td>
         <td>事件出口：stderr / stdout / file / 任意 writer 四种 sink + <code>JsonlObserver</code>；
             发出 <code>run_start</code>、<code>session_ready</code>、<code>inspect_result</code>、<code>worker_merge</code> 等</td></tr>
-    <tr><td class="file">session/serve.rs</td><td class="num">490+</td>
+    <tr><td class="file">session/serve.rs</td>
         <td>会话宿主：提供给 TUI 的进程内 <code>spawn_in_process</code> / <code>InProcessHandle</code>、磁盘 <code>events.jsonl</code> 对话与时间线恢复，以及面向外部 GUI 的 <code>serve --stdio</code> JSONL 管道</td></tr>
     <tr><td class="file">session/guard.rs</td>
         <td>循环护栏：<code>REPEATED_FAILURE</code>、<code>EDIT_ERROR_STREAK</code>、
@@ -226,6 +226,8 @@
         <td>时间线分叉：从 <code>seq=K</code> 复制字节相同前缀、可选工作区回卷、<code>--lesson</code> 注入、写 <code>branch.json</code></td></tr>
     <tr><td class="file">session/inbox.rs</td>
         <td>运行中消息收件箱（<code>inbox.jsonl</code>）：排队或 <code>:steer</code> 抢跑打断</td></tr>
+    <tr><td class="file">session/manage.rs</td>
+        <td>会话管理：list / show / switch / rename / pin / archive / delete / prune / export，以及 meta 同步</td></tr>
   </tbody>
 </table>
 
@@ -246,6 +248,10 @@
             validation_receipt / rollback_receipt）定位、<code>paths</code> 作用域、<code>dry_run</code> 差异预览</td></tr>
     <tr><td class="file">session/exec.rs</td>
         <td><code>exec</code> 工具包装：超时、stdin、head/tail 截断、<code>before_workspace_revision</code> 记录</td></tr>
+    <tr><td class="file">session/mini_shell/</td>
+        <td>Windows 上的内置 POSIX mini-shell：<code>parser</code> 负责分词/展开，<code>eval</code> 负责内建、管道与回退</td></tr>
+    <tr><td class="file">session/output.rs</td>
+        <td>命令输出分层：cargo/pytest 成功摘要、失败提炼、预览预算与 <code>result_ref</code> 折叠</td></tr>
   </tbody>
 </table>
 
@@ -272,6 +278,10 @@
     <tr><td class="file">transport/sse.rs</td>
         <td>SSE 流解析：<code>reasoning</code> / <code>function_call</code> / <code>function_call_output</code>
             的增量与回放；<code>SseObserver</code> 支持边收边显示</td></tr>
+    <tr><td class="file">skills.rs</td>
+        <td>Agent Skills 发现与加载：全局/工作区目录、SKILL.md 解析、目录摘要与指令注入</td></tr>
+    <tr><td class="file">mcp.rs</td>
+        <td>MCP 配置合并、stdio 子进程与 Streamable HTTP 客户端、工具定义注入</td></tr>
   </tbody>
 </table>
 
@@ -288,7 +298,7 @@
   <li><b>执行工具</b> — <code>tools.rs</code> 解析参数并执行；所有路径先过 <code>workspace</code> 围栏，所有超限输出过 <code>budget</code> 折叠；变更写前先做乐观修订校验（冲突返回 <code>REVISION_CONFLICT</code> 统一 diff）。</li>
   <li><b>落盘记账</b> — 每次调用产生一条 receipt 事件，改动内容以 blob 形式进 <code>blobs/</code>，形成可回滚的因果链。</li>
   <li><b>护栏检查</b> — <code>guard.rs</code> 扫描事件序列；命中重复失败 / 编辑连错 / 空转执行 / 验证震荡则暂停并给出结构化理由。</li>
-  <li><b>上下文交接判定</b> — <code>handoff.rs</code> 依据 token 利用率、epoch 工具输出字节、单次回滚量决定是否 <code>ContextRotGc</code>；软交接需间隔 ≥3 轮，硬交接立即执行。</li>
+  <li><b>上下文交接判定</b> — <code>handoff/</code> 依据 token 利用率、epoch 工具输出字节、单次回滚量决定是否 <code>ContextRotGc</code>；软交接需间隔 ≥3 轮，硬交接立即执行。</li>
   <li><b>收尾</b> — 发 <code>run_end</code>（状态 / 原因 / 墙钟时间 / 修订号），落盘后供 <code>history</code>、<code>fork</code>、<code>branch</code>、<code>rollback</code> 复用。</li>
 </ol>
 
@@ -332,7 +342,7 @@
 </div>
 
 <h2>6. 上下文交接（handoff）— 本项目最有分量的子系统</h2>
-<p><code>session/handoff.rs</code> 解决的问题是：<b>模型上下文窗口装不下长任务，但人工压缩会丢信息且不可复现</b>。</p>
+<p><code>session/handoff/</code> 解决的问题是：<b>模型上下文窗口装不下长任务，但人工压缩会丢信息且不可复现</b>。</p>
 <ul class="tight">
   <li><b>epoch 台账</b> — 每次交接产出一份结构化 JSON note：<code>completed</code> / <code>in_progress</code> / <code>remaining</code> / <code>decisions</code> / <code>dead_ends</code> / <code>supersedes</code> / <code>next_reads</code>，条数与单条长度均设上限（每类 30 条 / 单条 1200 字节），防跑飞。</li>
   <li><b>L0 / L1 分层 seed</b> — L0 是指令与台账；L1 是「工作集」：最多 4 个文件片段（每文件 ≤6 KiB、总量 ≤16 KiB）、最近一次失败的验证预览（≤6 KiB）、台账正文（≤6 KiB）。</li>
@@ -363,15 +373,15 @@
     <tr><td class="num">3</td><td>模型前缀 append-only</td><td><code>instructions</code>/<code>tools</code> 为常量，历史 <code>input</code> 项永不改写</td></tr>
     <tr><td class="num">4</td><td>对模型输入宽容，核心严格</td><td>工具参数不设 <code>deny_unknown_fields</code>，错误统一走 <code>rejected</code> 结构化返回</td></tr>
     <tr><td class="num">5</td><td>每个护栏都要有真实失败依据</td><td><code>guard.rs</code> 四类模式均对应 <code>docs/evidence/</code> 中的实测故障</td></tr>
-    <tr><td class="num">6</td><td>核心保持小：按职责拆分，避免单文件膨胀</td><td><code>handoff.rs</code> 与 <code>tools.rs</code> 是当前主要体量集中点，优先按「台账 / seed / GC」与「schema / 执行」拆分</td></tr>
+    <tr><td class="num">6</td><td>核心保持小：按职责拆分，避免单文件膨胀</td><td><code>manage.rs</code> 与 <code>serve.rs</code> 是剩余主要体量集中点，优先按「prune / export」与「进程内桥接 / stdio 协议」拆分</td></tr>
   </tbody>
 </table>
 
 <div class="note warn">
   <b>值得注意的张力：</b>规则 6 的「保持小」目标与多年累积的体量存在差距，
-  且大部分复杂度集中在 <code>handoff.rs</code> + <code>tools.rs</code> + <code>merge.rs</code>。
-  若要重新贴近目标，最自然的切分是把 handoff 的「台账模型 / seed 渲染 / GC 策略」拆成三个文件，
-  并把 <code>tools.rs</code> 的 schema 常量与执行逻辑分离。
+  且大部分复杂度集中在 <code>manage.rs</code> + <code>serve.rs</code> + <code>tools.rs</code>。
+  若要继续收缩，最自然的切分是把 <code>manage.rs</code> 的 prune/export 与
+  <code>serve.rs</code> 的进程内桥接/stdio 协议分开。
 </div>
 
 <h2>9. 验证与评测</h2>
