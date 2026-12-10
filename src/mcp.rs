@@ -759,7 +759,9 @@ for line in sys.stdin:
             McpServerConfig {
                 command: Some(python.to_owned()),
                 args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
-                timeout_secs: Some(10),
+                // Python startup plus the handshake can exceed 10s on a loaded
+                // Windows CI runner; keep the test's own deadline generous.
+                timeout_secs: Some(30),
                 ..Default::default()
             },
         );
