@@ -20,7 +20,8 @@
    这条恰好命中本版最推荐的用法（长构建 → 后台 job → 做别的事 → 回来轮询）。
    除受控复现外，本轮还撞上一条**非探针**的同形状 A/B（b12 在 +10 s 收走 → `ok`；b13 在 +347 s 才收 → 超时），
    以及 `job_nudge` 因同一张未收尸的表而催促模型去 poll 一个早已完成的 job（§三 P0-1 证据 2/5）。
-3. **空 heredoc 的 300 秒静默超时仍在**：12-11 那次 300 秒事故（`seq525`）本轮 5 次复现；
+3. **空 heredoc 的 300 秒静默超时仍在**：12-11 那次 300 秒事故（`seq525`）本轮复现 6 次
+   （5 次探针 + 1 次写稿时漏掉 heredoc 终止行的现场事故，同样烧满 300 s）；
    根因在 Python 3.14 + Windows NUL stdin（`isatty()` 为真 → `_pyrepl` 死循环刷 traceback），
    内核本身没做错，但**只有内核能把 300 秒变成 1 秒**（§三 P0-2）。
 4. 预检有 3 个精度缺口：一层 `sh -c` 即可绕过；`pytest --version | head` 被误伤；
@@ -130,6 +131,11 @@ job 只在 `job` 工具（poll/wait）里被 `finalize_job`，进程早已退出
 - 探针为省时间把超时压到 5–20 s（依次 10 / 10 / 5 / 20 / 10 s），回执 `elapsed` 依次
   10.15 / 10.17 / 5.20 / 20.17 / 10.21 s ——**每一次都精确撞在 cap 上**：它不"慢"，而是"无界"
   （给多少秒就烧多少秒），所以 12-11 的 300 s 只是同一个循环撞上了更大的 cap。
+- **第 6 次是现场事故，不是探针**：写这份报告时我把 `python - <<'PY' … || python -c "…"` 的终止行 `PY` 漏了
+  （seq1014），bash 只回一句 `warning: here-document at line 38 delimited by end-of-file (wanted \`PY')`，
+  随后静默烧满 **300.128 s** 才 `EXEC_TIMEOUT`，回执总共 105 字节。**一个漏行就能重放 12-11 的 300 s 事故**——
+  这正是“预检把 300 s 变成 1 s”的价值：`<<'X'` 在命令里找不到终止行是纯静态可判定的，
+  和“体为空”（同样静态）一起构成本条 P0 的最小预检面。
 - 根因**不在 mini_shell**：Windows 的 NUL 设备被 Python 3.14 判成 tty
   （实测 `python -c "print(sys.stdin.isatty())" < /dev/null` → `True`），空脚本让 `python -` 进入
   `_pyrepl`，控制台句柄不可用 → 无限 traceback 刷屏（4 MiB 上限打满）直到超时。真 shell 里同样复现。
@@ -216,7 +222,8 @@ job 只在 `job` 工具（poll/wait）里被 `finalize_job`，进程早已退出
 - `guard` 的进展豁免、job 争用的 `target/` 双向提示只有单测与源码核对，未做真实 A/B。
 - 空 heredoc 的根因在 Python 3.14 + Windows NUL stdin，未在 Linux/macOS 复现；若上游修了 `_pyrepl`，
   该 P0 的**触发概率**会下降，但"空 heredoc 该被预检"仍然成立。
-- 本轮共 8 次 `EXEC_TIMEOUT`，构成：5 次空 heredoc 探针（283/288/317/334/361，上限压到 5–20 s）、
+- 本轮共 9 次 `EXEC_TIMEOUT`，构成：6 次空/缺终止行 heredoc（283/288/317/334/361 探针，
+  上限压到 5–20 s；1014 为 300 s 现场事故）、
   3 次 P0-1（620 = 受控 `timeout 3s` + 睡 6s；500 = b2 在 +396 s 被判超时；772 = b13 在 +347 s 被判超时，
   与 b12 构成同形状 A/B）。**P0-1 在非受控条件下也已出现**，不只是探针产物；触发条件是"回看间隔 ≥ 超时"，
   自然会话里是否常见取决于模型节奏——12-11 已出现 104 s 的收尸延迟，只是没越过 300 s 阈值。
@@ -229,6 +236,7 @@ job 只在 `job` 工具（poll/wait）里被 `finalize_job`，进程早已退出
 - 本轮会话（含全部回执与 seq）：`.sourceharness/sessions/s-20261211-065943/events.jsonl`
   - seq174 / seq190：`EXEC_SUITE_PIPE`；seq181：`INVALID_ARGUMENT`；seq178：`pipeline_stage_failures` 回执；
   - seq283/288/317/334/361（`exec_receipt`）：空 heredoc 超时复现（上限压到 5–20 s，均撞 cap）；
+    seq1014：终止行整个缺失的 heredoc（`|| python -c` 形式）→ 300.128 s，**非探针**；
   - seq573/576（b12/b13 `job_started`）、588（b12 正常收尾）、767（`job_nudge` 误报 running）、
     772/773（b13 被改写为超时）：**P0-1 的同形状 A/B**；seq500/501：b2；seq620/621：受控复现；
   - seq457：`EXEC_IGNORED_DIRECTORY`；seq461：`/tmp` 分裂。
