@@ -7,6 +7,7 @@ use crate::transport::RunObserver;
 use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -214,6 +215,11 @@ struct Args {
 /// first errors or a dependency tree is legitimate, and they have no
 /// `test result:` aggregates to lose.
 fn is_suite_segment(segment: &str) -> bool {
+    // `pytest --version | head` prints one line and exits; there is no
+    // `test result:` aggregate to truncate.
+    if is_help_or_version_probe(segment) {
+        return false;
+    }
     match output::detect_tool_from_command(segment) {
         output::ToolFamily::Pytest => return true,
         output::ToolFamily::Cargo => {
@@ -242,6 +248,13 @@ fn is_suite_segment(segment: &str) -> bool {
     }
     let rest: Vec<&str> = tokens.collect();
     rest.windows(2).any(|w| w[0] == "-m" && w[1] == "unittest")
+}
+
+fn is_help_or_version_probe(segment: &str) -> bool {
+    segment
+        .split_ascii_whitespace()
+        .map(|token| token.trim_matches(['"', '\'']))
+        .any(|token| matches!(token, "--version" | "-V" | "--help" | "-h"))
 }
 
 /// The narrowest suite-truncation shape: a pipeline whose first segment runs
@@ -297,6 +310,138 @@ fn suite_pipe_reply(shape: &str) -> Value {
             "`{shape}` truncates the suite summary before exec can distill it: aggregate `test result:` lines are lost and the suite usually gets rerun in full. Remove the head/tail pipe — exec distills cargo/pytest/unittest summaries automatically and keeps the full log behind result_ref — or pass allow_suite_pipe=true if the truncation is intentional."
         ),
     })
+}
+
+/// A heredoc operator found on a command line: the delimiter the shell waits
+/// for, and whether the closing line may be indented with tabs (`<<-`).
+struct HeredocOperator {
+    delimiter: String,
+    strip_tabs: bool,
+}
+
+/// Static check for a heredoc whose closing delimiter line never appears.
+///
+/// The shell does not treat this as a syntax error: it warns once and hands
+/// the rest of the script to the heredoc body, so every command after the
+/// open ended up in the script text instead of running. Rejecting before the
+/// spawn keeps the script the model wrote and the script that runs identical.
+fn unterminated_heredoc(command: &str) -> Option<String> {
+    let mut pending: VecDeque<HeredocOperator> = VecDeque::new();
+    // A quoted string (or an escape) may span lines, so the scanner state
+    // survives the line loop; heredoc bodies are literal and are skipped whole.
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    for raw in command.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(operator) = pending.front() {
+            let candidate = if operator.strip_tabs { line.trim_start_matches('\t') } else { line };
+            if candidate == operator.delimiter {
+                pending.pop_front();
+            }
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut escaped = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if let Some(open) = quote {
+                if b == b'\\' && open == b'"' { escaped = true; }
+                else if b == open { quote = None; }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\\' => { escaped = true; i += 1; }
+                b'\'' | b'"' => { quote = Some(b); i += 1; }
+                // `((` / `$((` hold arithmetic, where `<<` is a shift.
+                b'(' => { depth += 1; i += 1; }
+                b')' => { depth = depth.saturating_sub(1); i += 1; }
+                b'#' if i == 0 || is_shell_boundary(bytes[i - 1]) => break,
+                b'<' if depth == 0 && bytes.get(i + 1) == Some(&b'<') => {
+                    // `<<<` is a here-string and `<<=` an arithmetic
+                    // assignment: neither waits for a delimiter line.
+                    if matches!(bytes.get(i + 2), Some(b'<') | Some(b'=')) { i += 3; continue; }
+                    match heredoc_operator(line, i) {
+                        Some((operator, next)) => { pending.push_back(operator); i = next; }
+                        None => i += 2,
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    pending.front().map(|operator| operator.delimiter.clone())
+}
+
+/// Parses `<<DELIM`, `<<-DELIM`, `<< 'DELIM'` and `<<\DELIM` at `start`,
+/// returning the operator and the index just past its delimiter.
+fn heredoc_operator(line: &str, start: usize) -> Option<(HeredocOperator, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = start + 2;
+    let strip_tabs = bytes.get(i) == Some(&b'-');
+    if strip_tabs { i += 1; }
+    while matches!(bytes.get(i), Some(b' ') | Some(b'\t')) { i += 1; }
+    let (delimiter, next) = match *bytes.get(i)? {
+        open @ (b'\'' | b'"') => {
+            let end = line[i + 1..].find(open as char)?;
+            (line[i + 1..i + 1 + end].to_owned(), i + end + 2)
+        }
+        b'\\' => {
+            let len = line[i + 1..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(line.len() - i - 1);
+            (line[i + 1..i + 1 + len].to_owned(), i + 1 + len)
+        }
+        _ => {
+            let len = line[i..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+                .unwrap_or(line.len() - i);
+            (line[i..i + len].to_owned(), i + len)
+        }
+    };
+    // A delimiter that starts with a digit or a dash is a shift expression
+    // (`x << 2`) far more often than a heredoc nobody writes.
+    let first = *delimiter.as_bytes().first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    Some((HeredocOperator { delimiter, strip_tabs }, next))
+}
+
+fn unterminated_heredoc_reply(delimiter: &str) -> Value {
+    json!({
+        "status": "error",
+        "code": "INVALID_ARGUMENT",
+        "reason": format!(
+            "Unterminated heredoc `<<{delimiter}` (no closing `{delimiter}` line). The shell would feed the rest of the script to the heredoc body instead of running it. Add the closing delimiter line, or pass the script through the `stdin` parameter."
+        ),
+    })
+}
+
+/// Rejections that must happen before a process exists: the ignored-directory
+/// scan guard, the suite-pipe guard, and the static heredoc check. Every exec
+/// entry point shares them, so a shape cannot pass one door and fail another.
+fn preflight_command(ctx: &WorkspaceContext, args: &Args) -> Option<Value> {
+    if !args.allow_large_scan {
+        if let Some(directory) = recursive_ignored_scan(ctx, args) {
+            return Some(excluded_directory_reply(&directory));
+        }
+    }
+    if !args.allow_suite_pipe {
+        if let Some(shape) = suite_pipe_truncation(args) {
+            return Some(suite_pipe_reply(&shape));
+        }
+    }
+    if let Some(delimiter) = args.command.as_deref().and_then(unterminated_heredoc) {
+        return Some(unterminated_heredoc_reply(&delimiter));
+    }
+    None
 }
 
 fn is_shell_boundary(b: u8) -> bool {
@@ -850,15 +995,8 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     if stdin_bytes > MAX_STDIN_BYTES {
         return Ok(rejected("INVALID_ARGUMENT", &format!("stdin is {stdin_bytes} bytes, above the {MAX_STDIN_BYTES}-byte limit.")));
     }
-    if !args.allow_large_scan {
-        if let Some(directory) = recursive_ignored_scan(ctx, &args) {
-            return Ok(excluded_directory_reply(&directory));
-        }
-    }
-    if !args.allow_suite_pipe {
-        if let Some(shape) = suite_pipe_truncation(&args) {
-            return Ok(suite_pipe_reply(&shape));
-        }
+    if let Some(rejection) = preflight_command(ctx, &args) {
+        return Ok(rejection);
     }
     let (launch_mode, tool_family, is_search_cmd) = match (&args.command, &args.argv) {
         (Some(cmd), None) => {
@@ -1100,15 +1238,8 @@ pub(super) struct ParallelExec {
 pub(super) fn prepare_parallel(ctx: &WorkspaceContext, args: &Value, limits: &RuntimeLimits) -> Result<Option<ParallelExec>, Value> {
     let args: Args = parse(args)?;
     if args.background { return Ok(None); }
-    if !args.allow_large_scan {
-        if let Some(directory) = recursive_ignored_scan(ctx, &args) {
-            return Err(excluded_directory_reply(&directory));
-        }
-    }
-    if !args.allow_suite_pipe {
-        if let Some(shape) = suite_pipe_truncation(&args) {
-            return Err(suite_pipe_reply(&shape));
-        }
+    if let Some(rejection) = preflight_command(ctx, &args) {
+        return Err(rejection);
     }
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let timeout_secs = args.timeout_seconds.unwrap_or(limits.exec_default_timeout_seconds.clamp(1, max_timeout));
@@ -1184,15 +1315,8 @@ pub(super) fn prepare_background(
     if stdin_bytes > MAX_STDIN_BYTES {
         return Err(rejected("INVALID_ARGUMENT", &format!("stdin is {stdin_bytes} bytes, above the {MAX_STDIN_BYTES}-byte limit.")));
     }
-    if !args.allow_large_scan {
-        if let Some(directory) = recursive_ignored_scan(ctx, &args) {
-            return Err(excluded_directory_reply(&directory));
-        }
-    }
-    if !args.allow_suite_pipe {
-        if let Some(shape) = suite_pipe_truncation(&args) {
-            return Err(suite_pipe_reply(&shape));
-        }
+    if let Some(rejection) = preflight_command(ctx, &args) {
+        return Err(rejection);
     }
     let (family, is_search, read_only, label) = match (&args.command, &args.argv) {
         (Some(cmd), None) => {
@@ -1519,6 +1643,11 @@ mod tests {
         assert!(suite_pipe_truncation(&cmd("python -m pytest tests | head -20")).is_some());
         assert!(suite_pipe_truncation(&cmd("python -m unittest discover | tail -5")).is_some());
         assert!(suite_pipe_truncation(&cmd("pytest -q | head.exe -20")).is_some());
+        // A version/help probe runs no suite, so head/tail loses no aggregate.
+        assert!(suite_pipe_truncation(&cmd("pytest --version | head")).is_none());
+        assert!(suite_pipe_truncation(&cmd("pytest -V | head -1")).is_none());
+        assert!(suite_pipe_truncation(&cmd("python -m pytest --version | head")).is_none());
+        assert!(suite_pipe_truncation(&cmd("pytest -q -h | tail -5")).is_none());
         // Non-test cargo subcommands have no `test result:` aggregates to lose:
         // reading the first errors or a dependency tree through head is legitimate.
         assert!(suite_pipe_truncation(&cmd("cargo tree | head -20")).is_none());
@@ -1554,6 +1683,81 @@ mod tests {
         let overridden = json!({"command": "cargo test 2>&1 | tail -40", "background": true, "allow_suite_pipe": true});
         let prepared = prepare_background(&ctx, &overridden, &limits).unwrap();
         assert_eq!(prepared.family, output::ToolFamily::Cargo);
+    }
+
+    #[test]
+    fn unterminated_heredoc_detection_is_narrow() {
+        // A missing terminator is what the shell silently swallows.
+        assert_eq!(unterminated_heredoc("python - <<'PY'\nprint(1)"), Some("PY".to_owned()));
+        assert_eq!(unterminated_heredoc("cat <<EOF"), Some("EOF".to_owned()));
+        assert_eq!(unterminated_heredoc("cat <<-EOF\n\tbody"), Some("EOF".to_owned()));
+        assert_eq!(unterminated_heredoc("cat <<\"DOC\"\nbody"), Some("DOC".to_owned()));
+        assert_eq!(unterminated_heredoc("cat <<\\EOF\nbody"), Some("EOF".to_owned()));
+        // `<<-` strips tabs, not spaces, exactly like the shell.
+        assert_eq!(unterminated_heredoc("cat <<-EOF\n\tbody\n  EOF"), Some("EOF".to_owned()));
+        assert_eq!(unterminated_heredoc("cat <<A <<B\nbody\nA"), Some("B".to_owned()));
+
+        // Terminated shapes run as written.
+        for closed in [
+            "python - <<'PY'\nprint(1)\nPY",
+            "python - <<'PY'\nprint(1)\nPY\necho done",
+            "cat <<-EOF\n\tbody\n\tEOF",
+            "cat <<\"DOC\"\nbody\nDOC",
+            "cat <<\\EOF\nbody\nEOF",
+            // Bodies are consumed in the order the operators appear.
+            "cat <<A <<B\nbodyA\nA\nbodyB\nB",
+            "cat <<EOF\r\ntext\r\nEOF\r\n",
+        ] {
+            assert_eq!(unterminated_heredoc(closed), None, "{closed:?}");
+        }
+
+        // `<<` that is not a heredoc operator stays allowed.
+        for other in [
+            "echo 'a << b'",
+            "echo \"a << b\"",
+            "echo $((1 << 2))",
+            "((x << 2))",
+            "echo $((y<<z8))",
+            "grep -n '<<' file",
+            "echo a <<< \"hello\"",
+            "# cat <<EOF",
+            "echo done # cat <<EOF",
+            "cat file | sed 's/<<//'",
+        ] {
+            assert_eq!(unterminated_heredoc(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn every_exec_entry_point_rejects_an_unterminated_heredoc_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
+        let limits = RuntimeLimits::default();
+        let command = "python - <<'PY'\nprint(1)";
+
+        let parallel = match prepare_parallel(&ctx, &json!({"command": command}), &limits) {
+            Err(value) => value,
+            Ok(_) => panic!("the parallel entry point must reject an unterminated heredoc"),
+        };
+        assert_eq!(parallel["code"], "INVALID_ARGUMENT", "{parallel}");
+
+        let background = prepare_background(
+            &ctx, &json!({"command": command, "background": true}), &limits,
+        ).unwrap_err();
+        assert_eq!(background["code"], "INVALID_ARGUMENT", "{background}");
+        assert!(background["reason"].as_str().unwrap().contains("Unterminated heredoc"), "{background}");
+
+        let mut journal = Journal::open(&dir.path().join(".sourceharness/sessions/probe")).unwrap();
+        let receipt = run(
+            &ctx, &mut journal, 1, "1.1.1", &json!({"command": command}),
+            &mut crate::transport::NoopRunObserver, None, &limits,
+        ).unwrap();
+        assert_eq!(receipt["code"], "INVALID_ARGUMENT", "{receipt}");
+        assert!(receipt["reason"].as_str().unwrap().contains("no closing `PY` line"), "{receipt}");
+        assert!(
+            !journal.events.iter().any(|event| event.kind == "exec_intent"),
+            "a rejection must not record an exec intent or snapshot"
+        );
     }
 
     #[test]
