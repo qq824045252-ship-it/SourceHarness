@@ -19,9 +19,30 @@ pub(super) const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("NO_COLOR", "1"),
     ("PYTHONUTF8", "1"),
     ("PYTHONIOENCODING", "utf-8"),
+    // A redirected stdin can still look interactive to Python 3.14 on Windows
+    // (see `empty_stdin`); the basic REPL never waits for a terminator.
+    ("PYTHON_BASIC_REPL", "1"),
     ("MSYS_NO_PATHCONV", "1"),
     ("MSYS2_ARG_CONV_EXCL", "*"),
 ];
+
+/// An empty stdin that a child can read to EOF and that is not a terminal.
+///
+/// `Stdio::null()` opens the Windows `NUL` device, whose file type is
+/// `FILE_TYPE_CHAR`: `isatty(0)` then reports true, so Python 3.14 starts its
+/// new `_pyrepl` REPL and waits for input until the exec timeout (the 300 s
+/// empty-heredoc burns). A zero-length disk file reads as EOF and is not a
+/// tty; Unix `/dev/null` already is that.
+pub(super) fn empty_stdin() -> io::Result<Stdio> {
+    #[cfg(windows)]
+    {
+        Ok(Stdio::from(tempfile::tempfile()?))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Stdio::null())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Launch<'a> {
@@ -289,7 +310,7 @@ pub(super) fn run(spec: &mut RunSpec<'_>) -> Result<RunOutcome, String> {
             input_file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
             Stdio::from(input_file)
         }
-        None => Stdio::null(),
+        None => empty_stdin().map_err(|e| e.to_string())?,
     };
 
     let (mut cmd, backend) = match launch {
@@ -451,7 +472,7 @@ pub(super) fn start(spec: &mut RunSpec<'_>) -> Result<BackgroundJob, String> {
             input_file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
             Stdio::from(input_file)
         }
-        None => Stdio::null(),
+        None => empty_stdin().map_err(|e| e.to_string())?,
     };
     let stdout_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let stderr_tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
@@ -528,7 +549,7 @@ fn git_bash_command(bash: &Path, command: &str) -> Command {
 }
 
 #[cfg(windows)]
-fn find_git_bash() -> Option<PathBuf> {
+pub(super) fn find_git_bash() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("SOURCE_HARNESS_SHELL") {
         let p = PathBuf::from(explicit);
         if !p.as_os_str().is_empty() && p.is_file() {
@@ -1273,5 +1294,40 @@ mod tests {
         };
         assert_eq!(outcome.exit_code, Some(0));
         assert!(saw_stderr, "preview should follow newly written stderr instead of sticking on stdout");
+    }
+
+    /// Windows `NUL` is a character device, so a child that only checks
+    /// `isatty(0)` believes it owns a terminal: Python 3.14 then starts its new
+    /// `_pyrepl` REPL and blocks until the exec timeout. Both probes below ran
+    /// for 300 s before `empty_stdin` handed the child a disk file.
+    #[test]
+    #[cfg(windows)]
+    fn windows_children_see_an_empty_stdin_instead_of_the_nul_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        fn spec<'a>(cwd: &'a Path, args: &'a [String], timeout: Duration) -> RunSpec<'a> {
+            RunSpec {
+                launch: Launch::Direct { program: Path::new("python"), args },
+                cwd,
+                timeout,
+                poll_interval: Duration::from_millis(20),
+                stdin: None,
+                stream_limit: 64 * 1024,
+                env_overrides: &[],
+                cancel: None,
+                on_progress: None,
+            }
+        }
+
+        let isatty_args = ["-B".to_owned(), "-c".to_owned(), "import sys; print(sys.stdin.isatty())".to_owned()];
+        let isatty = run(&mut spec(dir.path(), &isatty_args, Duration::from_secs(10))).unwrap();
+        assert!(!isatty.timed_out, "the isatty probe must not wait for input");
+        assert_eq!(String::from_utf8_lossy(&isatty.stdout).trim(), "False");
+
+        // `python -` reads the script from stdin; with no script it must reach
+        // EOF immediately rather than enter the REPL.
+        let repl_args = ["-B".to_owned(), "-".to_owned()];
+        let repl = run(&mut spec(dir.path(), &repl_args, Duration::from_secs(10))).unwrap();
+        assert!(!repl.timed_out, "`python -` blocked instead of reading EOF: {:?}", String::from_utf8_lossy(&repl.stderr));
+        assert_eq!(repl.exit_code, Some(0));
     }
 }

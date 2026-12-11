@@ -3,8 +3,8 @@ use super::parser::{
     parse_script, remove_env, set_env, Cond, Redir, Script, SimpleCmd, Word,
 };
 use super::super::runner::{
-    read_stream, resolve_program_in_env, wait_all_with_progress, ChildGuard, ProgressCallback,
-    RunOutcome, RunSpec, StageFailure, WaitOutcome,
+    empty_stdin, read_stream, resolve_program_in_env, wait_all_with_progress, ChildGuard,
+    ProgressCallback, RunOutcome, RunSpec, StageFailure, WaitOutcome,
 };
 use super::{ExecAttempt, Fallback};
 use std::collections::BTreeMap;
@@ -546,7 +546,10 @@ fn run_pipeline(
             cmd.env(k, v);
         }
 
-        let mut stdin_stdio = prev_stdin.take().unwrap_or_else(Stdio::null);
+        let mut stdin_stdio = match prev_stdin.take() {
+            Some(stdio) => stdio,
+            None => empty_stdin().map_err(|e| e.to_string())?,
+        };
         let mut stderr_dest: Option<OutputDest> = Some(OutputDest::File(
             stderr_file.try_clone().map_err(|e| e.to_string())?,
         ));
@@ -555,11 +558,18 @@ fn run_pipeline(
             let opened = match r {
                 Redir::Stdin(w) => {
                     let target = w.expand(&stage_env);
-                    open_redir_file(cwd, &target, true, false)
-                        .map(|f| {
-                            stdin_stdio = f.map_or_else(Stdio::null, Stdio::from);
-                        })
-                        .map_err(|e| (target, e))
+                    match open_redir_file(cwd, &target, true, false) {
+                        Ok(Some(file)) => {
+                            stdin_stdio = Stdio::from(file);
+                            Ok(())
+                        }
+                        // `</dev/null` and `</NUL` are not a character device
+                        // for the child: see `runner::empty_stdin`.
+                        Ok(None) => empty_stdin()
+                            .map(|stdio| { stdin_stdio = stdio; })
+                            .map_err(|e| (target, e)),
+                        Err(e) => Err((target, e)),
+                    }
                 }
                 Redir::StdoutTrunc(w) => {
                     let target = w.expand(&stage_env);

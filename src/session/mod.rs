@@ -87,6 +87,62 @@ struct JobEntry {
     is_search: bool,
     family: output::ToolFamily,
     run: usize,
+    /// Terminal outcome already observed by `list`, `kill`, or the job nudge
+    /// but not yet delivered to the model. Collecting twice re-reads the
+    /// capture streams and re-terminates the tree, so the first observation is
+    /// kept here until a poll/wait/kill hands it out.
+    finished: Option<runner::RunOutcome>,
+}
+
+impl JobEntry {
+    /// Caches the terminal outcome so every observer (`list`, the job nudge,
+    /// `kill`) agrees on it. Returns whether the process has exited; a job
+    /// that is still running is left untouched.
+    fn poll_if_needed(&mut self) -> Result<bool, String> {
+        if self.finished.is_none() {
+            if let Some(outcome) = self.job.poll()? {
+                self.finished = Some(outcome);
+            }
+        }
+        Ok(self.finished.is_some())
+    }
+
+    /// The terminal outcome, from the cache or from a fresh poll.
+    fn take_outcome(&mut self) -> Result<Option<runner::RunOutcome>, String> {
+        if self.finished.is_some() {
+            return Ok(self.finished.take());
+        }
+        self.job.poll()
+    }
+
+    /// Finishes a job the model asked to kill. An already-exited process keeps
+    /// its real exit code instead of being rewritten as a cancellation.
+    fn finish_or_kill(&mut self) -> Result<runner::RunOutcome, String> {
+        match self.take_outcome()? {
+            Some(outcome) => Ok(outcome),
+            None => self.job.kill_and_collect(),
+        }
+    }
+}
+
+/// Model-visible prompt for background jobs whose result has not been read
+/// yet. A job that already exited must not be described as running: the model
+/// then waits for a result that is already available and the run stalls.
+fn job_nudge_text(running: &[String], finished: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !running.is_empty() {
+        parts.push(format!(
+            "Background jobs are still running: {}. Poll them with job(action=\"poll\", id=\"<id>\") and include their results, or kill them with job(action=\"kill\"). Do not answer as if they finished.",
+            running.join(", ")
+        ));
+    }
+    if !finished.is_empty() {
+        parts.push(format!(
+            "Background jobs finished (results not yet read): {}. Read each result once with job(action=\"poll\", id=\"<id>\") before answering.",
+            finished.join(", ")
+        ));
+    }
+    parts.join(" ")
 }
 
 #[derive(Default)]
@@ -478,10 +534,9 @@ impl Session {
             cp.pending = calls;
             cp.attached_steering.clear();
             if !self.jobs.is_empty() && cp.pending.is_empty() {
-                let ids = self.jobs.keys().cloned().collect::<Vec<_>>().join(", ");
-                let text = format!(
-                    "Background jobs are still running: {ids}. Poll them with job(action=\"poll\", id=\"<id>\") and include their results, or kill them with job(action=\"kill\"). Do not answer as if they finished."
-                );
+                let (running, finished) = self.job_state_lists()?;
+                let ids = running.iter().chain(finished.iter()).cloned().collect::<Vec<_>>().join(", ");
+                let text = job_nudge_text(&running, &finished);
                 self.journal.append(run, "job_nudge", json!({"round":cp.round,"jobs":ids,"text":text}))?;
                 cp.input.push(json!({"role": "user", "content": text}));
             }
@@ -1025,9 +1080,15 @@ impl Session {
             Ok(job) => job,
             Err(value) => return Ok(value),
         };
-        let running: Vec<(String, output::ToolFamily)> = self.jobs.values()
-            .map(|entry| (entry.label.clone(), entry.family))
-            .collect();
+        // Only a process that is still running can contend for `target/`: a
+        // cargo job that exited but was never polled must not keep the hint
+        // alive for the next job.
+        let mut running: Vec<(String, output::ToolFamily)> = Vec::new();
+        for entry in self.jobs.values_mut() {
+            if !entry.poll_if_needed()? {
+                running.push((entry.label.clone(), entry.family));
+            }
+        }
         let hints = prepared.start_hints(&running);
         let exec::PreparedBackground { timeout, label, read_only, is_search, family, .. } = prepared;
         self.next_job += 1;
@@ -1035,6 +1096,7 @@ impl Session {
         self.jobs.insert(id.clone(), JobEntry {
             id: id.clone(), operation: operation.to_owned(), label: label.clone(), job,
             timeout_secs: timeout, before_workspace_revision, read_only, is_search, family, run,
+            finished: None,
         });
         self.journal.append(run, "job_started", json!({
             "job_id": id, "operation": operation, "label": label,
@@ -1061,20 +1123,23 @@ impl Session {
         }
         if action == "list" {
             if self.jobs.is_empty() { return Ok(json!({"status":"ok","content":"No background jobs are running."})); }
-            let lines: Vec<String> = self.jobs.values().map(|entry| {
-                format!("- {}: {} ({} ms, timeout {}s)", entry.id, entry.label, entry.job.elapsed_ms(), entry.timeout_secs)
-            }).collect();
-            return Ok(json!({"status":"ok","content":format!("Running jobs:\n{}", lines.join("\n"))}));
+            let mut lines = Vec::with_capacity(self.jobs.len());
+            for entry in self.jobs.values_mut() {
+                let (id, label, timeout) = (entry.id.clone(), entry.label.clone(), entry.timeout_secs);
+                if entry.poll_if_needed()? {
+                    lines.push(format!("- {id}: {label} (finished, uncollected — call job(action=\"poll\", id=\"{id}\") to read the receipt)"));
+                } else {
+                    lines.push(format!("- {id}: {label} ({} ms of {timeout}s)", entry.job.elapsed_ms()));
+                }
+            }
+            return Ok(json!({"status":"ok","content":format!("Background jobs:\n{}", lines.join("\n"))}));
         }
         let Some(id) = args["id"].as_str().filter(|id| !id.is_empty()) else {
             return Ok(json!({"status":"error","code":"INVALID_ARGUMENT","reason":"Supply the job id from background exec."}));
         };
         if action == "kill" {
             let outcome = match self.jobs.get_mut(id) {
-                Some(entry) => match entry.job.poll()? {
-                    Some(outcome) => outcome,
-                    None => entry.job.kill_and_collect()?,
-                },
+                Some(entry) => entry.finish_or_kill()?,
                 None => return Ok(self.lost_job(run, id)),
             };
             return self.finalize_job(run, id, outcome);
@@ -1084,7 +1149,7 @@ impl Session {
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 let outcome = match self.jobs.get_mut(id) {
-                    Some(entry) => entry.job.kill_and_collect()?,
+                    Some(entry) => entry.finish_or_kill()?,
                     None => return Ok(self.lost_job(run, id)),
                 };
                 return self.finalize_job(run, id, outcome);
@@ -1093,23 +1158,30 @@ impl Session {
             let mut running = None;
             {
                 let Some(entry) = self.jobs.get_mut(id) else { return Ok(self.lost_job(run, id)); };
-                if entry.job.elapsed_ms() / 1000 >= entry.timeout_secs as u128 {
-                    finished = Some(entry.job.timeout_and_collect()?);
-                } else {
-                    match entry.job.poll()? {
-                        Some(outcome) => finished = Some(outcome),
-                        None => {
-                            let preview = entry.job.preview();
-                            running = Some(json!({
-                                "status": "ok", "code": "JOB_RUNNING", "job_id": id,
-                                "elapsed_ms": entry.job.elapsed_ms(), "timeout_seconds": entry.timeout_secs,
-                                "content": format!(
-                                    "Job {id} is still running ({} ms of {}s). Latest output: {}",
-                                    entry.job.elapsed_ms(), entry.timeout_secs,
-                                    if preview.is_empty() { "(none yet)" } else { preview.as_str() }
-                                ),
-                            }));
-                        }
+                // Collect first, then judge the deadline: a job that exited on
+                // its own is a normal result even if it was only polled after
+                // its timeout, and terminating it would rewrite a real exit
+                // code as EXEC_TIMEOUT.
+                let outcome = match entry.take_outcome()? {
+                    Some(outcome) => Some(outcome),
+                    None if entry.job.elapsed_ms() / 1000 >= entry.timeout_secs as u128 => {
+                        Some(entry.job.timeout_and_collect()?)
+                    }
+                    None => None,
+                };
+                match outcome {
+                    Some(outcome) => finished = Some(outcome),
+                    None => {
+                        let preview = entry.job.preview();
+                        running = Some(json!({
+                            "status": "ok", "code": "JOB_RUNNING", "job_id": id,
+                            "elapsed_ms": entry.job.elapsed_ms(), "timeout_seconds": entry.timeout_secs,
+                            "content": format!(
+                                "Job {id} is still running ({} ms of {}s). Latest output: {}",
+                                entry.job.elapsed_ms(), entry.timeout_secs,
+                                if preview.is_empty() { "(none yet)" } else { preview.as_str() }
+                            ),
+                        }));
                     }
                 }
             }
@@ -1120,6 +1192,22 @@ impl Session {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Splits unread jobs into running and finished-but-uncollected, so the
+    /// nudge and the `start` contention hint describe the real state.
+    fn job_state_lists(&mut self) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut running = Vec::new();
+        let mut finished = Vec::new();
+        for entry in self.jobs.values_mut() {
+            let id = entry.id.clone();
+            if entry.poll_if_needed()? {
+                finished.push(id);
+            } else {
+                running.push(id);
+            }
+        }
+        Ok((running, finished))
     }
 
     fn finalize_job(&mut self, run: usize, id: &str, outcome: runner::RunOutcome) -> Result<Value, String> {
@@ -1195,7 +1283,7 @@ impl Session {
 
     fn kill_all_jobs(&mut self) {
         for (_, mut entry) in self.jobs.drain() {
-            let _ = entry.job.kill_and_collect();
+            let _ = entry.finish_or_kill();
         }
     }
 

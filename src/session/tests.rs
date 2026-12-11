@@ -1081,6 +1081,136 @@ fn finished_background_job_is_idempotent_and_survives_reopen() {
 }
 
 #[test]
+fn a_job_that_finished_before_its_timeout_is_not_reported_as_timed_out() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let started = session.start_background(1, "1.1.1", &json!({
+        "command": "echo lazy-collect", "background": true, "timeout_seconds": 1
+    })).unwrap();
+    let id = started["job_id"].as_str().unwrap().to_owned();
+
+    // The 12-11 runs polled only after the deadline; the job had already
+    // exited, yet the receipt said EXEC_TIMEOUT with no exit code.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let receipt = session.handle_job(1, &json!({"action": "poll", "id": id})).unwrap();
+    assert_eq!(receipt["status"], "ok", "{receipt}");
+    assert_eq!(receipt["exit_code"], 0, "{receipt}");
+    assert_eq!(receipt["timed_out"], false, "{receipt}");
+    assert!(receipt["preview"].as_str().unwrap().contains("lazy-collect"), "{receipt}");
+    assert!(session.jobs.is_empty(), "a collected job must leave the map");
+}
+
+#[test]
+fn list_reports_a_finished_job_as_uncollected_and_the_first_poll_still_pays_out() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let started = session.start_background(1, "1.1.1", &json!({
+        "command": "echo list-uncollected", "background": true, "timeout_seconds": 1
+    })).unwrap();
+    let id = started["job_id"].as_str().unwrap().to_owned();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let listed = session.handle_job(1, &json!({"action": "list"})).unwrap();
+    let content = listed["content"].as_str().unwrap();
+    assert!(content.contains("finished, uncollected"), "{content}");
+    assert!(!content.contains("still running"), "{content}");
+
+    // `list` observed the exit; the receipt is still owed to the model exactly
+    // once (`JOB_ALREADY_FINISHED` is only for jobs collected earlier).
+    let receipt = session.handle_job(1, &json!({"action": "poll", "id": id})).unwrap();
+    assert_ne!(receipt["code"], "JOB_ALREADY_FINISHED", "{receipt}");
+    assert_eq!(receipt["status"], "ok", "{receipt}");
+    assert_eq!(receipt["exit_code"], 0, "{receipt}");
+    assert!(receipt["preview"].as_str().unwrap().contains("list-uncollected"), "{receipt}");
+    let again = session.handle_job(1, &json!({"action": "poll", "id": id})).unwrap();
+    assert_eq!(again["code"], "JOB_ALREADY_FINISHED", "{again}");
+}
+
+#[test]
+fn kill_after_a_normal_exit_keeps_the_real_exit_code() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let started = session.start_background(1, "1.1.1", &json!({
+        "command": "echo kill-without-cancel", "background": true
+    })).unwrap();
+    let id = started["job_id"].as_str().unwrap().to_owned();
+    // Observe the exit without delivering it: kill must not overwrite a real
+    // exit code with EXEC_CANCELLED.
+    for _ in 0..200 {
+        if session.jobs.get_mut(&id).unwrap().poll_if_needed().unwrap() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let receipt = session.handle_job(1, &json!({"action": "kill", "id": id})).unwrap();
+    assert_eq!(receipt["exit_code"], 0, "{receipt}");
+    assert!(receipt["code"].is_null(), "{receipt}");
+    assert!(receipt["preview"].as_str().unwrap().contains("kill-without-cancel"), "{receipt}");
+}
+
+#[test]
+fn job_nudge_separates_running_jobs_from_finished_ones() {
+    let only_finished = super::job_nudge_text(&[], &["b2".to_owned()]);
+    assert!(!only_finished.contains("still running"), "{only_finished}");
+    assert!(only_finished.contains("finished (results not yet read): b2"), "{only_finished}");
+    assert!(only_finished.contains("job(action=\"poll\""), "{only_finished}");
+
+    let both = super::job_nudge_text(&["b1".to_owned()], &["b2".to_owned()]);
+    assert!(both.contains("still running: b1"), "{both}");
+    assert!(both.contains("finished (results not yet read): b2"), "{both}");
+}
+
+#[test]
+fn job_state_lists_classifies_unread_jobs_by_real_process_state() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let started = session.start_background(1, "1.1.1", &json!({
+        "command": "echo state-lists", "background": true
+    })).unwrap();
+    let id = started["job_id"].as_str().unwrap().to_owned();
+    let mut finished = Vec::new();
+    for _ in 0..200 {
+        let (running, done) = session.job_state_lists().unwrap();
+        assert!(running.is_empty() || running == vec![id.clone()], "{running:?}");
+        if !done.is_empty() {
+            finished = done;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(finished, vec![id], "a finished unread job belongs to the finished list");
+}
+
+/// Windows `NUL` is a character device, so `isatty(0)` reports true and Python
+/// 3.14's `_pyrepl` waits for input until the timeout. The three shapes that
+/// burned 300 s in the 12-11 runs must all come back promptly.
+#[cfg(windows)]
+#[test]
+fn empty_stdin_shapes_finish_instead_of_blocking_python() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/probe")).unwrap();
+    let limits = crate::config::RuntimeLimits::default();
+    let mut shapes = vec![
+        "python -B -c \"import sys; assert not sys.stdin.isatty()\"".to_owned(),
+        "python -B - < /dev/null".to_owned(),
+    ];
+    // An empty heredoc is executed by Git Bash; without it the shape never
+    // reaches Python and the probe would test the shell instead.
+    let has_bash = super::runner::find_git_bash().is_some();
+    if has_bash {
+        shapes.push("python -B - <<'PY'\nPY".to_owned());
+    }
+    for (index, command) in shapes.iter().enumerate() {
+        let receipt = super::exec::run(
+            &ctx, &mut journal, 1, &format!("1.1.{}", index + 1),
+            &json!({"command": command, "timeout_seconds": 10}),
+            &mut crate::transport::NoopRunObserver, None, &limits,
+        ).unwrap();
+        assert_eq!(receipt["timed_out"], false, "{command}: {receipt}");
+        assert_eq!(receipt["exit_code"], 0, "{command}: {receipt}");
+    }
+}
+
+#[test]
 fn rollback_succeeds_after_read_only_exec_receipt() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("a.txt"), "before\n").unwrap();
