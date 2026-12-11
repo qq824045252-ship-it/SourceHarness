@@ -1,6 +1,6 @@
 # Journal Schema（`events.jsonl` 正式契约）
 
-版本基准：`source_harness 2.7.3`。本文是模型与外部工具解析会话日志的契约文档；
+版本基准：`source_harness 2.8.0`。本文是模型与外部工具解析会话日志的契约文档；
 实现出处用「符号 + 文件」标注，不引用行号。权威实现：`src/session/journal.rs`
 （`Event` / `Journal::append` / `Journal::artifact` / `put_blob`）。
 

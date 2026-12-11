@@ -1,5 +1,56 @@
 # Changelog
 
+## v2.8.0 — 2026-12-11
+
+### Contract changes
+
+- `exec` rejects `cargo test`/`nextest`, `pytest`, and `python -m unittest`
+  piped into `tail`/`head` with `EXEC_SUITE_PIPE` unless `allow_suite_pipe=true`.
+  This changes what a previously accepted `cargo test 2>&1 | tail -40` does,
+  so it is stated here — it shipped in 2.7.3 and was buried under "Added".
+- `exec` receipts can carry `pipeline_stage_failures`: the non-final pipeline
+  stages that failed while the final exit code was 0 (2.7.3).
+- An unterminated heredoc (a `<<EOF` with no closing `EOF` line) is now a
+  pre-spawn `INVALID_ARGUMENT` that names the missing delimiter line. The
+  shell used to warn once and feed the rest of the script to the body, so the
+  commands after it silently never ran.
+
+### Fixed
+
+- A background job that exited on its own is collected before the deadline is
+  judged. `job poll`/`wait` checked `elapsed >= timeout_secs` first and called
+  `timeout_and_collect()`, so a job polled after its deadline reported
+  `EXEC_TIMEOUT` with `exit_code: null` even though it had finished long
+  before. `list` now collects too and says "finished, uncollected" instead of
+  reporting a running job, the job nudge no longer claims a finished job is
+  still running, `kill` keeps a real exit code instead of rewriting it as
+  `EXEC_CANCELLED`, and the `target/` contention hint only counts jobs whose
+  process is still alive.
+- Windows empty stdin is a zero-length disk file instead of `NUL`. `NUL`'s
+  file type is `FILE_TYPE_CHAR`, so `isatty(0)` reported true, Python 3.14
+  started its new `_pyrepl` REPL and looped until the exec timeout — the 300 s
+  burns behind `python -`, `< /dev/null`, and an empty heredoc. The
+  `PYTHON_BASIC_REPL=1` fallback covers the `/dev/null` that Git Bash
+  manufactures for an empty heredoc, which no parent-supplied handle can reach.
+- `pytest --version` / `-V` / `--help` / `-h` piped into `head`/`tail` is no
+  longer rejected as a truncated suite: a version probe has no summary to lose.
+- `read(path="r1023")` now points at `read(result_ref="r1023")` instead of
+  "use write", which created a file named after a receipt that was already
+  stored.
+
+### Changed
+
+- The tool list offers `read` before `exec` (inspection is the first step of
+  most tasks). Schemas and behaviour are unchanged; only the order differs.
+
+### Tests
+
+- New regressions: late-poll collection (`exit 0`, not `EXEC_TIMEOUT`) plus
+  `list`/nudge/kill classification, Windows `isatty` and `python -` probes
+  through the real runner, the three empty-stdin shapes end to end, 20 narrow
+  heredoc shapes (terminator/`<<-` tabs/here-string/arithmetic/quotes/
+  comments), and the receipt-shaped `read` hint.
+
 ## v2.7.3 — 2026-12-11
 
 ### Fixed

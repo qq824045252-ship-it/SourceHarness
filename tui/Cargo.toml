@@ -1,6 +1,6 @@
 [package]
 name = "source_harness-tui"
-version = "2.7.3"
+version = "2.8.0"
 edition = "2021"
 description = "Decoupled pure-synchronous Rust TUI frontend for SourceHarness"
 license = "MIT"
