@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+from eval_exe import stage_exe
 from session_eval_cases import (
     BASE_A, BASE_B, BASELINE_PROMPT, HOLDOUT, Case, Policy, build_case, grade, policy_case, sha,
 )
@@ -541,8 +542,9 @@ def main():
     if args.repeats < 1 or args.workers < 1:
         parser.error("repeats and workers must be positive")
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
+    args.exe = stage_exe(args.exe)
     if args.initial_exe is not None:
-        args.initial_exe = args.initial_exe.resolve()
+        args.initial_exe = stage_exe(args.initial_exe.resolve())
     args.out.mkdir(parents=True)
     if args.profile == "context":
         return run_context(args)

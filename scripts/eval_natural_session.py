@@ -13,6 +13,7 @@ import signal
 import sys
 
 from check_natural_session import grade_workspace
+from eval_exe import stage_exe
 from eval_repair_loop import call_results, contains_value
 from eval_session import Trial, execute, read_events, request_cache, request_cost
 from natural_session_cases import CASES, SAMPLE_REPORT, WARMUP, apply_external_changes, protected_paths, seed
@@ -360,6 +361,7 @@ def main():
         if not token.startswith("oc_sk_"):
             parser.error("Expected an OpenCode Go test credential")
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
+    args.exe = stage_exe(args.exe)
     previous = None
     if args.resume_output:
         if args.tool_profile != "compact" or args.repeats != 1:

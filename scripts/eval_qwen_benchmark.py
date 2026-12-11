@@ -24,6 +24,7 @@ from urllib import error, parse, request
 import uuid
 
 from check_qwen_benchmark import digests, tree, workspace_check, write
+from eval_exe import stage_exe
 from eval_natural_session import interrupt_evidence, reported_validation, resumable_transport_failure
 from eval_session import read_events, request_cache, request_cost
 from qwen_benchmark_cases import corpus, encode, manifest
@@ -442,6 +443,7 @@ def benchmark(args, parser):
     if args.exe is None or args.workers < 1 or not 1 <= args.limit <= 1000 or args.phase_timeout < 1:
         parser.error("Supply --exe and positive benchmark limits")
     args.exe = args.exe.resolve(strict=True)
+    args.exe = stage_exe(args.exe)
     args.base_url = args.base_url.rstrip("/")
     url = parse.urlsplit(args.base_url)
     loopback = url.hostname in ("127.0.0.1", "localhost", "::1")

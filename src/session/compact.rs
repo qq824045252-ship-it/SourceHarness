@@ -31,6 +31,10 @@ pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: macOS."
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: Linux.");
 const MAX_READ_PATHS: usize = 32;
+/// Single source of truth for the `job wait` cap: the model-visible schema
+/// and the session's clamp must agree (the 12-09 archive showed a stale
+/// hard-coded limit text drifting from the kernel).
+pub(super) const JOB_WAIT_MAX_SECONDS: u64 = 300;
 
 pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value> {
     let text = json!({"type":"string"});
@@ -38,13 +42,14 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
     let byte = json!({"type":"integer","minimum":0});
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
-    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of using heredocs (cat << EOF) or writing temporary scripts under /tmp or the workspace. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Do not pipe cargo/pytest through head/tail: exec distills their suite summaries automatically.";
+    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of using heredocs (cat << EOF) or writing temporary scripts under /tmp or the workspace. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Piping cargo/pytest/unittest through head/tail is rejected (allow_suite_pipe=true overrides): exec distills suite summaries automatically, and the pipe would truncate the aggregate lines. A receipt's pipeline_stage_failures lists stages whose failure was masked by a later exit 0.";
     let mut definitions = vec![
         definition("exec", exec_desc,
             json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
                 "argv":{"type":"array","items":text,"minItems":1},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
                 "allow_large_scan":{"type":"boolean"},
+                "allow_suite_pipe":{"type":"boolean"},
                 "background":{"type":"boolean"},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
         definition("read", "Read numbered text from a live file (a workspace path or an absolute external path; non-UTF-8 bytes are decoded lossily and reported), list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths (optionally sharing start_line/end_line/line_count/force), read a saved result_ref, or pass history=true to view workspace checkpoints, snapshots, edits, and exec/validate/rollback receipts (plus a file's historical snapshots incl. run-start). history=true does not replay per-call tool arguments; read those from result_ref instead. Unchanged live reads already in context return a compact pointer unless force=true.",
@@ -70,8 +75,8 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                 json!({"check":text}), &[]),
         );
     }
-    definitions.push(definition("job", "Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max 300); action=kill terminates the process tree; action=list shows running jobs. A finished job returns its full receipt once; later poll/wait calls replay an idempotent summary that points at the same result_ref, across session restarts too.",
-        json!({"id":text,"action":{"type":"string","enum":["poll","wait","kill","list"]},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}}), &["action"]));
+    definitions.push(definition("job", &format!("Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max {JOB_WAIT_MAX_SECONDS}); action=kill terminates the process tree; action=list shows running jobs. A finished job returns its full receipt once; later poll/wait calls replay an idempotent summary that points at the same result_ref, across session restarts too."),
+        json!({"id":text,"action":{"type":"string","enum":["poll","wait","kill","list"]},"timeout_seconds":{"type":"integer","minimum":1,"maximum":JOB_WAIT_MAX_SECONDS}}), &["action"]));
     for tool in &mut definitions {
         tool["parameters"]["additionalProperties"] = json!(true);
     }

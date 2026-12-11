@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_exe import stage_exe  # noqa: E402
 from eval_tool_event_tree import read_events, read_exact, read_timeline, write_exact  # noqa: E402
 
 POLICY = "timeout=30\nretries=2\nsection=primary\n"
@@ -422,6 +423,7 @@ def main():
         exe += ".exe"
     if not Path(exe).exists():
         sys.exit(f"binary not found: {exe}")
+    exe = str(stage_exe(exe))
 
     if args.corpus:
         pool = [json.loads(line) for line in

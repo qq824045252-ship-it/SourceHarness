@@ -29,6 +29,8 @@ import sys
 import time
 from hashlib import sha256
 
+from eval_exe import stage_exe
+
 CHECKER = Path(__file__).with_name("live_concurrency_checker.py").resolve()
 
 
@@ -536,6 +538,7 @@ def main():
     parser.add_argument("--group", action="append", default=[])
     args = parser.parse_args()
     args.exe = args.exe.resolve(strict=True)
+    args.exe = stage_exe(args.exe)
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     experiment = Experiment(args)

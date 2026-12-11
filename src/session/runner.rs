@@ -86,10 +86,23 @@ pub(super) struct RunOutcome {
     pub stderr_clipped: bool,
     pub elapsed_ms: u128,
     pub backend: &'static str,
+    /// Non-last pipeline stages that failed while the final exit code was 0.
+    /// Only the synchronous `mini_shell` backend can observe per-stage exits;
+    /// background jobs and the Git Bash / cmd / sh fallbacks leave this empty.
+    pub stage_failures: Vec<StageFailure>,
+}
+
+/// A pipeline stage whose failure was masked by a later stage exiting 0
+/// (POSIX pipelines report the last stage's exit code). Informational only:
+/// it never changes the receipt's `status` or the loop guard's verdict.
+#[derive(Debug, Clone)]
+pub(super) struct StageFailure {
+    pub command: String,
+    pub exit_code: Option<i32>,
 }
 
 pub(super) enum WaitOutcome {
-    Finished(Option<i32>),
+    Finished { code: Option<i32>, stage_codes: Vec<Option<i32>> },
     TimedOut,
     Cancelled,
 }
@@ -135,7 +148,7 @@ pub(super) fn wait_all_with_progress(
     last_lens: &mut (u64, u64),
 ) -> Result<WaitOutcome, String> {
     if guards.is_empty() {
-        return Ok(WaitOutcome::Finished(Some(0)));
+        return Ok(WaitOutcome::Finished { code: Some(0), stage_codes: Vec::new() });
     }
     let mut exit_codes: Vec<Option<Option<i32>>> = vec![None; guards.len()];
     loop {
@@ -151,9 +164,12 @@ pub(super) fn wait_all_with_progress(
             }
         }
         if all_done {
-            return Ok(WaitOutcome::Finished(
-                exit_codes.last().copied().flatten().flatten(),
-            ));
+            let stage_codes: Vec<Option<i32>> =
+                exit_codes.iter().map(|c| c.flatten()).collect();
+            return Ok(WaitOutcome::Finished {
+                code: stage_codes.last().copied().flatten(),
+                stage_codes,
+            });
         }
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok(WaitOutcome::Cancelled);
@@ -328,7 +344,7 @@ pub(super) fn run(spec: &mut RunSpec<'_>) -> Result<RunOutcome, String> {
                 stderr_tmp.path(),
                 &mut last_lens,
             )? {
-                WaitOutcome::Finished(code) => (code, false, false, None),
+                WaitOutcome::Finished { code, .. } => (code, false, false, None),
                 WaitOutcome::TimedOut => (None, true, false, None),
                 WaitOutcome::Cancelled => (None, false, true, None),
             };
@@ -353,6 +369,7 @@ pub(super) fn run(spec: &mut RunSpec<'_>) -> Result<RunOutcome, String> {
         stderr_clipped,
         elapsed_ms: started.elapsed().as_millis(),
         backend,
+        stage_failures: Vec::new(),
     })
 }
 
@@ -414,6 +431,7 @@ impl BackgroundJob {
             stderr_clipped,
             elapsed_ms: self.started.elapsed().as_millis(),
             backend: self.backend,
+            stage_failures: Vec::new(),
         })
     }
 }

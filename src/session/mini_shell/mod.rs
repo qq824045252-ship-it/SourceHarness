@@ -107,6 +107,63 @@ mod tests {
     }
 
     #[test]
+    fn masked_pipeline_stage_failure_is_reported_without_changing_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ExecAttempt::Ran(out) = try_run(
+            &mut RunSpec {
+                launch: super::super::runner::Launch::Shell(""),
+                cwd: dir.path(),
+                timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(10),
+                stdin: None,
+                stream_limit: 64 * 1024,
+                env_overrides: &[],
+                cancel: None,
+                on_progress: None,
+            },
+            "false | echo masked && echo DONE",
+        )
+        .unwrap() else {
+            panic!("should execute inside mini_shell");
+        };
+        assert_eq!(out.backend, "mini_shell");
+        // POSIX semantics stay intact: the final exit code is still 0.
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stage_failures.len(), 1);
+        assert_eq!(out.stage_failures[0].command, "false");
+        assert_eq!(out.stage_failures[0].exit_code, Some(1));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("masked"), "{stdout}");
+        assert!(stdout.contains("DONE"), "{stdout}");
+    }
+
+    #[test]
+    fn clean_or_failing_final_pipelines_report_no_stage_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        for (command, expected_exit) in [("true | echo ok", Some(0)), ("echo hi | false", Some(1))] {
+            let ExecAttempt::Ran(out) = try_run(
+                &mut RunSpec {
+                    launch: super::super::runner::Launch::Shell(""),
+                    cwd: dir.path(),
+                    timeout: Duration::from_secs(5),
+                    poll_interval: Duration::from_millis(10),
+                    stdin: None,
+                    stream_limit: 64 * 1024,
+                    env_overrides: &[],
+                    cancel: None,
+                    on_progress: None,
+                },
+                command,
+            )
+            .unwrap() else {
+                panic!("should execute inside mini_shell");
+            };
+            assert_eq!(out.exit_code, expected_exit, "{command}");
+            assert!(out.stage_failures.is_empty(), "{command}: {:?}", out.stage_failures);
+        }
+    }
+
+    #[test]
     fn respects_and_or_short_circuit_semantics() {
         let dir = tempfile::tempdir().unwrap();
         let ExecAttempt::Ran(out) = try_run(

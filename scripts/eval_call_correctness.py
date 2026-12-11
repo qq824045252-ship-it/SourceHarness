@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
+from eval_exe import stage_exe
 from eval_repair_loop import call_results, run_cli
 from eval_session import read_events, write_checks
 from session_eval_cases import Case, grade, sha, workspace_files
@@ -60,6 +61,7 @@ def main():
     parser.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
+    args.exe = stage_exe(args.exe)
     root = args.out / "workspace"
     root.mkdir(parents=True)
     exact, case = fixture()

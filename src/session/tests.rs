@@ -687,6 +687,49 @@ fn exec_search_no_match_is_ok_and_errors_still_fail() {
 }
 
 #[test]
+fn exec_receipt_surfaces_masked_pipeline_stage_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/pipe")).unwrap();
+    let limits = crate::config::RuntimeLimits::default();
+    // Builtins only, so the test runs on every platform without a real suite.
+    let args = json!({"command": "false | echo tail && echo DONE"});
+    let res = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &args,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    // POSIX semantics stay intact: status ok, exit 0, `&& echo DONE` ran.
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["exit_code"], 0, "{res}");
+    let stages = res["pipeline_stage_failures"].as_array().unwrap();
+    assert_eq!(stages.len(), 1, "{res}");
+    assert_eq!(stages[0]["command"], "false");
+    assert_eq!(stages[0]["exit_code"], 1);
+    let preview = res["preview"].as_str().unwrap();
+    assert!(preview.starts_with("warning: a pipeline stage failed while the final exit code was 0"), "{preview}");
+    assert!(preview.contains("DONE"), "{preview}");
+    // Informational only: an ok receipt is not a loop-guard failure candidate.
+    assert!(!super::guard::compact_candidate("exec", &args, &res));
+}
+
+#[test]
+fn exec_suite_pipe_is_rejected_before_any_intent_or_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/suite")).unwrap();
+    let limits = crate::config::RuntimeLimits::default();
+    let args = json!({"command": "cargo test --workspace 2>&1 | tail -35"});
+    let res = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &args,
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(res["code"], "EXEC_SUITE_PIPE", "{res}");
+    assert!(res["reason"].as_str().unwrap().contains("allow_suite_pipe=true"), "{res}");
+    assert!(!journal.events.iter().any(|e| e.kind == "exec_intent" || e.kind == "exec_receipt"),
+        "the rejection must precede any disk work");
+}
+
+#[test]
 fn session_instructions_include_static_workspace_root() {
     let root = tempfile::tempdir().unwrap();
     let session = Session::open(root.path(), "ws-root", Options::default()).unwrap();

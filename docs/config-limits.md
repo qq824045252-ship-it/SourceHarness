@@ -1,6 +1,6 @@
 # SourceHarness 限制参数修改指南
 
-版本基准：`source_harness 2.7.2`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
+版本基准：`source_harness 2.7.3`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
 
 ## 1. 改哪里
 
@@ -81,6 +81,7 @@
 | exec 命令字符串上限 | 131072 字节（128 KiB） | `src/session/exec.rs` `MAX_COMMAND_BYTES` |
 | exec stdin 上限 | 1048576 字节（1 MiB） | `src/session/exec.rs` `MAX_STDIN_BYTES` |
 | 单次 read 批量文件数 | 32 | `src/session/compact.rs` `MAX_READ_PATHS` |
+| `job wait` 的 `timeout_seconds` 上限（schema 与会话 clamp 共用同一常量） | 300 秒 | `src/session/compact.rs` `JOB_WAIT_MAX_SECONDS` |
 | 搜索命中总数 / 单文件命中 / 目录分布文件数 | 500 / 100 / 100 | `src/session/tools.rs` |
 | handoff 种子上限 / 触碰文件数 / 最小间隔轮数 | 64 KiB / 150 / 3 | `src/session/handoff/` |
 | handoff ledger / 工作集 / 单文件 / 工作文件数 / 失败预览 | 6 KiB / 16 KiB / 6 KiB / 4 / 6 KiB | `src/session/handoff/` |

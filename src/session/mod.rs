@@ -1025,6 +1025,10 @@ impl Session {
             Ok(job) => job,
             Err(value) => return Ok(value),
         };
+        let running: Vec<(String, output::ToolFamily)> = self.jobs.values()
+            .map(|entry| (entry.label.clone(), entry.family))
+            .collect();
+        let hints = prepared.start_hints(&running);
         let exec::PreparedBackground { timeout, label, read_only, is_search, family, .. } = prepared;
         self.next_job += 1;
         let id = format!("b{}", self.next_job);
@@ -1036,12 +1040,17 @@ impl Session {
             "job_id": id, "operation": operation, "label": label,
             "timeout_seconds": timeout, "read_only": read_only,
         }))?;
+        let mut content = format!(
+            "Started background job {id}: {label}\nKeep working on independent steps; when this result is required, call job(action=\"wait\", id=\"{id}\", timeout_seconds={}) once instead of polling in a loop. A long job keeps running between turns.",
+            timeout.min(120)
+        );
+        for hint in hints {
+            content.push('\n');
+            content.push_str(&hint);
+        }
         Ok(json!({
             "status": "ok", "code": "JOB_STARTED", "job_id": id, "timeout_seconds": timeout,
-            "content": format!(
-                "Started background job {id}: {label}\nKeep working on independent steps; when this result is required, call job(action=\"wait\", id=\"{id}\", timeout_seconds={}) once instead of polling in a loop. A long job keeps running between turns.",
-                timeout.min(120)
-            ),
+            "content": content,
         }))
     }
 
@@ -1070,7 +1079,7 @@ impl Session {
             };
             return self.finalize_job(run, id, outcome);
         }
-        let wait_secs = args["timeout_seconds"].as_u64().unwrap_or(30).clamp(1, 300);
+        let wait_secs = args["timeout_seconds"].as_u64().unwrap_or(30).clamp(1, compact::JOB_WAIT_MAX_SECONDS);
         let deadline = Instant::now() + Duration::from_secs(wait_secs);
         loop {
             if self.cancel.load(Ordering::Relaxed) {

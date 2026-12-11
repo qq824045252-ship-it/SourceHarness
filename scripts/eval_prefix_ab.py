@@ -32,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eval_live_tasks as live  # noqa: E402
+from eval_exe import stage_exe  # noqa: E402
 
 
 def file_sha256(path):
@@ -139,6 +140,10 @@ def main():
     for exe in (baseline_exe, candidate_exe):
         if not Path(exe).is_file():
             sys.exit(f"binary not found: {exe}")
+    # Launch byte-identical staged copies so a concurrent cargo relink of the
+    # originals cannot fail with os error 32; provenance keeps the original paths.
+    baseline_run = str(stage_exe(baseline_exe))
+    candidate_run = str(stage_exe(candidate_exe))
 
     corpus = [json.loads(line) for line in
               args.corpus.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -155,7 +160,7 @@ def main():
     rows = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {
-            pool.submit(run_pair, task, baseline_exe, candidate_exe, args.out,
+            pool.submit(run_pair, task, baseline_run, candidate_run, args.out,
                         args.base_url, args.model, args.retries): task
             for task in selected
         }

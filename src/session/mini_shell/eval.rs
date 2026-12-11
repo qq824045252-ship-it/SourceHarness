@@ -4,7 +4,7 @@ use super::parser::{
 };
 use super::super::runner::{
     read_stream, resolve_program_in_env, wait_all_with_progress, ChildGuard, ProgressCallback,
-    RunOutcome, RunSpec, WaitOutcome,
+    RunOutcome, RunSpec, StageFailure, WaitOutcome,
 };
 use super::{ExecAttempt, Fallback};
 use std::collections::BTreeMap;
@@ -41,6 +41,7 @@ pub(in crate::session) fn try_run(
     let mut cancelled = false;
     let mut launch_error: Option<String> = None;
     let mut stdin_remaining = spec.stdin;
+    let mut stage_failures: Vec<StageFailure> = Vec::new();
 
     for (cond, pipeline) in script {
         let prev_ok = last_exit == Some(0);
@@ -115,7 +116,10 @@ pub(in crate::session) fn try_run(
             &mut last_progress,
             &mut last_lens,
         )? {
-            PipeOutcome::Finished(code) => last_exit = code,
+            PipeOutcome::Finished { code, stage_codes, stage_labels } => {
+                stage_failures.extend(masked_stage_failures(&stage_codes, &stage_labels, code));
+                last_exit = code;
+            }
             PipeOutcome::TimedOut => {
                 timed_out = true;
                 last_exit = None;
@@ -149,7 +153,54 @@ pub(in crate::session) fn try_run(
         stderr_clipped,
         elapsed_ms: started.elapsed().as_millis(),
         backend: "mini_shell",
+        stage_failures,
     }))
+}
+
+/// A short, char-safe label for one pipeline stage (program + arguments).
+fn stage_label(argv: &[String]) -> String {
+    argv.join(" ").chars().take(120).collect()
+}
+
+/// Collect non-last pipeline stages that failed while the pipeline's final
+/// exit code was 0 — the POSIX "last stage wins" masking case. Purely
+/// informational: the caller's exit code and receipt status never change.
+///
+/// Broken-pipe noise is filtered: when a later stage exited 0 and the failure
+/// looks like a producer killed by an early-exiting consumer, it is dropped.
+/// That means Unix `SIGPIPE` shapes (`None` / 141) with any later success, or
+/// a later `head` that exited 0 on any platform. Windows has no SIGPIPE, so a
+/// producer that dies on a closed pipe with an ordinary exit code is still
+/// reported (with its command label) unless the consumer was `head`.
+fn masked_stage_failures(
+    codes: &[Option<i32>],
+    labels: &[String],
+    final_code: Option<i32>,
+) -> Vec<StageFailure> {
+    if final_code != Some(0) || codes.len() < 2 {
+        return Vec::new();
+    }
+    let mut failures = Vec::new();
+    for i in 0..codes.len() - 1 {
+        let code = codes[i];
+        if code == Some(0) {
+            continue;
+        }
+        let later_ok = codes[i + 1..].contains(&Some(0));
+        let head_consumer = codes[i + 1..].iter().zip(&labels[i + 1..]).any(|(c, label)| {
+            *c == Some(0)
+                && label.split_ascii_whitespace().next().is_some_and(|program| {
+                    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+                    base.eq_ignore_ascii_case("head") || base.eq_ignore_ascii_case("head.exe")
+                })
+        });
+        let sigpipe_shape = cfg!(unix) && matches!(code, None | Some(141));
+        if later_ok && (sigpipe_shape || head_consumer) {
+            continue;
+        }
+        failures.push(StageFailure { command: labels[i].clone(), exit_code: code });
+    }
+    failures
 }
 
 fn try_builtin(
@@ -365,7 +416,7 @@ pub(super) fn script_needs_msys_posix_fallback(
 }
 
 enum PipeOutcome {
-    Finished(Option<i32>),
+    Finished { code: Option<i32>, stage_codes: Vec<Option<i32>>, stage_labels: Vec<String> },
     TimedOut,
     Cancelled,
     LaunchError(String),
@@ -421,7 +472,12 @@ fn run_pipeline(
     };
 
     let mut guards: Vec<ChildGuard> = Vec::with_capacity(pipeline.len());
-    let mut builtin_last_code: Option<i32> = None;
+    // Per-stage exits in pipeline order. Builtins run synchronously and know
+    // their code immediately; external stages are filled in after the wait,
+    // mapped back through `external_indices` (guards only hold externals).
+    let mut stage_labels: Vec<String> = Vec::with_capacity(pipeline.len());
+    let mut stage_codes: Vec<Option<i32>> = Vec::with_capacity(pipeline.len());
+    let mut external_indices: Vec<usize> = Vec::with_capacity(pipeline.len());
 
     for (stage_idx, stage) in pipeline.iter().enumerate() {
         let is_last = stage_idx + 1 == pipeline.len();
@@ -454,11 +510,11 @@ fn run_pipeline(
                 out_dest,
                 stderr_file,
             )? {
+                stage_labels.push(stage_label(&argv));
+                stage_codes.push(Some(code));
                 if let Some(mut buf) = next_buf {
                     buf.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
                     prev_stdin = Some(Stdio::from(buf));
-                } else {
-                    builtin_last_code = Some(code);
                 }
                 continue;
             }
@@ -548,7 +604,7 @@ fn run_pipeline(
             if let Err((target, e)) = opened {
                 let _ = writeln!(stderr_file, "{target}: {e}");
                 drop(guards);
-                return Ok(PipeOutcome::Finished(Some(1)));
+                return Ok(PipeOutcome::Finished { code: Some(1), stage_codes, stage_labels });
             }
         }
 
@@ -559,6 +615,9 @@ fn run_pipeline(
         match ChildGuard::spawn(cmd) {
             Ok(guard) => {
                 guards.push(guard);
+                external_indices.push(stage_labels.len());
+                stage_labels.push(stage_label(&argv));
+                stage_codes.push(None);
                 prev_stdin = next_reader.map(Stdio::from);
             }
             Err(err) => {
@@ -584,12 +643,84 @@ fn run_pipeline(
         stderr_path,
         last_lens,
     )? {
-        WaitOutcome::Finished(code) => {
-            PipeOutcome::Finished(builtin_last_code.or(code))
+        WaitOutcome::Finished { code, stage_codes: external_codes } => {
+            for (k, idx) in external_indices.iter().enumerate() {
+                stage_codes[*idx] = external_codes.get(k).copied().flatten();
+            }
+            // POSIX: the pipeline's exit code is its last stage's exit code.
+            let final_code = stage_codes.last().copied().flatten().or(code);
+            PipeOutcome::Finished { code: final_code, stage_codes, stage_labels }
         }
         WaitOutcome::TimedOut => PipeOutcome::TimedOut,
         WaitOutcome::Cancelled => PipeOutcome::Cancelled,
     };
     drop(guards);
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn reports_masked_suite_failure() {
+        let failures = masked_stage_failures(
+            &[Some(101), Some(0)],
+            &labels(&["cargo test --workspace", "tail -40"]),
+            Some(0),
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].command, "cargo test --workspace");
+        assert_eq!(failures[0].exit_code, Some(101));
+    }
+
+    #[test]
+    fn nonzero_final_exit_or_single_stage_is_not_masking() {
+        assert!(masked_stage_failures(&[Some(1), Some(0)], &labels(&["a", "b"]), Some(1)).is_empty());
+        assert!(masked_stage_failures(&[Some(1)], &labels(&["a"]), Some(0)).is_empty());
+        assert!(masked_stage_failures(&[], &[], Some(0)).is_empty());
+    }
+
+    #[test]
+    fn head_consumer_broken_pipe_is_filtered_on_every_platform() {
+        assert!(masked_stage_failures(
+            &[Some(1), Some(0)], &labels(&["find . -name x", "head -5"]), Some(0),
+        ).is_empty());
+        assert!(masked_stage_failures(
+            &[Some(2), Some(0)], &labels(&["cat big.txt", "C:\\Git\\usr\\bin\\head.exe -5"]), Some(0),
+        ).is_empty());
+    }
+
+    #[test]
+    fn middle_failure_with_later_success_is_reported() {
+        let failures = masked_stage_failures(
+            &[Some(0), Some(2), Some(0)], &labels(&["a", "b", "c"]), Some(0),
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].command, "b");
+        assert_eq!(failures[0].exit_code, Some(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_sigpipe_shapes_are_filtered() {
+        assert!(masked_stage_failures(&[None, Some(0)], &labels(&["cat big", "sort"]), Some(0)).is_empty());
+        assert!(masked_stage_failures(&[Some(141), Some(0)], &labels(&["cat big", "sort"]), Some(0)).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ordinary_exit_behind_non_head_consumer_is_reported() {
+        // No SIGPIPE on Windows: a producer that dies on a closed pipe with an
+        // ordinary exit code stays visible (labeled) unless the consumer was head.
+        let failures = masked_stage_failures(
+            &[Some(1), Some(0)], &labels(&["producer", "sort"]), Some(0),
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].command, "producer");
+    }
 }

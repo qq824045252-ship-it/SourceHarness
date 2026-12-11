@@ -46,7 +46,12 @@ pub(super) fn compact_signal(
         return validation_signal(journal, run, round, result, workspace, pause_threshold);
     }
     let stall = match tool {
-        "exec" if matches!(result["code"].as_str(), Some("EXEC_FAILED" | "EXEC_TIMEOUT")) || empty_lookup(args, result) => {
+        // A failed exec that still changed the workspace made progress (e.g. a
+        // compound command whose early segments committed work before the tail
+        // failed); it must not feed the no-progress stall counter. File-level
+        // progress already resets the chain via the workspace fingerprint.
+        "exec" if (matches!(result["code"].as_str(), Some("EXEC_FAILED" | "EXEC_TIMEOUT")) || empty_lookup(args, result))
+            && result["changed"].as_array().is_none_or(Vec::is_empty) => {
             Some("EXEC_WITHOUT_PROGRESS")
         }
         "job" if result["code"] == "JOB_ALREADY_FINISHED" => Some("EXEC_WITHOUT_PROGRESS"),
@@ -291,5 +296,22 @@ mod tests {
             journal.append(1, "tool_result", json!({"name":"validate","round":round,"guard":signal})).unwrap();
             journal.append(1, "rollback_receipt", json!({"from":"base","target":"base","paths":[]})).unwrap();
         }
+    }
+
+    #[test]
+    fn failed_exec_that_changed_the_workspace_is_not_a_no_progress_stall() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let args = json!({"command":"git add . && python failing_tail.py"});
+        // The exec failed, but its own receipt reports workspace changes: the
+        // early segments made progress, so this must not feed the stall counter.
+        let progressed = json!({"status":"error","code":"EXEC_FAILED","exit_code":1,"changed":["a.rs"]});
+        let signal = compact_signal(&journal, 1, 1, "exec", &args, &progressed, "ws-2", 5);
+        assert!(signal["stall"].is_null(), "{signal}");
+        assert_ne!(signal["kind"], "EXEC_WITHOUT_PROGRESS", "{signal}");
+        // Without changes the same failure still feeds the stall counter.
+        let stalled = json!({"status":"error","code":"EXEC_FAILED","exit_code":1,"changed":[]});
+        let signal = compact_signal(&journal, 1, 2, "exec", &args, &stalled, "ws-2", 5);
+        assert_eq!(signal["stall"], "EXEC_WITHOUT_PROGRESS", "{signal}");
     }
 }

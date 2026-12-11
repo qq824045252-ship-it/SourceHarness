@@ -905,7 +905,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "source_harness"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "diffy",
  "libc",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "source_harness-tui"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "crossterm",
  "ratatui",

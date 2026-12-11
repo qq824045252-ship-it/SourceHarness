@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from eval_exe import stage_exe
+
 
 def make_handler(script, capture_path=None):
     """One scripted gateway per task, so parallel workers never share state.
@@ -241,6 +243,7 @@ def main():
         exe += ".exe"
     if not Path(exe).exists():
         sys.exit(f"binary not found: {exe}")
+    exe = str(stage_exe(exe))
 
     corpus = [json.loads(line) for line in
               args.corpus.read_text(encoding="utf-8").splitlines() if line.strip()]

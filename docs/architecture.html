@@ -247,7 +247,7 @@
         <td>回滚：按 <code>to_event</code>（user / edit_receipt / changeset_receipt / exec_receipt /
             validation_receipt / rollback_receipt）定位、<code>paths</code> 作用域、<code>dry_run</code> 差异预览</td></tr>
     <tr><td class="file">session/exec.rs</td>
-        <td><code>exec</code> 工具包装：超时、stdin、head/tail 截断、<code>before_workspace_revision</code> 记录</td></tr>
+        <td><code>exec</code> 工具包装：超时、stdin、套件管道预检（<code>cargo/pytest/unittest | tail/head</code> 拒绝，<code>allow_suite_pipe</code> 逃生）、<code>pipeline_stage_failures</code> 透出被末段 exit 0 掩盖的失败段、<code>before_workspace_revision</code> 记录</td></tr>
     <tr><td class="file">session/mini_shell/</td>
         <td>Windows 上的内置 POSIX mini-shell：<code>parser</code> 负责分词/展开，<code>eval</code> 负责内建、管道与回退</td></tr>
     <tr><td class="file">session/output.rs</td>

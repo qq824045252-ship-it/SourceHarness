@@ -14,6 +14,7 @@ import subprocess
 import sys
 from threading import Thread
 
+from eval_exe import stage_exe
 from eval_natural_session import interrupt_evidence
 from eval_session import read_events
 
@@ -376,6 +377,7 @@ def main():
     parser.add_argument("--live-runner", type=Path, help="Published Pi comparison runner directory for live provider trials")
     args = parser.parse_args()
     exe, out = args.exe.resolve(), args.out.resolve()
+    exe = stage_exe(exe)
     if args.session_check:
         if args.live_runner or args.case:
             parser.error("--session-check does not take --live-runner or --case")

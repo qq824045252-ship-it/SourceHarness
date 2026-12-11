@@ -202,7 +202,80 @@ struct Args {
     #[serde(default)]
     allow_large_scan: bool,
     #[serde(default)]
+    allow_suite_pipe: bool,
+    #[serde(default)]
     background: bool,
+}
+
+/// True for a command segment that runs a test/build suite whose summary the
+/// kernel distills: cargo, pytest (incl. `python -m pytest`), unittest.
+fn is_suite_segment(segment: &str) -> bool {
+    if matches!(output::detect_tool_from_command(segment), output::ToolFamily::Cargo | output::ToolFamily::Pytest) {
+        return true;
+    }
+    let mut tokens = segment.split_ascii_whitespace().map(|t| t.trim_matches(['"', '\'']));
+    let Some(program) = tokens.next() else { return false; };
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
+    if !matches!(base.as_str(), "python" | "python3" | "python.exe" | "python3.exe" | "py" | "py.exe") {
+        return false;
+    }
+    let rest: Vec<&str> = tokens.collect();
+    rest.windows(2).any(|w| w[0] == "-m" && w[1] == "unittest")
+}
+
+/// The narrowest suite-truncation shape: a pipeline whose first segment runs
+/// a suite and whose later segment is `tail`/`head` (possibly behind a `grep`
+/// filter — the 12-11 rerun shape `cargo test | grep … | tail`). `&&`/`||`/`;`
+/// chains, quoted text, and non-suite producers are deliberately not matched:
+/// pipe adjacency is verified against the original text between segments, so
+/// a chain separator can never spoof a pipeline.
+fn suite_pipe_truncation(args: &Args) -> Option<String> {
+    let command = args.command.as_deref()?;
+    let segments = split_shell_segments(command);
+    if segments.len() < 2 {
+        return None;
+    }
+    fn chain_shape(chain: &[&str]) -> Option<String> {
+        if chain.len() < 2 || !is_suite_segment(chain[0]) {
+            return None;
+        }
+        for segment in &chain[1..] {
+            let consumer = segment.split_ascii_whitespace().next()?.trim_matches(['"', '\'']);
+            let base = consumer.rsplit(['/', '\\']).next().unwrap_or(consumer).to_ascii_lowercase();
+            if matches!(base.as_str(), "tail" | "tail.exe" | "head" | "head.exe") {
+                return Some(chain.join(" | "));
+            }
+        }
+        None
+    }
+    let mut chain: Vec<&str> = vec![segments[0]];
+    for i in 1..segments.len() {
+        let prev = segments[i - 1];
+        let next = segments[i];
+        let prev_end = (prev.as_ptr() as usize + prev.len()) - command.as_ptr() as usize;
+        let next_start = next.as_ptr() as usize - command.as_ptr() as usize;
+        if command[prev_end..next_start].trim() == "|" {
+            chain.push(next);
+        } else {
+            if let Some(shape) = chain_shape(&chain) {
+                return Some(shape);
+            }
+            chain = vec![next];
+        }
+    }
+    chain_shape(&chain)
+}
+
+/// One rejection text for the suite-pipe preflight, mirroring the
+/// `EXEC_IGNORED_DIRECTORY` + `allow_large_scan` escape-hatch pattern.
+fn suite_pipe_reply(shape: &str) -> Value {
+    json!({
+        "status": "error",
+        "code": "EXEC_SUITE_PIPE",
+        "reason": format!(
+            "`{shape}` truncates the suite summary before exec can distill it: aggregate `test result:` lines are lost and the suite usually gets rerun in full. Remove the head/tail pipe — exec distills cargo/pytest/unittest summaries automatically and keeps the full log behind result_ref — or pass allow_suite_pipe=true if the truncation is intentional."
+        ),
+    })
 }
 
 fn is_shell_boundary(b: u8) -> bool {
@@ -750,12 +823,20 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
     let timeout = args.timeout_seconds.unwrap_or(default_timeout);
     let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
-    if !(1..=max_timeout).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES {
-        return Ok(rejected("INVALID_ARGUMENT", &format!("Supply optional stdin up to {MAX_STDIN_BYTES} bytes and a timeout of 1–{max_timeout} seconds.")));
+    if !(1..=max_timeout).contains(&timeout) {
+        return Ok(rejected("INVALID_ARGUMENT", &format!("timeout_seconds={timeout} is outside the allowed range 1–{max_timeout}.")));
+    }
+    if stdin_bytes > MAX_STDIN_BYTES {
+        return Ok(rejected("INVALID_ARGUMENT", &format!("stdin is {stdin_bytes} bytes, above the {MAX_STDIN_BYTES}-byte limit.")));
     }
     if !args.allow_large_scan {
         if let Some(directory) = recursive_ignored_scan(ctx, &args) {
             return Ok(excluded_directory_reply(&directory));
+        }
+    }
+    if !args.allow_suite_pipe {
+        if let Some(shape) = suite_pipe_truncation(&args) {
+            return Ok(suite_pipe_reply(&shape));
         }
     }
     let (launch_mode, tool_family, is_search_cmd) = match (&args.command, &args.argv) {
@@ -862,6 +943,18 @@ pub(super) fn finish(
     if search_no_match && preview.is_empty() {
         preview = "No matches (exit 1).".to_owned();
     }
+    // POSIX pipelines report the last stage's exit code, so `suite | tail`
+    // can mask a failed build/test behind exit 0. Surface the masked stages
+    // without changing `status`: the model (not the guard) decides what to do.
+    if !outcome.stage_failures.is_empty() {
+        let described: Vec<String> = outcome.stage_failures.iter()
+            .map(|f| format!("{} (exit {})", f.command, f.exit_code.map_or_else(|| "signal".to_owned(), |c| c.to_string())))
+            .collect();
+        preview = format!(
+            "warning: a pipeline stage failed while the final exit code was 0: {}\n{preview}",
+            described.join("; ")
+        );
+    }
     let folded = clipped || !complete;
     // The model must be told when a command it believed was read-only wrote to
     // the workspace, otherwise a silent overwrite looks like the file's content.
@@ -883,6 +976,11 @@ pub(super) fn finish(
         "total_bytes": text.len(), "total_lines": text.lines().count(),
         "delivery": if folded { "folded" } else { "inline" },
     });
+    if !outcome.stage_failures.is_empty() {
+        receipt["pipeline_stage_failures"] = json!(outcome.stage_failures.iter()
+            .map(|f| json!({"command": f.command, "exit_code": f.exit_code}))
+            .collect::<Vec<_>>());
+    }
     if !ok {
         let (err_code, reason) = if outcome.cancelled {
             ("EXEC_CANCELLED", "Command cancelled.")
@@ -916,6 +1014,49 @@ pub(super) struct PreparedBackground {
     pub family: output::ToolFamily,
 }
 
+impl PreparedBackground {
+    /// Non-blocking hints appended to `JOB_STARTED`. They never reject or
+    /// queue a job: the model keeps full control and decides what to do.
+    ///
+    /// * A trailing `tail`/`head`/`sort`/`wc` buffers the whole stream inside
+    ///   the shell pipe, so `job poll`/`wait` shows no output until the
+    ///   command finishes (the 12-11 trace's "(none yet)" poll).
+    /// * A cargo build/test relinks files under `target/` that another
+    ///   running job may hold open — on Windows that fails with os error 32.
+    ///   Detection is a label heuristic (first command line), not a lock.
+    pub(super) fn start_hints(&self, running: &[(String, output::ToolFamily)]) -> Vec<String> {
+        let mut hints = Vec::new();
+        if let Some(cmd) = &self.command {
+            let segments = split_shell_segments(cmd);
+            if segments.len() > 1 {
+                let last = segments[segments.len() - 1];
+                let consumer = last.split_ascii_whitespace().next().unwrap_or("").trim_matches(['"', '\'']);
+                let base = consumer.rsplit(['/', '\\']).next().unwrap_or(consumer).to_ascii_lowercase();
+                if matches!(base.as_str(), "tail" | "tail.exe" | "head" | "head.exe" | "sort" | "sort.exe" | "wc" | "wc.exe") {
+                    hints.push(format!(
+                        "The trailing `{base}` buffers the whole stream: job poll/wait will show no output until the command finishes. Drop the pipe for live progress; exec distills and folds the full log behind result_ref."
+                    ));
+                }
+            }
+        }
+        let command_text = self.command.clone()
+            .or_else(|| self.argv.as_ref().map(|a| a.join(" ")))
+            .unwrap_or_default();
+        let references_target = command_text.contains("target/") || command_text.contains("target\\");
+        let cargo_running = running.iter().any(|(_, family)| *family == output::ToolFamily::Cargo);
+        let running_touches_target = running.iter()
+            .any(|(label, _)| label.contains("target/") || label.contains("target\\"));
+        if (self.family == output::ToolFamily::Cargo && running_touches_target)
+            || (references_target && cargo_running)
+        {
+            hints.push(
+                "Another running job may hold build artifacts under target/: on Windows a cargo relink can fail with os error 32 (file in use). Wait for that job to finish, or launch the binary from a copied path.".to_owned(),
+            );
+        }
+        hints
+    }
+}
+
 /// A read-only exec that can run concurrently with its siblings. It owns its
 /// arguments so a worker thread does not borrow the session.
 pub(super) struct ParallelExec {
@@ -934,6 +1075,11 @@ pub(super) fn prepare_parallel(ctx: &WorkspaceContext, args: &Value, limits: &Ru
     if !args.allow_large_scan {
         if let Some(directory) = recursive_ignored_scan(ctx, &args) {
             return Err(excluded_directory_reply(&directory));
+        }
+    }
+    if !args.allow_suite_pipe {
+        if let Some(shape) = suite_pipe_truncation(&args) {
+            return Err(suite_pipe_reply(&shape));
         }
     }
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
@@ -1004,12 +1150,20 @@ pub(super) fn prepare_background(
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
     let timeout = args.timeout_seconds.unwrap_or(default_timeout);
     let stdin_bytes = args.stdin.as_deref().map_or(0, str::len);
-    if !(1..=max_timeout).contains(&timeout) || stdin_bytes > MAX_STDIN_BYTES {
-        return Err(rejected("INVALID_ARGUMENT", &format!("Supply optional stdin up to {MAX_STDIN_BYTES} bytes and a timeout of 1–{max_timeout} seconds.")));
+    if !(1..=max_timeout).contains(&timeout) {
+        return Err(rejected("INVALID_ARGUMENT", &format!("timeout_seconds={timeout} is outside the allowed range 1–{max_timeout}.")));
+    }
+    if stdin_bytes > MAX_STDIN_BYTES {
+        return Err(rejected("INVALID_ARGUMENT", &format!("stdin is {stdin_bytes} bytes, above the {MAX_STDIN_BYTES}-byte limit.")));
     }
     if !args.allow_large_scan {
         if let Some(directory) = recursive_ignored_scan(ctx, &args) {
             return Err(excluded_directory_reply(&directory));
+        }
+    }
+    if !args.allow_suite_pipe {
+        if let Some(shape) = suite_pipe_truncation(&args) {
+            return Err(suite_pipe_reply(&shape));
         }
     }
     let (family, is_search, read_only, label) = match (&args.command, &args.argv) {
@@ -1204,13 +1358,13 @@ mod tests {
         let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
         let cmd = |s: &str| Args {
             command: Some(s.to_owned()), argv: None, timeout_seconds: None,
-            stdin: None, allow_large_scan: false, background: false,
+            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
         };
 
         let argv_args = Args {
             command: None,
             argv: Some(vec!["du".to_owned(), "-sh".to_owned(), "out".to_owned()]),
-            timeout_seconds: None, stdin: None, allow_large_scan: false, background: false,
+            timeout_seconds: None, stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
         };
         assert_eq!(recursive_ignored_scan(&ctx, &argv_args).as_deref(), Some("out"));
 
@@ -1321,5 +1475,80 @@ mod tests {
         assert!(!prepared.read_only, "a redirect writes the workspace");
         assert_eq!(prepared.label, "echo hi > child.txt");
         assert!(!dir.path().join("child.txt").exists(), "preparation must not start the child");
+    }
+
+    #[test]
+    fn suite_pipe_truncation_detection_is_narrow() {
+        let cmd = |s: &str| Args {
+            command: Some(s.to_owned()), argv: None, timeout_seconds: None,
+            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+        };
+        // The 12-11 trace shapes: suite piped straight into tail/head.
+        assert!(suite_pipe_truncation(&cmd("cargo test --workspace --all-targets 2>&1 | tail -35")).is_some());
+        assert!(suite_pipe_truncation(&cmd("cargo test 2>&1 | grep -E x | tail -30")).is_some());
+        assert!(suite_pipe_truncation(&cmd("python -m pytest tests | head -20")).is_some());
+        assert!(suite_pipe_truncation(&cmd("python -m unittest discover | tail -5")).is_some());
+        assert!(suite_pipe_truncation(&cmd("pytest -q | head.exe -20")).is_some());
+        // Legitimate filters, chains, quoted text, and non-suite producers stay allowed.
+        assert!(suite_pipe_truncation(&cmd("cargo test | grep -E 'test result'")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cargo build && tail -5 log.txt")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cargo test || tail -5 log.txt")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cargo test; tail -5 log.txt")).is_none());
+        assert!(suite_pipe_truncation(&cmd("echo \"cargo test | tail\"")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cat log.txt | tail -5")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cargo test")).is_none());
+        assert!(suite_pipe_truncation(&Args {
+            command: None, argv: Some(vec!["cargo".to_owned(), "test".to_owned()]),
+            timeout_seconds: None, stdin: None, allow_large_scan: false,
+            allow_suite_pipe: false, background: false,
+        }).is_none());
+    }
+
+    #[test]
+    fn background_suite_pipe_is_rejected_before_spawn_unless_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
+        let limits = RuntimeLimits::default();
+        let args = json!({"command": "cargo test 2>&1 | tail -40", "background": true});
+        let err = prepare_background(&ctx, &args, &limits).unwrap_err();
+        assert_eq!(err["code"], "EXEC_SUITE_PIPE", "{err}");
+        assert!(err["reason"].as_str().unwrap().contains("allow_suite_pipe=true"), "{err}");
+
+        let overridden = json!({"command": "cargo test 2>&1 | tail -40", "background": true, "allow_suite_pipe": true});
+        let prepared = prepare_background(&ctx, &overridden, &limits).unwrap();
+        assert_eq!(prepared.family, output::ToolFamily::Cargo);
+    }
+
+    #[test]
+    fn background_start_hints_cover_buffering_and_target_contention() {
+        let prep = PreparedBackground {
+            command: Some("cargo test 2>&1 | tail -40".to_owned()), argv: None, stdin: None,
+            timeout: 300, label: "cargo test 2>&1 | tail -40".to_owned(),
+            read_only: false, is_search: false, family: output::ToolFamily::Cargo,
+        };
+        let running = vec![
+            ("python eval.py --exe target/debug/source_harness.exe".to_owned(), output::ToolFamily::Python),
+        ];
+        let hints = prep.start_hints(&running);
+        assert!(hints.iter().any(|h| h.contains("buffers the whole stream")), "{hints:?}");
+        assert!(hints.iter().any(|h| h.contains("os error 32")), "{hints:?}");
+
+        // Reverse direction: an eval referencing target/ while cargo runs.
+        let eval = PreparedBackground {
+            command: Some("python eval.py --exe target/debug/source_harness.exe".to_owned()), argv: None, stdin: None,
+            timeout: 300, label: "python eval.py".to_owned(),
+            read_only: true, is_search: false, family: output::ToolFamily::Python,
+        };
+        let cargo_running = vec![("cargo test --workspace".to_owned(), output::ToolFamily::Cargo)];
+        let hints = eval.start_hints(&cargo_running);
+        assert!(hints.iter().any(|h| h.contains("os error 32")), "{hints:?}");
+
+        // No pipe, no contention: no hints.
+        let plain = PreparedBackground {
+            command: Some("cargo test --workspace".to_owned()), argv: None, stdin: None,
+            timeout: 300, label: "cargo test --workspace".to_owned(),
+            read_only: false, is_search: false, family: output::ToolFamily::Cargo,
+        };
+        assert!(plain.start_hints(&[]).is_empty());
     }
 }

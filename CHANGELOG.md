@@ -1,5 +1,55 @@
 # Changelog
 
+## v2.7.3 — 2026-12-11
+
+### Fixed
+
+- Evaluation scripts no longer launch `--exe` directly from `target/`: a shared
+  `scripts/eval_exe.py` helper stages a byte-identical copy in a private temp
+  directory (all 10 eval entry points, including `eval_tool_event_tree.py` —
+  the script killed by the 12-11 build-lock incident). A concurrent cargo
+  relink can no longer fail with Windows os error 32 because an evaluation
+  holds the binary open; provenance SHA-256 hashes are unchanged.
+- A failed exec whose own receipt reports `changed` files no longer feeds the
+  `EXEC_WITHOUT_PROGRESS` stall counter: a compound command whose early
+  segments made progress is not "no progress". File-level progress already
+  reset the chain via the workspace fingerprint; this closes the residual gap.
+- `INVALID_ARGUMENT` for exec now names the offending field and its allowed
+  range (`timeout_seconds=… is outside 1–…`, `stdin is … bytes above …`)
+  instead of one combined sentence, and the `job wait` cap is a single shared
+  constant (`JOB_WAIT_MAX_SECONDS`) rendered into both the model-visible
+  schema and the session clamp.
+
+### Added
+
+- `exec` receipts expose `pipeline_stage_failures`: non-last pipeline stages
+  that failed while the final exit code was 0 (the POSIX `suite | tail`
+  masking case), with a one-line preview warning. Informational only —
+  `status`, exit code, and guard semantics are unchanged. Coverage is the
+  synchronous `mini_shell` backend; background jobs and Git Bash / cmd / sh
+  fallbacks cannot observe per-stage exits. Broken-pipe noise is filtered
+  (Unix SIGPIPE shapes; a later `head` that exited 0 on any platform).
+- Suite-pipe preflight: `cargo` / `pytest` / `python -m unittest` piped into
+  `tail`/`head` (possibly behind a `grep` filter) is rejected before any
+  snapshot or spawn with `EXEC_SUITE_PIPE` and an `allow_suite_pipe=true`
+  escape hatch, mirroring the `EXEC_IGNORED_DIRECTORY` pattern. Chains
+  (`&&`/`||`/`;`), quoted text, `| grep` filters, and non-suite producers are
+  deliberately not matched.
+- `JOB_STARTED` carries non-blocking hints: a trailing `tail`/`head`/`sort`/
+  `wc` buffers the stream (job poll shows no progress until exit), and a
+  cargo job overlapping another job that references `target/` risks the
+  Windows os error 32 relink failure. Hints never reject or queue a job.
+- `docs/journal-schema.md`: formal `events.jsonl` contract — event envelope,
+  inline text vs SHA-256 blob references, the full kind list, prune/replay
+  boundaries, and the export self-reference blind spot.
+
+### Tests
+
+- New regressions: masked-stage reporting (pure filter + builtin pipeline
+  plumbing + receipt surfacing), narrow suite-pipe detection (12 shapes),
+  background rejection before spawn, job-start hints in both contention
+  directions, guard progress exemption, and exe staging byte-identity.
+
 ## v2.7.2 — 2026-12-10
 
 ### Fixed

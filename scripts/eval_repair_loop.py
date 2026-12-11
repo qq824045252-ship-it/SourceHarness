@@ -9,6 +9,7 @@ import sys
 import time
 from zipfile import ZipFile
 
+from eval_exe import stage_exe
 from eval_session import read_events, request_cost
 from session_eval_cases import sha
 from session_wire_audit import request_body
@@ -207,6 +208,7 @@ def main():
     parser.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1017")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
+    args.exe = stage_exe(args.exe)
     root = args.out / "workspace"
     args.out.mkdir(parents=True)
     root.mkdir()
