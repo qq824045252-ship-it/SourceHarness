@@ -1,4 +1,5 @@
 use crate::protocol::WireEvent;
+use crate::scrollbar::ScrollbarGeometry;
 use super::*;
 
 #[test]
@@ -239,4 +240,92 @@ fn scroll_convo_clamps_to_the_measured_max_and_keeps_viewport_start_in_sync() {
     state.scroll_convo(-100);
     assert_eq!(state.scroll_from_bottom, 0);
     assert_eq!(state.convo_scroll_start, 20);
+}
+
+#[test]
+fn scrollbar_drag_follows_the_grabbed_thumb_and_clamps_to_head_and_tail() {
+    let mut state = AppState::new();
+    let track = PaneRect {
+        x: 39,
+        y: 0,
+        width: 1,
+        height: 20,
+    };
+    state.convo_max_scroll = 50;
+    state.convo_scroll_start = 50;
+    state.convo_scrollbar = ScrollbarGeometry::layout(track, 100, 50, 50);
+
+    assert!(
+        !state.begin_convo_scrollbar_drag(30, 16),
+        "a press beside the column is not a drag"
+    );
+
+    // Grab the middle of the thumb (rows 10..20) and drag it up: the grabbed row stays under
+    // the pointer instead of jumping to the cursor's absolute position.
+    assert!(state.begin_convo_scrollbar_drag(39, 16));
+    assert_eq!(state.convo_scroll_start, 50, "grabbing alone does not scroll");
+    state.move_convo_scrollbar_to(10);
+    let moved = state.convo_scroll_start;
+    assert!(moved < 50, "dragging up must move towards the head");
+    let geometry = ScrollbarGeometry::layout(track, 100, 50, moved).unwrap();
+    assert!(
+        geometry.holds_thumb(10),
+        "the pointer row must stay on the thumb it grabbed"
+    );
+
+    // The head and the tail are reachable and clamp exactly.
+    state.move_convo_scrollbar_to(0);
+    assert_eq!(state.convo_scroll_start, 0);
+    assert_eq!(state.scroll_from_bottom, 50);
+    state.move_convo_scrollbar_to(u16::MAX);
+    assert_eq!(state.convo_scroll_start, 50);
+    assert_eq!(state.scroll_from_bottom, 0);
+
+    // The drag ends exactly once and later pointer moves are ignored.
+    assert!(state.end_convo_scrollbar_drag());
+    assert!(!state.end_convo_scrollbar_drag());
+    state.move_convo_scrollbar_to(0);
+    assert_eq!(state.convo_scroll_start, 50);
+}
+
+#[test]
+fn timeline_scrollbar_drag_maps_rows_and_takes_over_selection_follow() {
+    let mut state = AppState::new();
+    let track = PaneRect {
+        x: 49,
+        y: 2,
+        width: 1,
+        height: 20,
+    };
+    state.timeline_max_scroll = 60;
+    state.timeline_scrollbar = ScrollbarGeometry::layout(track, 70, 10, 60);
+    state.timeline_follow_selection = true;
+
+    assert!(
+        !state.begin_timeline_scrollbar_drag(40, 20),
+        "a press beside the column is not a drag"
+    );
+    assert!(state.begin_timeline_scrollbar_drag(49, 20));
+    assert!(
+        !state.timeline_follow_selection,
+        "a dragged viewport must not snap back to the selection"
+    );
+
+    // A middle row keeps the pointer on the thumb it grabbed.
+    state.move_timeline_scrollbar_to(11);
+    let start = state.timeline_max_scroll as usize - state.timeline_scroll_from_bottom as usize;
+    assert_eq!(start, 30);
+    let geometry = ScrollbarGeometry::layout(track, 70, 10, start).unwrap();
+    assert!(geometry.holds_thumb(11), "the pointer row must stay on the thumb");
+
+    // The head and tail are reachable and clamp exactly.
+    state.move_timeline_scrollbar_to(track.y);
+    assert_eq!(state.timeline_scroll_from_bottom, 60);
+    state.move_timeline_scrollbar_to(u16::MAX);
+    assert_eq!(state.timeline_scroll_from_bottom, 0);
+
+    assert!(state.end_timeline_scrollbar_drag());
+    assert!(!state.end_timeline_scrollbar_drag());
+    state.move_timeline_scrollbar_to(track.y);
+    assert_eq!(state.timeline_scroll_from_bottom, 0);
 }

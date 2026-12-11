@@ -2,6 +2,7 @@ use super::format::compact_path_label;
 use super::{
     AppState, FocusPane, TimelineChildNode, TimelineEpoch, TimelineNodeKind,
 };
+use crate::scrollbar::ScrollbarDrag;
 
 impl AppState {
     pub fn toggle_epoch_collapsed(&mut self, epoch_idx: usize) {
@@ -86,6 +87,53 @@ impl AppState {
         let cur = self.timeline_scroll_from_bottom.min(self.timeline_max_scroll) as isize;
         let next = (cur + delta_up).clamp(0, self.timeline_max_scroll as isize) as u16;
         self.timeline_scroll_from_bottom = next;
+    }
+
+    /// Starts a sidebar scroll-column drag when `(col, row)` lands on the column drawn by the
+    /// last frame.
+    ///
+    /// Dragging is a scrolling gesture, so focus stays where it is and the focused pane's
+    /// "reveal the selection" pass must not snap the viewport back on the next frame.
+    pub fn begin_timeline_scrollbar_drag(&mut self, col: u16, row: u16) -> bool {
+        let Some(geometry) = self.timeline_scrollbar else {
+            return false;
+        };
+        if !geometry.contains(col, row) {
+            return false;
+        }
+        let drag = ScrollbarDrag::new(geometry, row);
+        let max_scroll = self.timeline_max_scroll as usize;
+        let jump = (!drag.on_thumb()).then(|| drag.scroll_start(row, max_scroll));
+        self.selection = None;
+        self.timeline_follow_selection = false;
+        self.timeline_scrollbar_drag = Some(drag);
+        if let Some(start) = jump {
+            self.set_timeline_scroll_start(start);
+        }
+        true
+    }
+
+    /// Follows the pointer during a sidebar drag, clamped to the track.
+    pub fn move_timeline_scrollbar_to(&mut self, row: u16) {
+        let Some(drag) = self.timeline_scrollbar_drag else {
+            return;
+        };
+        let start = drag.scroll_start(row, self.timeline_max_scroll as usize);
+        self.set_timeline_scroll_start(start);
+    }
+
+    /// Ends a sidebar drag, reporting whether one was in flight.
+    pub fn end_timeline_scrollbar_drag(&mut self) -> bool {
+        self.timeline_scrollbar_drag.take().is_some()
+    }
+
+    /// Moves the sidebar viewport to `start`, keeping the offset the renderer measures from in
+    /// sync.
+    fn set_timeline_scroll_start(&mut self, start: usize) {
+        let start = start.min(self.timeline_max_scroll as usize);
+        self.timeline_scroll_from_bottom =
+            self.timeline_max_scroll.saturating_sub(start as u16);
+        self.timeline_follow_selection = false;
     }
 
     pub(super) fn has_timeline_seq(&self, seq: usize) -> bool {

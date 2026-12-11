@@ -1,4 +1,5 @@
 use super::AppState;
+use crate::scrollbar::ScrollbarDrag;
 
 impl AppState {
     /// Scrolls the conversation by `delta_from_bottom` lines, where a positive delta moves
@@ -60,5 +61,55 @@ impl AppState {
             rel_col,
             self.convo_scroll_start.saturating_add(rel_row as usize),
         ))
+    }
+
+    /// Starts a scroll-column drag when `(col, row)` lands on the column drawn by the last
+    /// frame.
+    ///
+    /// A press on the thumb keeps the grabbed point under the pointer; a press on the bare
+    /// track snaps the thumb top to the pointer, which doubles as a jump to that part of the
+    /// log and gives the drag an immediate anchor.
+    pub fn begin_convo_scrollbar_drag(&mut self, col: u16, row: u16) -> bool {
+        let Some(geometry) = self.convo_scrollbar else {
+            return false;
+        };
+        if !geometry.contains(col, row) {
+            return false;
+        }
+        let drag = ScrollbarDrag::new(geometry, row);
+        let jump = (!drag.on_thumb()).then(|| drag.scroll_start(row, self.convo_max_scroll));
+        self.selection = None;
+        self.convo_scrollbar_drag = Some(drag);
+        // Grabbing the thumb leaves the log where it is; only a bare-track press jumps, so
+        // picking the thumb up cannot nudge the viewport by a rounding row.
+        if let Some(start) = jump {
+            self.set_convo_scroll_start(start);
+        }
+        true
+    }
+
+    /// Follows the pointer during a drag, clamped to the track.
+    pub fn move_convo_scrollbar_to(&mut self, row: u16) {
+        let Some(drag) = self.convo_scrollbar_drag else {
+            return;
+        };
+        let start = drag.scroll_start(row, self.convo_max_scroll);
+        self.set_convo_scroll_start(start);
+    }
+
+    /// Ends a drag, reporting whether one was in flight so the release is not also treated as
+    /// the end of a text selection.
+    pub fn end_convo_scrollbar_drag(&mut self) -> bool {
+        self.convo_scrollbar_drag.take().is_some()
+    }
+
+    /// Moves the viewport to `start`, keeping the offset the renderer measures from in sync.
+    fn set_convo_scroll_start(&mut self, start: usize) {
+        let start = start.min(self.convo_max_scroll);
+        self.convo_scroll_start = start;
+        self.scroll_from_bottom = self
+            .convo_max_scroll
+            .saturating_sub(start)
+            .min(u16::MAX as usize) as u16;
     }
 }

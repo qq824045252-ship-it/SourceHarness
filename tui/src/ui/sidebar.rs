@@ -1,4 +1,5 @@
-use crate::state::{ActivityMode, AppState, FocusPane, HitTarget, TimelineNodeKind};
+use crate::scrollbar::ScrollbarGeometry;
+use crate::state::{ActivityMode, AppState, FocusPane, HitTarget, PaneRect, TimelineNodeKind};
 use super::{BG_TOP, BG_SIDEBAR, BORDER_SUBTLE, FG_PRIMARY, FG_MUTED, FG_DIM, FG_FAINT, EMERALD, CYAN, SKY, AMBER, ROSE, to_pane_rect};
 use super::text::{fit_display_width, wrap_plain_to_width, wrap_tagged_lines_exact};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -70,8 +71,10 @@ pub(super) fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState
         );
     frame.render_widget(header, parts[0]);
 
-    // Epoch tree (wrapped + viewport-scrolled to follow bottom or focused selection)
-    let tree_w = parts[1].width.max(1);
+    // Epoch tree (wrapped + viewport-scrolled to follow bottom or focused selection). The last
+    // column is reserved for the scroll lane, so the layout does not flip when a thumb
+    // appears; the lane is only painted while the tree overflows.
+    let tree_w = parts[1].width.saturating_sub(1).max(1);
     let mut visual_tree: Vec<(Line<'static>, Option<HitTarget>)> = Vec::new();
     let mut selected_visual_row: Option<usize> = None;
     let mut flat_idx = 0usize;
@@ -281,6 +284,19 @@ pub(super) fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut AppState
 
     let tree = Paragraph::new(tree_page).style(Style::default().bg(BG_SIDEBAR));
     frame.render_widget(tree, parts[1]);
+
+    if max_start > 0 && parts[1].width > 1 && parts[1].height > 1 {
+        let track = PaneRect {
+            x: parts[1].x.saturating_add(parts[1].width.saturating_sub(1)),
+            y: parts[1].y,
+            width: 1,
+            height: parts[1].height,
+        };
+        if let Some(geometry) = ScrollbarGeometry::layout(track, total_rows, visible_h, start) {
+            super::draw_scroll_column(frame.buffer_mut(), geometry);
+            state.timeline_scrollbar = Some(geometry);
+        }
+    }
 
     // Sidebar footer
     let footer_lines = if focused {

@@ -7,6 +7,7 @@ mod text;
 mod tests;
 
 use crate::state::{format_compact_tokens, ActivityMode, AppState, FocusPane, PaneRect, RunOutcome};
+use crate::scrollbar::ScrollbarGeometry;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -45,6 +46,21 @@ fn to_pane_rect(r: Rect) -> PaneRect {
     }
 }
 
+/// Paints a scroll column straight into the buffer. The conversation and the timeline sidebar
+/// share it so a pane's painted thumb and its hit-tested thumb are always the same cells.
+/// Only the symbol and foreground change: the pane's paragraph already owns the background.
+pub(super) fn draw_scroll_column(buf: &mut ratatui::buffer::Buffer, geometry: ScrollbarGeometry) {
+    let x = geometry.track.x;
+    for row in geometry.track.y..geometry.track.y.saturating_add(geometry.track.height) {
+        let (symbol, color) = if geometry.holds_thumb(row) {
+            ("█", SCROLL_THUMB)
+        } else {
+            ("│", BORDER_SUBTLE)
+        };
+        buf[(x, row)].set_symbol(symbol).set_fg(color);
+    }
+}
+
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
     state.sidebar_pane_area = PaneRect::default();
@@ -52,6 +68,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.top_session_pill_area = PaneRect::default();
     state.sidebar_hits.clear();
     state.timeline_max_scroll = 0;
+    state.timeline_scrollbar = None;
 
     let avail_input_w = area.width.saturating_sub(10).max(16) as usize;
     let visual_input_rows: usize = if state.input.is_empty() {

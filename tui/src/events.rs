@@ -352,6 +352,10 @@ pub(crate) fn handle_mouse(
         return;
     }
 
+    if handle_scrollbar_mouse(state, m) {
+        return;
+    }
+
     match m.kind {
         MouseEventKind::ScrollUp => match state.pointer_pane(m.column, m.row) {
             PointerPane::Sidebar => state.scroll_timeline(3),
@@ -517,9 +521,62 @@ pub(crate) fn handle_mouse(
     }
 }
 
+/// Handles the pane scroll columns before the generic pane dispatch.
+///
+/// The columns own their cells: a press must start a drag instead of a text selection or a
+/// timeline node toggle, and every drag or release that follows must keep tracking the thumb
+/// even after the pointer has left the column. Returns whether the event was consumed.
+fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent) -> bool {
+    if state.focus == FocusPane::Sessions {
+        return false;
+    }
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if state.begin_convo_scrollbar_drag(m.column, m.row) {
+                state.focus = FocusPane::Input;
+                state.pending_rollback = None;
+                return true;
+            }
+            if state.begin_timeline_scrollbar_drag(m.column, m.row) {
+                // Dragging the sidebar is a scrolling gesture; it leaves focus and any pending
+                // rollback confirmation alone.
+                return true;
+            }
+            // A release that happened outside the terminal can leave a drag behind; every
+            // fresh press starts a new interaction.
+            state.convo_scrollbar_drag = None;
+            state.timeline_scrollbar_drag = None;
+            false
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if state.convo_scrollbar_drag.is_some() {
+                state.move_convo_scrollbar_to(m.row);
+                return true;
+            }
+            if state.timeline_scrollbar_drag.is_some() {
+                state.move_timeline_scrollbar_to(m.row);
+                return true;
+            }
+            false
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            state.end_convo_scrollbar_drag() || state.end_timeline_scrollbar_drag()
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            // The wheel takes over from a held thumb instead of dragging against a stale grab.
+            state.convo_scrollbar_drag = None;
+            state.timeline_scrollbar_drag = None;
+            false
+        }
+        _ => false,
+    }
+}
+
 fn open_session_picker(state: &mut AppState, backend: &mut BackendClient) {
     state.focus = FocusPane::Sessions;
     state.pending_rollback = None;
+    state.convo_scrollbar_drag = None;
+    state.timeline_scrollbar_drag = None;
     state.session_picker.mode = SessionModalMode::Browse;
     state.session_picker.filter.clear();
     if let Err(err) = backend.send_list_sessions(state.session_picker.include_archived) {
@@ -722,5 +779,183 @@ fn handle_session_modal_key(
             state.session_picker.selected_idx = 0;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scrollbar::ScrollbarGeometry;
+    use crate::state::PaneRect;
+    use crossterm::event::MouseEvent;
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// 100 log rows in a 20-row track, 50 rows visible, parked at the tail.
+    fn scrollable_state() -> AppState {
+        let mut state = AppState::new();
+        state.convo_area = PaneRect {
+            x: 0,
+            y: 2,
+            width: 30,
+            height: 20,
+        };
+        state.convo_max_scroll = 50;
+        state.convo_scroll_start = 50;
+        state.convo_scrollbar = ScrollbarGeometry::layout(
+            PaneRect {
+                x: 29,
+                y: 2,
+                width: 1,
+                height: 20,
+            },
+            100,
+            50,
+            50,
+        );
+        state
+    }
+
+    #[test]
+    fn scroll_column_press_drag_and_release_scroll_the_log() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+        assert_eq!(state.convo_scrollbar.unwrap().thumb_y, 12);
+
+        // Pressing the thumb starts a drag without moving the log.
+        let press = mouse(MouseEventKind::Down(MouseButton::Left), column.x, 12);
+        assert!(handle_scrollbar_mouse(&mut state, press));
+        assert!(state.convo_scrollbar_drag.is_some());
+        assert_eq!(state.convo_scroll_start, 50);
+
+        // Dragging to the top row moves the viewport to the head of the log.
+        let to_top = mouse(MouseEventKind::Drag(MouseButton::Left), column.x, column.y);
+        assert!(handle_scrollbar_mouse(&mut state, to_top));
+        assert_eq!(state.convo_scroll_start, 0);
+        assert_eq!(state.scroll_from_bottom, 50);
+
+        // Dragging back to the bottom pins the viewport at the tail.
+        let to_bottom = mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            column.x,
+            column.y + column.height - 1,
+        );
+        assert!(handle_scrollbar_mouse(&mut state, to_bottom));
+        assert_eq!(state.convo_scroll_start, 50);
+        assert_eq!(state.scroll_from_bottom, 0);
+
+        // Release ends the drag, and a later release reaches the selection handler instead.
+        let release = mouse(MouseEventKind::Up(MouseButton::Left), column.x, column.y + 1);
+        assert!(handle_scrollbar_mouse(&mut state, release));
+        assert!(state.convo_scrollbar_drag.is_none());
+        assert!(!handle_scrollbar_mouse(&mut state, release));
+    }
+
+    #[test]
+    fn pressing_the_bare_track_jumps_to_that_part_of_the_log() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+
+        // Row 7 sits above the thumb (rows 12..22), so the press jumps towards the head and
+        // then keeps dragging from that anchor.
+        let jump = mouse(MouseEventKind::Down(MouseButton::Left), column.x, 7);
+        assert!(handle_scrollbar_mouse(&mut state, jump));
+        assert_eq!(state.convo_scroll_start, 25);
+        assert!(state.convo_scrollbar_drag.is_some());
+    }
+
+    #[test]
+    fn ordinary_presses_are_left_to_text_selection() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+
+        // Beside the column and with no drag in flight the handler must not consume anything.
+        assert!(!handle_scrollbar_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), column.x - 1, 7)
+        ));
+        assert!(!handle_scrollbar_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), column.x, 7)
+        ));
+
+        // A drag left behind by a release outside the terminal must not swallow a new press.
+        assert!(handle_scrollbar_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), column.x, 12)
+        ));
+        assert!(!handle_scrollbar_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), column.x - 1, 7)
+        ));
+        assert!(
+            state.convo_scrollbar_drag.is_none(),
+            "a press elsewhere starts a new interaction"
+        );
+
+        // The session modal owns the pointer while it is open.
+        state.focus = FocusPane::Sessions;
+        assert!(!handle_scrollbar_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), column.x, 7)
+        ));
+    }
+
+    /// 70 timeline rows in a 20-row sidebar track, 10 visible, parked at the tail.
+    fn with_timeline_scrollbar(mut state: AppState) -> AppState {
+        state.timeline_max_scroll = 60;
+        state.timeline_scroll_from_bottom = 0;
+        state.timeline_scrollbar = ScrollbarGeometry::layout(
+            PaneRect {
+                x: 49,
+                y: 2,
+                width: 1,
+                height: 20,
+            },
+            70,
+            10,
+            60,
+        );
+        state
+    }
+
+    #[test]
+    fn sidebar_scroll_column_drags_without_taking_focus() {
+        let mut state = with_timeline_scrollbar(scrollable_state());
+        let column = state
+            .timeline_scrollbar
+            .expect("fixture must overflow")
+            .track;
+        assert_eq!(state.timeline_scrollbar.unwrap().thumb_y, 20);
+
+        // Pressing the thumb starts a drag; the sidebar keeps the keyboard focus it had.
+        let press = mouse(MouseEventKind::Down(MouseButton::Left), column.x, 20);
+        assert!(handle_scrollbar_mouse(&mut state, press));
+        assert!(state.timeline_scrollbar_drag.is_some());
+        assert_eq!(state.focus, FocusPane::Input);
+        assert_eq!(state.timeline_scroll_from_bottom, 0);
+
+        // Dragging to the top row scrolls the tree to its head, and back down to the tail.
+        let to_top = mouse(MouseEventKind::Drag(MouseButton::Left), column.x, column.y);
+        assert!(handle_scrollbar_mouse(&mut state, to_top));
+        assert_eq!(state.timeline_scroll_from_bottom, 60);
+        let to_bottom = mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            column.x,
+            column.y + column.height - 1,
+        );
+        assert!(handle_scrollbar_mouse(&mut state, to_bottom));
+        assert_eq!(state.timeline_scroll_from_bottom, 0);
+
+        let release = mouse(MouseEventKind::Up(MouseButton::Left), column.x, column.y + 1);
+        assert!(handle_scrollbar_mouse(&mut state, release));
+        assert!(state.timeline_scrollbar_drag.is_none());
     }
 }

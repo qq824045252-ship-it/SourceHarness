@@ -223,18 +223,70 @@ fn sidebar_scrolls_to_latest_nodes_when_unfocused() {
         });
     }
     let rendered = render_at(110, 22, &mut state);
-    assert!(rendered.contains("file_30.rs"), "latest timeline node must stay visible");
+    // The scroll lane takes one column from every label, so nodes are matched by their stable
+    // prefix rather than the full path.
+    assert!(rendered.contains("file_30"), "latest timeline node must stay visible");
 
     // Scrolling timeline up must reach earlier nodes independently of selection/focus.
     state.scroll_timeline(100);
     let top_view = render_at(110, 22, &mut state);
     assert!(top_view.contains("E0"), "scrolling timeline up must reach the top epoch");
-    assert!(!top_view.contains("file_30.rs"));
+    assert!(!top_view.contains("file_30"));
 
     // Scrolling back down must immediately return toward the latest nodes.
     state.scroll_timeline(-100);
     let bottom_view = render_at(110, 22, &mut state);
-    assert!(bottom_view.contains("file_30.rs"));
+    assert!(bottom_view.contains("file_30"));
+}
+
+#[test]
+fn sidebar_scroll_column_is_drawn_in_a_reserved_lane_and_drags() {
+    let mut state = sample_state();
+    for i in 1..=30 {
+        state.apply_wire(WireEvent::ToolCall {
+            turn: 2,
+            event_seq: 100 + i * 2,
+            checkpoint_seq: Some(99 + i * 2),
+            workspace_changed: true,
+            name: "edit".to_owned(),
+            arguments: format!(r#"{{"path":"src/file_{i:02}.rs"}}"#),
+            status: "ok".to_owned(),
+            delivery: None,
+            result_ref: None,
+            error_code: None,
+            response_bytes: 32,
+            duration_ms: 4,
+        });
+    }
+
+    let tail_buffer = render_buffer(110, 22, &mut state);
+    let tail = state
+        .timeline_scrollbar
+        .expect("overflowing timeline draws a column");
+    let x = tail.track.x;
+    assert_eq!(
+        x,
+        state.sidebar_area.x + state.sidebar_area.width - 1,
+        "the scroll lane is the sidebar's last column"
+    );
+    assert_eq!(tail_buffer[(x, tail.thumb_y)].symbol(), "█");
+    assert_eq!(
+        state.hit_at(x, state.sidebar_area.y),
+        None,
+        "the scroll lane never belongs to a timeline row"
+    );
+
+    // Grab the thumb and drag it to the top of the track: the tree rewinds to its head and the
+    // repainted thumb lands where the pointer holds it.
+    assert!(state.begin_timeline_scrollbar_drag(x, tail.thumb_y));
+    state.move_timeline_scrollbar_to(tail.track.y);
+    let head_buffer = render_buffer(110, 22, &mut state);
+    let head = state
+        .timeline_scrollbar
+        .expect("column stays drawn");
+    assert_eq!(head.thumb_y, head.track.y);
+    assert_eq!(head_buffer[(x, head.track.y)].symbol(), "█");
+    assert!(state.end_timeline_scrollbar_drag());
 }
 
 #[test]
@@ -570,6 +622,58 @@ fn scroll_column_appears_only_when_the_log_overflows() {
         tall_col.contains('█'),
         "overflowing log needs a visible thumb: {tall_col:?}"
     );
+}
+
+#[test]
+fn scroll_column_thumb_is_drawn_where_a_drag_can_grab_it() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    state.entries.push(ConversationEntry::Assistant {
+        text: (1..=80)
+            .map(|i| format!("drag-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        streaming: false,
+    });
+
+    let tail_buffer = render_buffer(80, 20, &mut state);
+    let tail = state.convo_scrollbar.expect("overflowing log draws a column");
+    let x = tail.track.x;
+    let column = |buffer: &ratatui::buffer::Buffer| -> String {
+        (tail.track.y..tail.track.y + tail.track.height)
+            .map(|y| buffer[(x, y)].symbol().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        tail.thumb_y,
+        tail.track.y + tail.track.height - tail.thumb_height,
+        "the thumb starts at the tail, where the log opens"
+    );
+    assert_eq!(tail_buffer[(x, tail.thumb_y)].symbol(), "█");
+    assert!(column(&tail_buffer).chars().all(|c| c == '│' || c == '█'));
+
+    // Grab the thumb and drag it to the top of the track: the head of the log scrolls in and
+    // the repainted thumb sits on the row the pointer holds.
+    assert!(state.begin_convo_scrollbar_drag(x, tail.thumb_y));
+    state.move_convo_scrollbar_to(tail.track.y);
+    let head_buffer = render_buffer(80, 20, &mut state);
+    let head = state.convo_scrollbar.expect("column stays drawn");
+    assert_eq!(head.thumb_y, head.track.y);
+    assert_eq!(head_buffer[(x, head.track.y)].symbol(), "█");
+    assert_eq!(head_buffer[(x, head.track.y + 1)].symbol(), "│");
+
+    // Dragging back to the last row returns to the tail and releasing ends the drag.
+    state.move_convo_scrollbar_to(tail.track.y + tail.track.height - 1);
+    let bottom_buffer = render_buffer(80, 20, &mut state);
+    let bottom = state.convo_scrollbar.expect("column stays drawn");
+    assert_eq!(
+        bottom.thumb_y,
+        bottom.track.y + bottom.track.height - bottom.thumb_height
+    );
+    assert_eq!(bottom_buffer[(x, bottom.thumb_y)].symbol(), "█");
+    assert!(state.end_convo_scrollbar_drag());
+    assert!(state.convo_scrollbar_drag.is_none());
 }
 
 #[test]

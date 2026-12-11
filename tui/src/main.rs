@@ -1,6 +1,7 @@
 mod clipboard;
 mod events;
 mod protocol;
+mod scrollbar;
 mod state;
 mod ui;
 #[cfg(any(windows, test))]

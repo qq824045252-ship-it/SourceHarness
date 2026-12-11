@@ -6,6 +6,7 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+use crate::scrollbar::{ScrollbarDrag, ScrollbarGeometry};
 pub use format::{format_compact_tokens, slice_by_display_cols, summarize_tool_group};
 
 use source_harness::session::{order_session_tree, SessionSummary, SessionTreeRow};
@@ -218,11 +219,19 @@ impl AppState {
     /// through to pane focus instead of a row.
     pub fn hit_at(&self, col: u16, row: u16) -> Option<HitTarget> {
         if self.sidebar_area.contains(col, row) {
+            // The sidebar's last column is the scroll lane, never content.
+            if col == self.sidebar_area.x.saturating_add(self.sidebar_area.width.saturating_sub(1)) {
+                return None;
+            }
             self.sidebar_hits
                 .get((row - self.sidebar_area.y) as usize)
                 .copied()
                 .flatten()
         } else if self.convo_area.contains(col, row) {
+            // The conversation's last column is the scroll lane, never content.
+            if col == self.convo_area.x.saturating_add(self.convo_area.width.saturating_sub(1)) {
+                return None;
+            }
             self.convo_hits
                 .get((row - self.convo_area.y) as usize)
                 .copied()
@@ -345,9 +354,18 @@ pub struct AppState {
     pub convo_max_scroll: usize,
     /// Absolute visual row of every own-prompt band, for Ctrl+Up / Ctrl+Down jumps.
     pub convo_user_rows: Vec<usize>,
+    /// Geometry of the conversation scroll column drawn by the last frame, so the mouse
+    /// handler can hit-test the exact thumb the reader sees.
+    pub convo_scrollbar: Option<ScrollbarGeometry>,
+    /// The conversation scroll-column drag in flight, if any.
+    pub convo_scrollbar_drag: Option<ScrollbarDrag>,
     pub sidebar_hits: Vec<Option<HitTarget>>,
     pub timeline_scroll_from_bottom: u16,
     pub timeline_max_scroll: u16,
+    /// Geometry of the sidebar scroll column drawn by the last frame.
+    pub timeline_scrollbar: Option<ScrollbarGeometry>,
+    /// The sidebar scroll-column drag in flight, if any.
+    pub timeline_scrollbar_drag: Option<ScrollbarDrag>,
     pub timeline_follow_selection: bool,
     pub selection: Option<TextSelection>,
     pub copy_toast: Option<(String, Instant)>,
@@ -414,9 +432,13 @@ impl AppState {
             convo_scroll_start: 0,
             convo_max_scroll: 0,
             convo_user_rows: Vec::new(),
+            convo_scrollbar: None,
+            convo_scrollbar_drag: None,
             sidebar_hits: Vec::new(),
             timeline_scroll_from_bottom: 0,
             timeline_max_scroll: 0,
+            timeline_scrollbar: None,
+            timeline_scrollbar_drag: None,
             timeline_follow_selection: false,
             selection: None,
             copy_toast: None,
@@ -456,8 +478,12 @@ impl AppState {
         self.convo_scroll_start = 0;
         self.convo_max_scroll = 0;
         self.convo_user_rows.clear();
+        self.convo_scrollbar = None;
+        self.convo_scrollbar_drag = None;
         self.selected_timeline_idx = 0;
         self.timeline_scroll_from_bottom = 0;
+        self.timeline_scrollbar = None;
+        self.timeline_scrollbar_drag = None;
         self.timeline_follow_selection = false;
         self.step_in_turn = 0;
         self.run_start_turns = 0;
@@ -534,11 +560,16 @@ impl AppState {
         if self.sidebar_user_override.is_none() {
             self.sidebar_open = cols >= 100;
         }
+        // The track moves and the log rewraps; a drag started against the old layout cannot
+        // map rows to content any more.
+        self.convo_scrollbar_drag = None;
+        self.timeline_scrollbar_drag = None;
     }
 
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_open = !self.sidebar_open;
         self.sidebar_user_override = Some(self.sidebar_open);
+        self.timeline_scrollbar_drag = None;
         if !self.sidebar_open && self.focus == FocusPane::Timeline {
             self.focus = FocusPane::Input;
             self.pending_rollback = None;

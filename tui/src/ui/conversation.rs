@@ -1,5 +1,6 @@
-use crate::state::{summarize_tool_group, ActivityMode, AppState, ConversationEntry, HitTarget, RunOutcome};
-use super::{BG_MAIN, BG_TOP, BG_USER, FG_USER, SCROLL_THUMB, BORDER_SUBTLE, FG_PRIMARY, FG_MUTED, FG_DIM, FG_FAINT, EMERALD, SKY, AMBER, ROSE, to_pane_rect};
+use crate::scrollbar::ScrollbarGeometry;
+use crate::state::{summarize_tool_group, ActivityMode, AppState, ConversationEntry, HitTarget, PaneRect, RunOutcome};
+use super::{BG_MAIN, BG_TOP, BG_USER, FG_USER, BORDER_SUBTLE, FG_PRIMARY, FG_MUTED, FG_DIM, FG_FAINT, EMERALD, SKY, AMBER, ROSE, to_pane_rect};
 use super::text::{clip_chars, render_markdown_lines, line_plain_text, apply_selection_highlight, wrap_lines_exact};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -305,28 +306,21 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     frame.render_widget(convo, chunks[0]);
     fill_prompt_bands(frame.buffer_mut(), chunks[0], band_w, &band_rows[start..end]);
 
-    // Scroll column: shows how much log sits above and below the viewport.
+    // Scroll column: shows how much log sits above and below the viewport, and only exists
+    // while the log overflows. The geometry is kept on the state so the mouse handler
+    // hit-tests the exact thumb that was drawn.
+    state.convo_scrollbar = None;
     if max_scroll > 0 && chunks[0].height > 1 {
-        let track = Rect {
+        let track = PaneRect {
             x: chunks[0].x.saturating_add(chunks[0].width.saturating_sub(1)),
             y: chunks[0].y,
             width: 1,
             height: chunks[0].height,
         };
-        let mut bar_state = ratatui::widgets::ScrollbarState::new(total_lines)
-            .viewport_content_length(visible_height)
-            .position(start);
-        frame.render_stateful_widget(
-            ratatui::widgets::Scrollbar::new(ratatui::widgets::ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("│"))
-                .track_style(Style::default().fg(BORDER_SUBTLE))
-                .thumb_symbol("█")
-                .thumb_style(Style::default().fg(SCROLL_THUMB)),
-            track,
-            &mut bar_state,
-        );
+        if let Some(geometry) = ScrollbarGeometry::layout(track, total_lines, visible_height, start) {
+            super::draw_scroll_column(frame.buffer_mut(), geometry);
+            state.convo_scrollbar = Some(geometry);
+        }
     }
 
     // Mutually-exclusive inline activity line
