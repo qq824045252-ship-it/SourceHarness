@@ -19,6 +19,12 @@
   instead of one combined sentence, and the `job wait` cap is a single shared
   constant (`JOB_WAIT_MAX_SECONDS`) rendered into both the model-visible
   schema and the session clamp.
+- Pre-tag review fixes: the suite-pipe rejection only matches `cargo test` /
+  `cargo nextest` — `cargo tree | head`, `cargo check | head`, `cargo build |
+  tail` and other non-test subcommands stay allowed (they have no aggregate
+  `test result:` lines to lose). The `JOB_STARTED` buffering hint now verifies
+  a real `|` before the trailing consumer, so `cmd && tail build.log` chains
+  no longer trigger it.
 
 ### Added
 
@@ -29,12 +35,12 @@
   synchronous `mini_shell` backend; background jobs and Git Bash / cmd / sh
   fallbacks cannot observe per-stage exits. Broken-pipe noise is filtered
   (Unix SIGPIPE shapes; a later `head` that exited 0 on any platform).
-- Suite-pipe preflight: `cargo` / `pytest` / `python -m unittest` piped into
-  `tail`/`head` (possibly behind a `grep` filter) is rejected before any
-  snapshot or spawn with `EXEC_SUITE_PIPE` and an `allow_suite_pipe=true`
-  escape hatch, mirroring the `EXEC_IGNORED_DIRECTORY` pattern. Chains
-  (`&&`/`||`/`;`), quoted text, `| grep` filters, and non-suite producers are
-  deliberately not matched.
+- Suite-pipe preflight: `cargo test`/`nextest`, `pytest`, or `python -m
+  unittest` piped into `tail`/`head` (possibly behind a `grep` filter) is
+  rejected before any snapshot or spawn with `EXEC_SUITE_PIPE` and an
+  `allow_suite_pipe=true` escape hatch, mirroring the `EXEC_IGNORED_DIRECTORY`
+  pattern. Chains (`&&`/`||`/`;`), quoted text, `| grep` filters, non-test
+  cargo subcommands, and non-suite producers are deliberately not matched.
 - `JOB_STARTED` carries non-blocking hints: a trailing `tail`/`head`/`sort`/
   `wc` buffers the stream (job poll shows no progress until exit), and a
   cargo job overlapping another job that references `target/` risks the
@@ -46,9 +52,10 @@
 ### Tests
 
 - New regressions: masked-stage reporting (pure filter + builtin pipeline
-  plumbing + receipt surfacing), narrow suite-pipe detection (12 shapes),
-  background rejection before spawn, job-start hints in both contention
-  directions, guard progress exemption, and exe staging byte-identity.
+  plumbing + receipt surfacing), narrow suite-pipe detection (17 shapes incl.
+  non-test cargo subcommands), background rejection before spawn, job-start
+  hints in both contention directions plus chain-separator negatives, guard
+  progress exemption, and exe staging byte-identity.
 
 ## v2.7.2 — 2026-12-10
 

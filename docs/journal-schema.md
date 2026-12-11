@@ -56,7 +56,7 @@
 | 工具 | `tool_attempt` | `operation`（如 `1.2.1`）、`round`、`call_id`、`name`、`arguments`（blob 引用） |
 | | `tool_result` | `operation`、`attempt`（= attempt 事件 seq）、`round`、`name`、`output`（完整回执 blob）、`model_output`（模型实际看到的文本 blob）、`status`、`code`、`elapsed_ms`、`guard`、`live_observation`、可选 `read_range`/`live_observations` |
 | 变更回执 | `edit_intent` / `edit_receipt`、`changeset_intent` / `changeset_receipt`、`changeset_recovery` | `operation`、`status`、`revision`、路径与 diff |
-| 执行 | `exec_intent` / `exec_receipt` | `operation`、`command`/`argv`、`read_only`、`before_workspace_revision`、`workspace_revision`、`changed`、`exit_code`、`streams`（blob 引用）、`preview`（内联）、`result_ref`、`total_bytes`、可选 `pipeline_stage_failures`（v2.7.3：被末段 exit 0 掩盖的失败管道段，`[{command, exit_code}]`，仅 mini_shell 后端） |
+| 执行 | `exec_intent` / `exec_receipt` | `operation`、`command`/`argv`、`read_only`、`before_workspace_revision`、`workspace_revision`、`changed`、`exit_code`、`streams`（blob 引用）、`preview`（内联）、`result_ref`、`total_bytes`、可选 `pipeline_stage_failures`（v2.7.3：被末段 exit 0 掩盖的失败管道段，`[{command, exit_code}]`，仅同步 mini_shell 后端——background job 与 Git Bash/cmd/sh fallback 拿不到逐段退出码，恒为空） |
 | 后台 | `job_started` / `job_finished` / `job_nudge` | `job_id`（`b1`…）、`label`、`timeout_seconds`、`read_only` |
 | 验证/回滚 | `validation_intent` / `validation_receipt`、`rollback_intent` / `rollback_receipt` | `check`、`passed`、`from`/`target`、`paths` |
 | 产物 | `artifact` | `result_ref`（`r<seq>`）、`source`、`revision`（blob 引用）、`bytes` |

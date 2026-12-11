@@ -207,11 +207,32 @@ struct Args {
     background: bool,
 }
 
-/// True for a command segment that runs a test/build suite whose summary the
-/// kernel distills: cargo, pytest (incl. `python -m pytest`), unittest.
+/// True for a command segment that runs a test suite with aggregate summary
+/// lines: `cargo test` / `cargo nextest`, pytest (incl. `python -m pytest`),
+/// unittest. Other cargo subcommands (`check`/`build`/`tree`/`metadata`/
+/// `clippy`) are deliberately excluded — piping them into `head` to read the
+/// first errors or a dependency tree is legitimate, and they have no
+/// `test result:` aggregates to lose.
 fn is_suite_segment(segment: &str) -> bool {
-    if matches!(output::detect_tool_from_command(segment), output::ToolFamily::Cargo | output::ToolFamily::Pytest) {
-        return true;
+    match output::detect_tool_from_command(segment) {
+        output::ToolFamily::Pytest => return true,
+        output::ToolFamily::Cargo => {
+            let mut tokens = segment.split_ascii_whitespace().map(|t| t.trim_matches(['"', '\'']));
+            // Skip inline KEY=VAL assignments, then the cargo program itself.
+            for token in tokens.by_ref() {
+                let base = token.rsplit(['/', '\\']).next().unwrap_or(token).to_ascii_lowercase();
+                if base == "cargo" || base == "cargo.exe" {
+                    break;
+                }
+                if !token.contains('=') {
+                    return false;
+                }
+            }
+            // First non-flag word is the subcommand (`+toolchain` pins skipped).
+            let subcommand = tokens.find(|t| !t.starts_with('-') && !t.starts_with('+'));
+            return matches!(subcommand, Some("test") | Some("nextest"));
+        }
+        _ => {}
     }
     let mut tokens = segment.split_ascii_whitespace().map(|t| t.trim_matches(['"', '\'']));
     let Some(program) = tokens.next() else { return false; };
@@ -1030,12 +1051,19 @@ impl PreparedBackground {
             let segments = split_shell_segments(cmd);
             if segments.len() > 1 {
                 let last = segments[segments.len() - 1];
-                let consumer = last.split_ascii_whitespace().next().unwrap_or("").trim_matches(['"', '\'']);
-                let base = consumer.rsplit(['/', '\\']).next().unwrap_or(consumer).to_ascii_lowercase();
-                if matches!(base.as_str(), "tail" | "tail.exe" | "head" | "head.exe" | "sort" | "sort.exe" | "wc" | "wc.exe") {
-                    hints.push(format!(
-                        "The trailing `{base}` buffers the whole stream: job poll/wait will show no output until the command finishes. Drop the pipe for live progress; exec distills and folds the full log behind result_ref."
-                    ));
+                let prev = segments[segments.len() - 2];
+                // Only a real pipe buffers the stream: `cmd && tail build.log`
+                // reads a file after the chain and must not get the hint.
+                let prev_end = (prev.as_ptr() as usize + prev.len()) - cmd.as_ptr() as usize;
+                let last_start = last.as_ptr() as usize - cmd.as_ptr() as usize;
+                if cmd[prev_end..last_start].trim() == "|" {
+                    let consumer = last.split_ascii_whitespace().next().unwrap_or("").trim_matches(['"', '\'']);
+                    let base = consumer.rsplit(['/', '\\']).next().unwrap_or(consumer).to_ascii_lowercase();
+                    if matches!(base.as_str(), "tail" | "tail.exe" | "head" | "head.exe" | "sort" | "sort.exe" | "wc" | "wc.exe") {
+                        hints.push(format!(
+                            "The trailing `{base}` buffers the whole stream: job poll/wait will show no output until the command finishes. Drop the pipe for live progress; exec distills and folds the full log behind result_ref."
+                        ));
+                    }
                 }
             }
         }
@@ -1486,9 +1514,18 @@ mod tests {
         // The 12-11 trace shapes: suite piped straight into tail/head.
         assert!(suite_pipe_truncation(&cmd("cargo test --workspace --all-targets 2>&1 | tail -35")).is_some());
         assert!(suite_pipe_truncation(&cmd("cargo test 2>&1 | grep -E x | tail -30")).is_some());
+        assert!(suite_pipe_truncation(&cmd("cargo nextest run | head -20")).is_some());
+        assert!(suite_pipe_truncation(&cmd("cargo +nightly test | tail -5")).is_some());
         assert!(suite_pipe_truncation(&cmd("python -m pytest tests | head -20")).is_some());
         assert!(suite_pipe_truncation(&cmd("python -m unittest discover | tail -5")).is_some());
         assert!(suite_pipe_truncation(&cmd("pytest -q | head.exe -20")).is_some());
+        // Non-test cargo subcommands have no `test result:` aggregates to lose:
+        // reading the first errors or a dependency tree through head is legitimate.
+        assert!(suite_pipe_truncation(&cmd("cargo tree | head -20")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cargo check 2>&1 | head -30")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cargo metadata | head")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cargo build | tail -5")).is_none());
+        assert!(suite_pipe_truncation(&cmd("cargo clippy --workspace | tail -5")).is_none());
         // Legitimate filters, chains, quoted text, and non-suite producers stay allowed.
         assert!(suite_pipe_truncation(&cmd("cargo test | grep -E 'test result'")).is_none());
         assert!(suite_pipe_truncation(&cmd("cargo build && tail -5 log.txt")).is_none());
@@ -1550,5 +1587,16 @@ mod tests {
             read_only: false, is_search: false, family: output::ToolFamily::Cargo,
         };
         assert!(plain.start_hints(&[]).is_empty());
+
+        // A chain separator is not a pipe: `tail`/`wc` after `&&` reads a file
+        // and must not trigger the buffering hint.
+        for chained in ["cargo build && tail -n 20 build.log", "cargo test && wc -l report.txt"] {
+            let prep = PreparedBackground {
+                command: Some(chained.to_owned()), argv: None, stdin: None,
+                timeout: 300, label: chained.to_owned(),
+                read_only: false, is_search: false, family: output::ToolFamily::Cargo,
+            };
+            assert!(prep.start_hints(&[]).is_empty(), "{chained}: {:?}", prep.start_hints(&[]));
+        }
     }
 }
