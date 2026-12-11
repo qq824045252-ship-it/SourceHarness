@@ -1,0 +1,21 @@
+{
+  "tasks": 1000,
+  "passed": 1000,
+  "groups": {
+    "chains": [84, 84],
+    "edit_changeset": [50, 50],
+    "edit_errors": [60, 60],
+    "edit_single": [110, 110],
+    "exec_basic": [120, 120],
+    "exec_failure": [80, 80],
+    "protocol_events": [80, 80],
+    "read_batch": [40, 40],
+    "read_errors": [30, 30],
+    "read_file": [110, 110],
+    "read_search": [70, 70],
+    "rollback": [50, 50],
+    "tool_feedback": [6, 6],
+    "validate": [50, 50],
+    "write": [60, 60]
+  }
+}

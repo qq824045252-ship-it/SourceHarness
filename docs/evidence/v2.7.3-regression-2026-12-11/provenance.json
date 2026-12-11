@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-11T06:35:00Z",
+  "version": "2.7.3",
+  "branch": "main",
+  "source_commit": "22d707b91949241696f36107862a8d87d0bc63da",
+  "binary_note": "Built from the working tree immediately before the release commit; tree content identical to 22d707b.",
+  "exe_sha256": "72c6342009fd97885ae11d742dcb35d295acc46f4834cdbed56430d175374de4",
+  "toolchain": {
+    "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "1.102.0 (b5c018a28 2026-12-01) (huacnlee/cargo 0.103.0-2, shared global target cache)",
+    "python": "3.14.5"
+  },
+  "gates": {
+    "clippy": "pass (-D warnings)",
+    "cargo_test": "272 passed / 3 ignored / 0 failed (workspace, all targets)",
+    "repo_invariants": "pass",
+    "script_unittests": "38 pass (6 skipped)",
+    "scripted_corpus": {
+      "corpus": "scripts/harness_tasks.jsonl",
+      "corpus_sha256": "5380cbef475628f0a22a6252e8fc726080c39a215b9c41f34efdd0123f1de9df",
+      "passed": 1000,
+      "total": 1000,
+      "workers": 4,
+      "exe_staging": "scripts/eval_exe.py staged copy (byte-identical; first full corpus run through the staging helper)",
+      "raw_results": "local-only: tmp-eval-v273/results.json"
+    }
+  },
+  "remaining": {
+    "live_1000_regression": "not run this round (needs gateway credentials); v2.7.0 baseline 996/1000 in docs/evidence/v2.4-multiarms-2026-11-30/",
+    "suite_pipe_ab": "EXEC_SUITE_PIPE rejection shipped as the narrow-shape default; a paired live A/B against a warn-only arm is still open per the analysis report"
+  }
+}
