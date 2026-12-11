@@ -123,7 +123,15 @@ pub(super) struct StageFailure {
 }
 
 pub(super) enum WaitOutcome {
-    Finished { code: Option<i32>, stage_codes: Vec<Option<i32>> },
+    Finished {
+        code: Option<i32>,
+        /// Per-stage exit codes, read by the `mini_shell` pipeline backend that
+        /// only runs on Windows. Unix still records the vector (the shared
+        /// waiter fills it) but has no reader, so `-D warnings` must not treat
+        /// it as dead code there.
+        #[cfg_attr(not(windows), allow(dead_code))]
+        stage_codes: Vec<Option<i32>>,
+    },
     TimedOut,
     Cancelled,
 }

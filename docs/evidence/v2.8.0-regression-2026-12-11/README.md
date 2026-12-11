@@ -17,7 +17,8 @@
 
 - 机器：Windows 11；Git Bash `C:\Program Files\Git\bin\bash.exe`；Python 3.14.5
   （uv 管理的 CPython）；探针用 bash 自带 `timeout` 封顶 12 s。
-- 提交：`d8c4887`（main，tag `v2.8.0`），版本 2.8.0。
+- 提交：tag `v2.8.0` 指向的 release 提交（版本 2.8.0）；回归在该提交的干净
+  worktree 上执行，没有夹带工作树里其他人的 TUI 改动。
 - 探针脚本与原始输出：本地 `tmp-v28-probe/`（`tmp-*/` 已被 .gitignore 覆盖；
   按仓库卫生规则不入库）。
 
@@ -76,5 +77,11 @@ worktree 上执行；那些 TUI 改动不属于本版，也未进入任何提交
 ## 未完成项
 
 - **live 1000 题语料与套件管道 A/B**：需要网关凭据，本轮未跑。
-- **推送**：本轮只做本地提交与 tag，`origin/main` 未更新（分支上另有
-  `7a241b6` / `13f2be7` / `4f49649` 三份评测报告提交）。
+
+## 推送后补记
+
+- `origin/main` 与 tag `v2.8.0` 已推送。推送后 CI 在 ubuntu/macos 的
+  `cargo build` 上暴露了一个**与本次行为修复无关**的既有门禁问题：
+  `WaitOutcome::Finished::stage_codes` 只有 Windows 的 mini_shell 后端读取，
+  在 `RUSTFLAGS=-D warnings` 下等于 unix 上的 dead_code（`cbba032` 起就红）。
+  已补 `#[cfg_attr(not(windows), allow(dead_code))]` 并随实现说明归档。
