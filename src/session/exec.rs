@@ -8,7 +8,7 @@ use crate::workspace::WorkspaceContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -45,7 +45,7 @@ fn excluded_directory_reply(directory: &str) -> Value {
         "status": "error",
         "code": "EXEC_IGNORED_DIRECTORY",
         "reason": format!(
-            "`{directory}` is an excluded directory (build/vendor/VCS/output) that workspace snapshots skip. Recursively scanning it is usually minutes of I/O and can time out. Inspect a specific file or subdirectory, or pass allow_large_scan=true if the full scan is intentional."
+            "`{directory}` is an excluded directory (build/vendor/VCS/output) that workspace snapshots skip. Recursively scanning it is usually minutes of I/O and can time out. Prefer `read(pattern=..., glob=...)` (it honors .gitignore), or exclude it explicitly: `--exclude-dir={directory}` for grep, `-g '!{directory}/**'` for rg, `-path ./{directory} -prune` for find. Pass allow_large_scan=true only if the full scan is intentional."
         ),
         "directory": directory,
     })
@@ -766,8 +766,16 @@ enum RootScanKind {
     Ripgrep { no_ignore: bool },
 }
 
+/// A recursive scan that starts at `cwd` (the workspace root unless the
+/// command chain changed directory first).
+struct RootScan {
+    cwd: Option<PathBuf>,
+    kind: RootScanKind,
+}
+
 fn check_scan_segment(
-    program: &str, rest: &[&str], candidates: &mut Vec<String>, root_scans: &mut Vec<RootScanKind>,
+    program: &str, rest: &[&str], cwd: Option<&Path>,
+    candidates: &mut Vec<PathBuf>, root_scans: &mut Vec<RootScan>,
 ) -> bool {
     let name = normalize_prog_stem(program);
     let recursive = match name.as_str() {
@@ -867,6 +875,11 @@ fn check_scan_segment(
 
     let mut scans_root = paths.is_empty();
     for raw in paths {
+        // `*.go` / `./*.rs` only expand to files in the current directory; -r
+        // cannot descend below them, so they are not a root scan.
+        if is_file_name_glob(raw) {
+            continue;
+        }
         if raw == "." || raw == "./" || raw == ".\\" || raw == "*" || raw == "./*" {
             scans_root = true;
             continue;
@@ -878,19 +891,84 @@ fn check_scan_segment(
         if prefix.is_empty() || prefix == "." {
             scans_root = true;
         } else {
-            candidates.push(prefix.to_owned());
+            let prefix = Path::new(prefix);
+            let resolved = if prefix.is_absolute() {
+                prefix.to_path_buf()
+            } else if let Some(cwd) = cwd {
+                cwd.join(prefix)
+            } else {
+                prefix.to_path_buf()
+            };
+            candidates.push(resolved);
         }
     }
     if scans_root {
-        if name == "rg" {
-            root_scans.push(RootScanKind::Ripgrep { no_ignore: rg_no_ignore });
-        } else if name == "find" {
-            root_scans.push(RootScanKind::IgnoresGitignore { excluded: find_pruned_dirs });
-        } else {
-            root_scans.push(RootScanKind::IgnoresGitignore { excluded: grep_excluded });
+        if let Some(cwd) = cwd {
+            let kind = if name == "rg" {
+                RootScanKind::Ripgrep { no_ignore: rg_no_ignore }
+            } else if name == "find" {
+                RootScanKind::IgnoresGitignore { excluded: find_pruned_dirs }
+            } else {
+                RootScanKind::IgnoresGitignore { excluded: grep_excluded }
+            };
+            root_scans.push(RootScan { cwd: Some(cwd.to_path_buf()), kind });
         }
     }
     true
+}
+
+/// A glob whose filename part has a suffix expands to files in one directory,
+/// so `grep -r` cannot descend below it. `**` is a real recursive glob and is
+/// deliberately excluded.
+fn is_file_name_glob(raw: &str) -> bool {
+    if raw.contains("**") {
+        return false;
+    }
+    let name = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    if !name.contains(['*', '?']) {
+        return false;
+    }
+    let Some((_, suffix)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !suffix.is_empty() && !suffix.contains(['*', '?', '/', '\\', '{', '}'])
+}
+
+/// Tracks `cd` through a shell chain. A path we cannot resolve (bare `cd`,
+/// `cd -`, multiple arguments) leaves the cwd unknown and disables root-scan
+/// protection rather than guessing.
+fn apply_cd(current: Option<&Path>, args: &[&str]) -> Option<PathBuf> {
+    let mut paths = args.iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .map(|arg| arg.trim_matches(['"', '\'']));
+    let path = paths.next()?;
+    if path.is_empty() || path == "-" || paths.next().is_some() {
+        return None;
+    }
+    let path = Path::new(path);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        current?.join(path)
+    };
+    Some(crate::workspace::canonicalize_clean(&joined).unwrap_or(joined))
+}
+
+fn scan_script(
+    script: &str, mut cwd: Option<PathBuf>,
+    candidates: &mut Vec<PathBuf>, root_scans: &mut Vec<RootScan>,
+) -> bool {
+    let mut recursive = false;
+    for segment in split_shell_segments(script) {
+        let words: Vec<&str> = command_tokens(segment).collect();
+        let Some((program, rest)) = words.split_first() else { continue; };
+        if normalize_prog_stem(program) == "cd" {
+            cwd = apply_cd(cwd.as_deref(), rest);
+            continue;
+        }
+        recursive |= check_scan_segment(program, rest, cwd.as_deref(), candidates, root_scans);
+    }
+    recursive
 }
 
 /// Recursive scans of an ignored build/output directory are what turned a
@@ -899,78 +977,76 @@ fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<String>
     let mut recursive = false;
     let mut candidates = Vec::new();
     let mut root_scans = Vec::new();
+    let initial_cwd = Some(ctx.root().to_path_buf());
     if let Some(command) = args.command.as_deref() {
-        for segment in split_shell_segments(command) {
-            let words: Vec<&str> = command_tokens(segment).collect();
-            let Some((program, rest)) = words.split_first() else { continue; };
-            recursive |= check_scan_segment(program, rest, &mut candidates, &mut root_scans);
-        }
+        recursive |= scan_script(command, initial_cwd, &mut candidates, &mut root_scans);
     } else if let Some(argv) = args.argv.as_deref() {
         if let Some(first) = argv.first() {
             let program = Path::new(first);
             if let Some(script) = super::runner::unwrap_posix_shell_launch(program, &argv[1..]) {
-                for segment in split_shell_segments(script) {
-                    let words: Vec<&str> = command_tokens(segment).collect();
-                    let Some((prog, rest)) = words.split_first() else { continue; };
-                    recursive |= check_scan_segment(prog, rest, &mut candidates, &mut root_scans);
-                }
+                recursive |= scan_script(script, initial_cwd, &mut candidates, &mut root_scans);
             } else {
                 let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-                recursive |= check_scan_segment(first, &rest, &mut candidates, &mut root_scans);
+                recursive |= check_scan_segment(
+                    first, &rest, Some(ctx.root()), &mut candidates, &mut root_scans,
+                );
             }
         }
     }
     if !recursive { return None; }
     let ignore = super::ignore::Ignore::read(ctx.root());
-    if let Some(direct) = candidates.into_iter().find_map(|raw| {
-        let path = if Path::new(&raw).is_absolute() {
-            crate::workspace::canonicalize_clean(Path::new(&raw)).ok()?
-        } else {
-            ctx.root().join(&raw)
-        };
-        if !path.is_dir() { return None; }
-        let rel = if Path::new(&raw).is_absolute() {
-            let stripped = path.strip_prefix(ctx.root()).ok()?;
-            if stripped.as_os_str().is_empty() {
-                root_scans.push(RootScanKind::IgnoresGitignore { excluded: Vec::new() });
-                return None;
-            }
-            stripped.to_string_lossy().replace('\\', "/")
-        } else {
-            raw.replace('\\', "/")
-        };
-        let rel = rel.trim_start_matches("./").trim_end_matches('/');
-        (!rel.is_empty() && ignore.ignored(rel, true)).then(|| rel.to_owned())
-    }) {
-        return Some(direct);
+    for candidate in candidates {
+        let Ok(path) = crate::workspace::canonicalize_clean(&candidate) else { continue; };
+        if !path.is_dir() { continue; }
+        let Ok(rel) = path.strip_prefix(ctx.root()) else { continue; };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() {
+            root_scans.push(RootScan {
+                cwd: Some(path),
+                kind: RootScanKind::IgnoresGitignore { excluded: Vec::new() },
+            });
+            continue;
+        }
+        if ignore.ignored(&rel, true) {
+            return Some(rel);
+        }
     }
-    if root_scans.is_empty() { return None; }
-    let Ok(entries) = std::fs::read_dir(ctx.root()) else { return None; };
-    let mut heavy_present: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_owned();
-            if e.file_type().ok()?.is_dir()
-                && HEAVY_BUILD_DIRS.iter().any(|h| name.eq_ignore_ascii_case(h))
-            {
-                Some(name)
-            } else {
-                None
-            }
-        })
-        .collect();
-    heavy_present.sort();
     for scan in root_scans {
-        for dir in &heavy_present {
-            match &scan {
+        let Some(cwd) = scan.cwd else { continue; };
+        let Ok(cwd) = crate::workspace::canonicalize_clean(&cwd) else { continue; };
+        // A scan outside the workspace cannot touch workspace snapshots and
+        // must not be judged against this workspace's build directories.
+        let Ok(rel) = cwd.strip_prefix(ctx.root()) else { continue; };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if !rel.is_empty() && ignore.ignored(&rel, true) {
+            return Some(rel);
+        }
+        let Ok(entries) = std::fs::read_dir(&cwd) else { continue; };
+        let mut heavy_present: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                if e.file_type().ok()?.is_dir()
+                    && HEAVY_BUILD_DIRS.iter().any(|h| name.eq_ignore_ascii_case(h))
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        heavy_present.sort();
+        for dir in heavy_present {
+            let dir_rel = if rel.is_empty() { dir.clone() } else { format!("{rel}/{dir}") };
+            match &scan.kind {
                 RootScanKind::IgnoresGitignore { excluded } => {
-                    if !excluded.iter().any(|ex| ex.eq_ignore_ascii_case(dir)) {
-                        return Some(dir.clone());
+                    if !excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&dir)) {
+                        return Some(dir_rel);
                     }
                 }
                 RootScanKind::Ripgrep { no_ignore } => {
-                    if *no_ignore || !ignore.ignored_by_gitignore(dir, true) {
-                        return Some(dir.clone());
+                    if *no_ignore || !ignore.ignored_by_gitignore(&dir_rel, true) {
+                        return Some(dir_rel);
                     }
                 }
             }
@@ -1541,6 +1617,30 @@ mod tests {
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("find . -path ./out -prune -o -name '*.rs'")), None);
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("grep -rn --exclude-dir=out foo .")), None);
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg foo src/")), None);
+
+        // A filename glob expands to direct files only; it is not a root scan.
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("grep -rn foo *.go")), None);
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("grep -rn foo ./*.rs")), None);
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("grep -rn foo **/*.go")).as_deref(), Some("out"));
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("grep -rn --include=*.go foo .")).as_deref(),
+            Some("out"),
+            "--include still walks excluded directories before filtering"
+        );
+
+        // `cd` changes which directory a root scan starts from.
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd(&format!("cd \"{}\" && grep -rn foo .", outside.path().display()))),
+            None,
+            "a scan outside the workspace must not be judged against this workspace's build dirs"
+        );
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("cd src && grep -rn foo .")), None);
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("cd out && grep -rn foo .")).as_deref(),
+            Some("out"),
+            "entering an excluded directory and scanning it is still a recursive scan of it"
+        );
 
         // Pruning only `out` must NOT bypass root scan protection when `vendor` also exists.
         std::fs::create_dir_all(dir.path().join("vendor")).unwrap();
