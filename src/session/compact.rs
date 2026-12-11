@@ -320,6 +320,13 @@ pub(super) fn present_with_ranges(tool: &str, result: &Value, warning: Option<&V
     Presented { text: json!(format!("{text}{footer}")), shown_ranges }
 }
 
+/// A `result_ref` (`r1023`) passed as `path` cannot exist on disk; the output
+/// it names is already stored, so the hint must redirect to `result_ref`.
+fn is_result_ref(path: &str) -> bool {
+    path.strip_prefix('r')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Render one tool result. The second value is the number of content bytes
 /// actually included for a live read source, so callers can record exactly
 /// what the model saw instead of the range that was merely requested.
@@ -437,13 +444,21 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usi
         }
         _ => {
             let code = result["code"].as_str().unwrap_or("TOOL_ERROR");
-            let mut reason = result["reason"].as_str().unwrap_or("Inspect the workspace.");
+            let mut reason = result["reason"].as_str().unwrap_or("Inspect the workspace.").to_owned();
             if code == "REVISION_CONFLICT" {
                 reason = if result["current_revision"].is_null() {
-                    "The live file is absent. Read the path to confirm before recreating it."
-                } else { "The live file differs from the observed version. Read it before writing." };
+                    "The live file is absent. Read the path to confirm before recreating it.".to_owned()
+                } else { "The live file differs from the observed version. Read it before writing.".to_owned() };
             } else if code == "FILE_NOT_FOUND" && tool == "read" {
-                reason = "The live file is absent. Use write if the task calls for creating it.";
+                // `r1023` is a stored-output reference, not a workspace path:
+                // pointing at `write` sends the model to create a file named
+                // after a receipt it already has.
+                reason = match path.filter(|path| is_result_ref(path)) {
+                    Some(stored) => format!(
+                        "The live file is absent. If you meant a stored tool output, call read(result_ref={stored:?}) instead of path."
+                    ),
+                    None => "The live file is absent. Use write if the task calls for creating it.".to_owned(),
+                };
             }
             let mut text = format!("{code}: {reason}");
             if let Some(path) = path { let _ = write!(text, "\nFile: {path:?}"); }
@@ -623,6 +638,25 @@ mod tests {
         let props = &read_def["parameters"]["properties"];
         assert!(props.get("line_count").is_some());
         assert!(props.get("glob").is_some());
+    }
+
+    /// `read(path="r1023")` is a receipt reference, not a file. Telling the
+    /// model to `write` that path creates `r1023` on disk and loses the output
+    /// it actually wanted.
+    #[test]
+    fn a_missing_receipt_shaped_path_points_at_result_ref() {
+        let (_dir, ctx, mut journal) = test_ctx_and_journal();
+        let result = read(&ctx, &mut journal, 1, &json!({"path": "r1023"})).unwrap();
+        assert_eq!(result["code"], "FILE_NOT_FOUND", "{result}");
+        let shown = present("read", &result, None);
+        let text = shown.as_str().unwrap();
+        assert!(text.contains("read(result_ref=\"r1023\")"), "{text}");
+        assert!(!text.contains("Use write"), "{text}");
+
+        let missing = read(&ctx, &mut journal, 1, &json!({"path": "src/absent.rs"})).unwrap();
+        let text = present("read", &missing, None).as_str().unwrap().to_owned();
+        assert!(text.contains("Use write"), "{text}");
+        assert!(!text.contains("result_ref="), "{text}");
     }
 
     #[test]
