@@ -18,3 +18,6 @@ reports/*tool-calls*.csv
 reports/*tool-calls*.jsonl
 reports/verify-*.md
 reports/local-archive/
+# Stray snapshot/backup archives of the source tree are workspace copies:
+# they stay local, the working tree itself is what Git tracks.
+/src/*.zip
