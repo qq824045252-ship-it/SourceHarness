@@ -105,6 +105,8 @@ struct AgentProcess {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
+    stderr: Arc<Mutex<Vec<String>>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AgentProcess {
@@ -117,11 +119,20 @@ impl AgentProcess {
             .env_remove("SOURCE_HARNESS_MODEL_PROFILE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr_sink = stderr.clone();
+        let stderr_pipe = child.stderr.take().unwrap();
+        let stderr_reader = std::thread::spawn(move || {
+            for line in BufReader::new(stderr_pipe).lines() {
+                let Ok(line) = line else { break };
+                stderr_sink.lock().unwrap().push(line);
+            }
+        });
         let (sender, lines) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -135,6 +146,8 @@ impl AgentProcess {
             child,
             stdin,
             lines,
+            stderr,
+            stderr_reader: Some(stderr_reader),
         }
     }
 
@@ -181,14 +194,14 @@ impl AgentProcess {
         }
     }
 
-    fn shutdown(mut self) {
+    fn shutdown(mut self) -> String {
         drop(self.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match self.child.try_wait().unwrap() {
                 Some(status) => {
                     assert!(status.success(), "acp exited with {status}");
-                    return;
+                    break;
                 }
                 None if Instant::now() >= deadline => {
                     let _ = self.child.kill();
@@ -197,6 +210,10 @@ impl AgentProcess {
                 None => std::thread::sleep(Duration::from_millis(50)),
             }
         }
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
+        self.stderr.lock().unwrap().join("\n")
     }
 }
 
@@ -207,6 +224,7 @@ fn acp_stdio_round_trip_and_cancel() {
     let (gateway, _requests) = start_gateway(vec![
         vec![answer("hello from acp")],
         vec![function_call("exec", json!({"command": long_command()}))],
+        vec![answer("after cancel")],
     ]);
     let mut agent = AgentProcess::spawn(&gateway, home.path());
 
@@ -274,13 +292,32 @@ fn acp_stdio_round_trip_and_cancel() {
     let cancelled = agent.read_until_response(4, &mut cancel_updates);
     assert_eq!(cancelled["result"]["stopReason"], "cancelled", "{cancelled}");
 
+    // A cancelled turn must not poison the next prompt in the same process.
+    let mut after_cancel = Vec::new();
     agent.send(json!({
         "jsonrpc": "2.0",
         "id": 5,
+        "method": "session/prompt",
+        "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "continue after cancel"}]}
+    }));
+    let resumed = agent.read_until_response(5, &mut after_cancel);
+    assert_eq!(resumed["result"]["stopReason"], "end_turn", "{resumed}");
+    assert!(
+        after_cancel.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "agent_message_chunk"
+                && update["content"]["text"].as_str().is_some_and(|text| text.contains("after cancel"))
+        }),
+        "the turn after a cancel must run and stream normally: {after_cancel:?}"
+    );
+
+    agent.send(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
         "method": "session/close",
         "params": {"sessionId": session_id}
     }));
-    let closed = agent.read_until_response(5, &mut Vec::new());
+    let closed = agent.read_until_response(6, &mut Vec::new());
     assert!(closed.get("result").is_some(), "{closed}");
 
     agent.shutdown();
@@ -350,5 +387,82 @@ fn resume_keeps_prior_context_in_a_new_process() {
     assert!(
         bodies.iter().any(|body| body.to_string().contains("remember the code word: zebra")),
         "the resumed turn must replay the earlier user message into the model input"
+    );
+}
+
+#[test]
+fn snapshots_disabled_persists_into_a_new_acp_process() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for index in 0..5 {
+        std::fs::write(workspace.path().join(format!("file-{index}.txt")), "seed").unwrap();
+    }
+    std::fs::create_dir_all(workspace.path().join(".sourceharness")).unwrap();
+    std::fs::write(
+        workspace.path().join(".sourceharness/config.json"),
+        r#"{"max_list_entries":3}"#,
+    ).unwrap();
+    let (gateway, _requests) = start_gateway(vec![
+        vec![answer("first turn")],
+        vec![answer("second turn")],
+    ]);
+    let cwd = workspace.path().to_str().unwrap();
+
+    let mut first = AgentProcess::spawn(&gateway, home.path());
+    first.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}}
+    }));
+    first.read_until_response(1, &mut Vec::new());
+    first.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/new",
+        "params": {"cwd": cwd, "mcpServers": []}
+    }));
+    let created = first.read_until_response(2, &mut Vec::new());
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    first.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        "params": {"sessionId": session_id.as_str(), "prompt": [{"type": "text", "text": "first"}]}
+    }));
+    let first_turn = first.read_until_response(3, &mut Vec::new());
+    assert_eq!(first_turn["result"]["stopReason"], "end_turn", "{first_turn}");
+    first.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/close",
+        "params": {"sessionId": session_id.as_str()}
+    }));
+    first.read_until_response(4, &mut Vec::new());
+    let first_stderr = first.shutdown();
+    assert!(
+        first_stderr.contains("workspace snapshots disabled"),
+        "the first turn must report the one-time degradation: {first_stderr}"
+    );
+
+    let mut second = AgentProcess::spawn(&gateway, home.path());
+    second.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}}
+    }));
+    second.read_until_response(1, &mut Vec::new());
+    second.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/resume",
+        "params": {"sessionId": session_id.as_str(), "cwd": cwd, "mcpServers": []}
+    }));
+    let resumed = second.read_until_response(2, &mut Vec::new());
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    second.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        "params": {"sessionId": session_id.as_str(), "prompt": [{"type": "text", "text": "second"}]}
+    }));
+    let second_turn = second.read_until_response(3, &mut Vec::new());
+    assert_eq!(second_turn["result"]["stopReason"], "end_turn", "{second_turn}");
+    second.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/close",
+        "params": {"sessionId": session_id.as_str()}
+    }));
+    second.read_until_response(4, &mut Vec::new());
+    let second_stderr = second.shutdown();
+    assert!(
+        !second_stderr.contains("workspace snapshots disabled"),
+        "a resumed process must reuse the disabled state instead of rescanning: {second_stderr}"
     );
 }

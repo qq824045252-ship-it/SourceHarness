@@ -243,6 +243,9 @@ impl Session {
         let lock = lock::acquire(&ctx.root().join(".sourceharness/workspace.lock"), lock::SESSION_WAIT)
             .map_err(|e| format!("Workspace already has an open SourceHarness session: {}", e.describe()))?;
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
+        if validation::journal_snapshots_disabled(&journal) {
+            ctx.disable_snapshots();
+        }
         let skills = SkillRegistry::load_for_workspace(ctx.root());
         let mcp = if extra_mcp.mcp_servers.is_empty() {
             McpManager::connect_for_workspace(ctx.root())?

@@ -389,6 +389,10 @@ impl Agent {
             return Reply::Immediate(Err(RpcError::new(BUSY, "Session already has a prompt in flight")));
         };
         entry.busy = true;
+        // A cancelled previous turn leaves both flags set; a new prompt starts
+        // a fresh turn and must not inherit that cancellation.
+        entry.cancel_requested.store(false, Ordering::Relaxed);
+        entry.cancel.store(false, Ordering::Relaxed);
         let root = entry.root.clone();
         let config = entry.config.clone();
         let cancel_requested = entry.cancel_requested.clone();

@@ -1684,3 +1684,29 @@ fn read_lists_an_external_directory_one_level_deep() {
     assert_eq!(reply["shallow_listing"], true);
     assert_eq!(reply["directory_entries"], 2);
 }
+
+#[test]
+fn snapshots_disabled_survives_reopening_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    for index in 0..5 {
+        fs::write(root.path().join(format!("file-{index}.txt")), "seed").unwrap();
+    }
+    fs::create_dir_all(root.path().join(".sourceharness")).unwrap();
+    fs::write(root.path().join(".sourceharness/config.json"), r#"{"max_list_entries":3}"#).unwrap();
+
+    let mut session = Session::open(root.path(), "big", Options::default()).unwrap();
+    assert!(!session.ctx.snapshots_disabled());
+    assert_eq!(super::validation::save_workspace_best_effort(&session.ctx, &session.journal).unwrap(), "");
+    assert!(session.ctx.snapshots_disabled());
+    session.journal.append(1, "user", json!({
+        "text": "first",
+        "workspace_revision_at_start": ""
+    })).unwrap();
+    drop(session);
+
+    // MyBuddy starts a fresh process per turn; the reopened session must not
+    // walk the oversized tree again.
+    let reopened = Session::open(root.path(), "big", Options::default()).unwrap();
+    assert!(reopened.ctx.snapshots_disabled());
+    assert_eq!(super::validation::save_workspace_best_effort(&reopened.ctx, &reopened.journal).unwrap(), "");
+}

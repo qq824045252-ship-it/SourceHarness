@@ -234,10 +234,23 @@ fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, reta
 pub fn workspace_version(ctx: &WorkspaceContext, journal: &Journal) -> Result<String, String> { manifest(ctx, journal, None, false) }
 #[allow(dead_code)] // Strict snapshots remain available to validate/tests; ordinary turns degrade.
 pub(super) fn save_workspace(ctx: &WorkspaceContext, journal: &Journal) -> Result<String, String> { manifest(ctx, journal, None, true) }
+/// A durable session records "snapshots disabled" as an empty run-start
+/// revision on its latest `user` event.
+pub(super) fn journal_snapshots_disabled(journal: &Journal) -> bool {
+    journal.events.iter().rev()
+        .find(|event| event.kind == "user")
+        .and_then(|event| event.data["workspace_revision_at_start"].as_str())
+        .is_some_and(str::is_empty)
+}
+
 /// Best-effort checkpoint for ordinary turns: an oversized workspace disables
 /// snapshots once instead of failing every later `edit`/`write`/`exec`.
 pub(super) fn save_workspace_best_effort(ctx: &WorkspaceContext, journal: &Journal) -> Result<String, String> {
     if ctx.snapshots_disabled() { return Ok(String::new()); }
+    if journal_snapshots_disabled(journal) {
+        ctx.disable_snapshots();
+        return Ok(String::new());
+    }
     match manifest_strict(ctx, journal, None, true) {
         Ok(revision) => Ok(revision),
         Err(ManifestError::ExceedsFileLimit { limit, root }) => {
