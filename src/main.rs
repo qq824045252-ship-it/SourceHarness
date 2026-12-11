@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::mpsc;
 
-use source_harness::config::{init_config_dir, init_global_config, load_gateway_config_with_profile};
+use source_harness::config::{
+    init_config_dir, init_global_config, load_gateway_config_with_profile, GatewayOverrides,
+};
 use source_harness::session::{
     self, Commands, EventSink, ExportFormat, JsonlObserver, MetaPatch, Options, OrchestratePlan,
     PruneOptions, Session, SessionSummary,
@@ -262,6 +264,15 @@ fn run_cli() -> Result<(), CliError> {
             let cfg = load_cli_gateway_config(&root, &args[1..])?;
             session::serve_stdio(&root, &name, commands, &cfg).map_err(CliError::from)
         }
+        "acp" => {
+            let vflags = with_gateway_flags(&["--api-key"]);
+            validate_flags(&args[1..], &vflags, &[], &[], false)?;
+            let options = session::AcpOptions {
+                profile: parse_flag(&args[1..], "--profile")?,
+                overrides: gateway_overrides(&args[1..])?,
+            };
+            session::serve_acp(options).map_err(CliError::from)
+        }
         "session" => run_session_subcommand(&args[1..]),
         "history" => {
             validate_flags(&args[1..], &["--root", "--session", "--ref", "--event"], &["--timeline"], &[], false)?;
@@ -438,39 +449,54 @@ fn load_cli_gateway_config(root: &Path, args: &[String]) -> Result<GatewayConfig
     apply_gateway_flags(cfg, args)
 }
 
-fn apply_gateway_flags(mut cfg: GatewayConfig, args: &[String]) -> Result<GatewayConfig, CliError> {
-    if let Some(base_url) = parse_flag(args, "--base-url")? {
-        cfg.base_url = base_url;
-    }
-    if let Some(model) = parse_flag(args, "--model")? {
-        cfg.model = model;
-    }
-    if let Some(effort) = parse_flag(args, "--effort")? {
-        cfg.reasoning_effort = Some(effort);
-    }
-    if let Some(raw) = parse_flag(args, "--max-turns")? {
-        cfg.max_turns = raw.parse().map_err(|_| CliError::usage(format!("Invalid --max-turns `{raw}`")))?;
-    }
-    if let Some(raw) = parse_flag(args, "--timeout-secs")? {
+fn gateway_overrides(args: &[String]) -> Result<GatewayOverrides, CliError> {
+    let max_turns = match parse_flag(args, "--max-turns")? {
+        Some(raw) => Some(raw.parse().map_err(|_| CliError::usage(format!("Invalid --max-turns `{raw}`")))?),
+        None => None,
+    };
+    let timeout_secs = match parse_flag(args, "--timeout-secs")? {
+        Some(raw) => {
         let parsed: u64 = raw.parse().map_err(|_| CliError::usage(format!("Invalid --timeout-secs `{raw}`")))?;
         if parsed == 0 {
             return Err(CliError::usage("--timeout-secs must be >= 1"));
         }
-        cfg.timeout_secs = parsed;
-    }
-    if let Some(raw) = parse_flag(args, "--context-window")? {
-        cfg.context_window = raw.parse().map_err(|_| CliError::usage(format!("Invalid --context-window `{raw}`")))?;
-    }
-    if let Some(raw) = parse_flag(args, "--max-handoffs")? {
-        cfg.max_handoffs_per_run = raw.parse().map_err(|_| CliError::usage(format!("Invalid --max-handoffs `{raw}`")))?;
-    }
-    if let Some(raw) = parse_flag(args, "--rot-gc-pct")? {
+        Some(parsed)
+        }
+        None => None,
+    };
+    let context_window = match parse_flag(args, "--context-window")? {
+        Some(raw) => Some(raw.parse().map_err(|_| CliError::usage(format!("Invalid --context-window `{raw}`")))?),
+        None => None,
+    };
+    let max_handoffs_per_run = match parse_flag(args, "--max-handoffs")? {
+        Some(raw) => Some(raw.parse().map_err(|_| CliError::usage(format!("Invalid --max-handoffs `{raw}`")))?),
+        None => None,
+    };
+    let rot_gc_pct = match parse_flag(args, "--rot-gc-pct")? {
+        Some(raw) => {
         let parsed: usize = raw.parse().map_err(|_| CliError::usage(format!("Invalid --rot-gc-pct `{raw}`")))?;
         if parsed > 100 {
             return Err(CliError::usage("--rot-gc-pct must be in 0..=100"));
         }
-        cfg.rot_gc_pct = parsed;
-    }
+        Some(parsed)
+        }
+        None => None,
+    };
+    Ok(GatewayOverrides {
+        api_key: parse_flag(args, "--api-key")?,
+        base_url: parse_flag(args, "--base-url")?,
+        model: parse_flag(args, "--model")?,
+        reasoning_effort: parse_flag(args, "--effort")?,
+        max_turns,
+        timeout_secs,
+        context_window,
+        max_handoffs_per_run,
+        rot_gc_pct,
+    })
+}
+
+fn apply_gateway_flags(mut cfg: GatewayConfig, args: &[String]) -> Result<GatewayConfig, CliError> {
+    gateway_overrides(args)?.apply(&mut cfg);
     Ok(cfg)
 }
 
@@ -1010,6 +1036,7 @@ fn print_usage() {
          source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness chat --root <dir> [--session <name> | --new [<prefix>]] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness serve --stdio --root <dir> [--session <name> | --new [<prefix>]] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness acp [--profile <name>] [--model <m>] [--base-url <url>] [--api-key <key>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness session <list|new|show|switch|rename|title|pin|unpin|archive|unarchive|delete|prune|export> [args...]\n  \
          source_harness history --root <dir> [--session <name>] [--ref <result_ref> | --event <seq> | --timeline]\n  \
          source_harness fork --root <dir> [--session <name>] --revision <workspace_revision> --to <new-directory>\n  \

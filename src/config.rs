@@ -13,6 +13,53 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Gateway fields a caller explicitly overrides (CLI flags). `None` means
+/// "keep whatever the workspace/global model configuration resolved".
+#[derive(Debug, Clone, Default)]
+pub struct GatewayOverrides {
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub max_turns: Option<usize>,
+    pub timeout_secs: Option<u64>,
+    pub context_window: Option<usize>,
+    pub max_handoffs_per_run: Option<usize>,
+    pub rot_gc_pct: Option<usize>,
+}
+
+impl GatewayOverrides {
+    pub fn apply(&self, cfg: &mut GatewayConfig) {
+        if let Some(value) = &self.api_key {
+            cfg.api_key = value.clone();
+        }
+        if let Some(value) = &self.base_url {
+            cfg.base_url = value.clone();
+        }
+        if let Some(value) = &self.model {
+            cfg.model = value.clone();
+        }
+        if let Some(value) = &self.reasoning_effort {
+            cfg.reasoning_effort = Some(value.clone());
+        }
+        if let Some(value) = self.max_turns {
+            cfg.max_turns = value;
+        }
+        if let Some(value) = self.timeout_secs {
+            cfg.timeout_secs = value;
+        }
+        if let Some(value) = self.context_window {
+            cfg.context_window = value;
+        }
+        if let Some(value) = self.max_handoffs_per_run {
+            cfg.max_handoffs_per_run = value;
+        }
+        if let Some(value) = self.rot_gc_pct {
+            cfg.rot_gc_pct = value;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RuntimeLimits {

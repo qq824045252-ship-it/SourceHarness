@@ -1,7 +1,7 @@
 use super::journal::Journal;
 use super::output;
 use super::tools::{changed_paths, parse, rejected, Reply};
-use super::validation::save_workspace;
+use super::validation::save_workspace_best_effort;
 use crate::config::RuntimeLimits;
 use crate::transport::RunObserver;
 use crate::workspace::WorkspaceContext;
@@ -1042,7 +1042,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     // Read-only commands cannot change the workspace, so the two full-repo
     // snapshots only added I/O and let a concurrent process's edits look like
     // this command's output. Mutating commands keep the safety net.
-    let before_workspace_revision = if read_only { String::new() } else { save_workspace(ctx, journal)? };
+    let before_workspace_revision = if read_only { String::new() } else { save_workspace_best_effort(ctx, journal)? };
     if !journal.events.iter().any(|e| e.kind == "exec_intent" && e.data["operation"] == operation) {
         let mut intent = json!({
             "operation": operation, "timeout_seconds": timeout,
@@ -1072,7 +1072,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         cancel,
         on_progress: Some(&mut report_progress),
     })?;
-    let workspace_revision = if read_only { String::new() } else { save_workspace(ctx, journal)? };
+    let workspace_revision = if read_only { String::new() } else { save_workspace_best_effort(ctx, journal)? };
     finish(journal, run, operation, outcome, &before_workspace_revision, &workspace_revision, read_only, is_search_cmd, tool_family)
 }
 

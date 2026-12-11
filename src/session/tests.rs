@@ -1606,3 +1606,81 @@ fn read_only_background_job_still_skips_the_workspace_snapshot() {
     assert_eq!(receipt["workspace_revision"], "", "{receipt}");
     assert_eq!(receipt["changed"], json!([]), "{receipt}");
 }
+
+#[test]
+fn oversized_workspace_degrades_snapshots_instead_of_failing_tools() {
+    let root = tempfile::tempdir().unwrap();
+    for index in 0..5 {
+        fs::write(root.path().join(format!("file-{index}.txt")), "seed").unwrap();
+    }
+    fs::create_dir_all(root.path().join(".sourceharness")).unwrap();
+    fs::write(root.path().join(".sourceharness/config.json"), r#"{"max_list_entries":3}"#).unwrap();
+    let mut session = Session::open(root.path(), "big", Options::default()).unwrap();
+    let ctx = &session.ctx;
+    let journal = &mut session.journal;
+
+    // The first checkpoint detects the limit once, then disables snapshots.
+    assert_eq!(super::validation::save_workspace_best_effort(ctx, journal).unwrap(), "");
+    assert!(ctx.snapshots_disabled());
+    assert_eq!(super::validation::save_workspace_best_effort(ctx, journal).unwrap(), "");
+
+    // Strict snapshots used by validate/tests still report the limit.
+    let strict = super::validation::save_workspace(ctx, journal).unwrap_err();
+    assert!(strict.contains("exceeds validation manifest file limit"), "{strict}");
+
+    // write, edit, read and exec keep working with empty revisions.
+    let write = compact::modify(
+        ctx, journal, 1, "1.1.1", "write",
+        &json!({"path": "new.txt", "content": "ok\n"}),
+    ).unwrap();
+    assert_eq!(write["status"], "ok", "{write}");
+    assert_eq!(fs::read_to_string(root.path().join("new.txt")).unwrap(), "ok\n");
+
+    let edit = compact::modify(
+        ctx, journal, 1, "1.1.2", "edit",
+        &json!({"path": "file-0.txt", "changes": [{"old_text": "seed", "new_text": "done"}]}),
+    ).unwrap();
+    assert_eq!(edit["status"], "ok", "{edit}");
+    assert_eq!(fs::read_to_string(root.path().join("file-0.txt")).unwrap(), "done");
+
+    let read_reply = read(ctx, journal, 1, &json!({"path": "new.txt"})).unwrap();
+    assert_eq!(read_reply["content"], "ok\n");
+
+    let limits = crate::config::RuntimeLimits::default();
+    let exec = super::exec::run(
+        ctx, journal, 1, "1.1.3", &json!({"command": "echo degraded-ok"}),
+        &mut crate::transport::NoopRunObserver, None, &limits,
+    ).unwrap();
+    assert_eq!(exec["status"], "ok", "{exec}");
+    assert!(exec["preview"].as_str().unwrap().contains("degraded-ok"), "{exec}");
+    assert_eq!(exec["before_workspace_revision"], "", "{exec}");
+    assert_eq!(exec["workspace_revision"], "", "{exec}");
+
+    let rollback = super::rollback::run(ctx, journal, 1, "1.2.1", &json!({})).unwrap();
+    assert_eq!(rollback["status"], "error", "{rollback}");
+    assert_eq!(rollback["code"], "ROLLBACK_UNAVAILABLE", "{rollback}");
+    assert!(rollback["reason"].as_str().unwrap().contains("max_list_entries"), "{rollback}");
+}
+
+#[test]
+fn read_lists_an_external_directory_one_level_deep() {
+    let root = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    fs::create_dir_all(external.path().join("nested")).unwrap();
+    fs::write(external.path().join("nested/child.txt"), "hidden").unwrap();
+    fs::write(external.path().join("top.txt"), "visible").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let reply = read(
+        &ctx, &mut journal, 1,
+        &json!({"path": external.path().to_str().unwrap()}),
+    ).unwrap();
+    let listing = reply["content"].as_str().unwrap();
+    assert!(listing.contains("(shallow listing, 1 level"), "{listing}");
+    assert!(listing.contains("nested/"), "{listing}");
+    assert!(listing.contains("top.txt"), "{listing}");
+    assert!(!listing.contains("child.txt"), "must not recurse: {listing}");
+    assert_eq!(reply["shallow_listing"], true);
+    assert_eq!(reply["directory_entries"], 2);
+}

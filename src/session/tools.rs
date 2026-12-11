@@ -258,6 +258,49 @@ pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf
     Ok((canonical, path.to_owned(), true))
 }
 
+/// Absolute directory outside the workspace: list only its direct children.
+/// Returning the top level keeps a huge shared folder useful without walking it.
+fn external_directory(ctx: &WorkspaceContext, path: &str) -> Option<PathBuf> {
+    if !Path::new(path).is_absolute() {
+        return None;
+    }
+    let canonical = crate::workspace::canonicalize_clean(Path::new(path)).ok()?;
+    if canonical.starts_with(ctx.root()) || !canonical.is_dir() {
+        return None;
+    }
+    Some(canonical)
+}
+
+const SHALLOW_DIR_LIMIT: usize = 500;
+
+fn shallow_directory_listing(dir: &Path) -> Result<(String, usize, bool), String> {
+    let mut entries: Vec<(String, bool)> = fs::read_dir(dir)
+        .map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            (entry.file_name().to_string_lossy().into_owned(), is_dir)
+        })
+        .filter(|(name, _)| !name.is_empty())
+        .collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let total = entries.len();
+    let complete = total <= SHALLOW_DIR_LIMIT;
+    let shown = total.min(SHALLOW_DIR_LIMIT);
+    let mut text = format!("{} (shallow listing, 1 level; truncated if more)\n", dir.display());
+    for (name, is_dir) in entries.iter().take(shown) {
+        text.push_str(name);
+        if *is_dir {
+            text.push('/');
+        }
+        text.push('\n');
+    }
+    if !complete {
+        text.push_str(&format!("... (truncated: {total} entries, showing first {shown})\n"));
+    }
+    Ok((text, shown, complete))
+}
+
 fn source(path: &str) -> Value { json!({"kind": "workspace", "path": path}) }
 
 fn file_snapshot(journal: &mut Journal, run: usize, path: &str, bytes: &[u8]) -> Result<Artifact, String> {
@@ -609,26 +652,34 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     let args: ReadArgs = match parse(args) { Ok(v) => v, Err(err) => return Ok(err) };
     if args.pattern.is_some() { return read_search(ctx, journal, run, &args); }
     let mut dir_meta = None;
+    let mut shallow_listing = false;
     let mut lossy_replacements = None;
     let artifact = match (&args.path, &args.result_ref) {
         (Some(path), None) => {
-            let (file, path, external) = match read_target(ctx, path) { Ok(p) => p, Err(e) => return Ok(e) };
-            if file.is_dir() {
-                let ignore = super::ignore::Ignore::read(ctx.root());
-                let (entries, complete) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
-                dir_meta = Some((entries.len(), complete));
-                let mut listing = format_directory_listing(ctx, &file, &entries);
-                if !complete { listing.push_str("... (truncated at file limit)\n"); }
-                journal.artifact(run, json!({"kind": "directory", "path": path}), listing.as_bytes())?
+            if let Some(dir) = external_directory(ctx, path) {
+                let (listing, shown, complete) = shallow_directory_listing(&dir)?;
+                dir_meta = Some((shown, complete));
+                shallow_listing = true;
+                journal.artifact(run, json!({"kind": "external", "path": path, "directory": true}), listing.as_bytes())?
             } else {
-                let (bytes, replacements) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
-                    Ok(Some(read)) => read,
-                    Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")),
-                    Err(e) => return Ok(e),
-                };
-                if replacements > 0 { lossy_replacements = Some(replacements); }
-                let source = if external { json!({"kind": "external", "path": path}) } else { source(&path) };
-                journal.artifact(run, source, &bytes)?
+                let (file, path, external) = match read_target(ctx, path) { Ok(p) => p, Err(e) => return Ok(e) };
+                if file.is_dir() {
+                    let ignore = super::ignore::Ignore::read(ctx.root());
+                    let (entries, complete) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
+                    dir_meta = Some((entries.len(), complete));
+                    let mut listing = format_directory_listing(ctx, &file, &entries);
+                    if !complete { listing.push_str("... (truncated at file limit)\n"); }
+                    journal.artifact(run, json!({"kind": "directory", "path": path}), listing.as_bytes())?
+                } else {
+                    let (bytes, replacements) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
+                        Ok(Some(read)) => read,
+                        Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")),
+                        Err(e) => return Ok(e),
+                    };
+                    if replacements > 0 { lossy_replacements = Some(replacements); }
+                    let source = if external { json!({"kind": "external", "path": path}) } else { source(&path) };
+                    journal.artifact(run, source, &bytes)?
+                }
             }
         }
         (path, Some(reference)) => match journal.resolve(reference) {
@@ -642,6 +693,9 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     if let Some((n, complete)) = dir_meta {
         res["directory_entries"] = json!(n);
         res["directory_complete"] = json!(complete);
+    }
+    if shallow_listing {
+        res["shallow_listing"] = json!(true);
     }
     if let Some(replacements) = lossy_replacements {
         res["encoding"] = json!("utf-8-lossy");
@@ -1145,7 +1199,7 @@ pub(super) fn apply_changeset(
         planned.push((item.path, origin, next, before, after));
     }
 
-    let before_workspace_revision = super::validation::save_workspace(ctx, journal)?;
+    let before_workspace_revision = super::validation::save_workspace_best_effort(ctx, journal)?;
     let mut planned_files = Vec::with_capacity(planned.len());
     for (path, origin, next, before, after) in &planned {
         if let Some(bytes) = origin { journal.put(bytes)?; }
@@ -1167,7 +1221,7 @@ pub(super) fn apply_changeset(
         }
         receipts.push(rec);
     }
-    let workspace_revision = super::validation::save_workspace(ctx, journal)?;
+    let workspace_revision = super::validation::save_workspace_best_effort(ctx, journal)?;
     let receipt = json!({
         "status": "ok",
         "operation": operation,
@@ -1256,7 +1310,7 @@ pub(super) fn resume_changesets(ctx: &WorkspaceContext, journal: &mut Journal) -
             }))?;
             return Ok(());
         }
-        let workspace_revision = super::validation::save_workspace(ctx, journal)?;
+        let workspace_revision = super::validation::save_workspace_best_effort(ctx, journal)?;
         journal.append(run, "changeset_recovery", json!({
             "status": "completed", "operation": operation, "already_applied": applied,
         }))?;

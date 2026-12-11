@@ -874,6 +874,12 @@ pub fn show_session(root: &Path, name: &str) -> Result<SessionDetail, String> {
     })
 }
 
+/// Lightweight existence probe for callers that only need to know whether a
+/// durable session can be reopened (ACP `session/resume`).
+pub fn session_exists(root: &Path, name: &str) -> bool {
+    session_dir_checked(root, name).map(|dir| dir.is_dir()).unwrap_or(false)
+}
+
 pub fn create_session(
     root: &Path,
     name: Option<&str>,

@@ -5,12 +5,12 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
 ## Architecture
 
 - **Compact Tool Kernel (`src/session/`)**:
-  - `read`: Read numbered UTF-8 text (16 KiB browse pages, 14 KiB when an outline is attached, 48 KiB for explicit ranges; headers report line/byte/EOL/`rN` refs), list directories (`path="."`, respecting root `.gitignore`), search text/regex (`pattern`, `regex=true`, optional `glob="*.rs"`) across files/directories/`result_ref`, batch up to 32 live files (`paths`, with shared `start_line`/`end_line`/`line_count`/`force`), page stored outputs (`result_ref`), or inspect the causal session timeline (`history=true`, or `history=true` + `path` incl. run-start snapshots). A single tool response is capped at 128 KiB (`MAX_RESPONSE_BYTES`), with `result_ref` pointers for oversized payloads.
+  - `read`: Read numbered UTF-8 text (16 KiB browse pages, 14 KiB when an outline is attached, 48 KiB for explicit ranges; headers report line/byte/EOL/`rN` refs), list directories (`path="."`, respecting root `.gitignore`), search text/regex (`pattern`, `regex=true`, optional `glob="*.rs"`) across files/directories/`result_ref`, batch up to 32 live files (`paths`, with shared `start_line`/`end_line`/`line_count`/`force`), page stored outputs (`result_ref`), or inspect the causal session timeline (`history=true`, or `history=true` + `path` incl. run-start snapshots). Absolute directories outside the workspace are listed one level deep (max 500 entries) instead of being rejected. A single tool response is capped at 128 KiB (`MAX_RESPONSE_BYTES`), with `result_ref` pointers for oversized payloads.
   - `edit` & `write`: Workspace-contained mutations supporting single-file edits and atomic multi-file changesets (`files=[{path, changes|content}]` with all-or-nothing preflight), implicit optimistic revision locking (`observed_revision`, synchronized across `exec` workspace mutations), auto-CRLF preservation, trailing-newline drop warnings, `REVISION_CONFLICT` unified diffs (`diffy`), `TEXT_NOT_FOUND` anchor diagnostics, and `NO_OP_EDIT` protection.
   - `exec`: Cross-platform shell execution anchored with `cwd` at the workspace root (`/bin/sh -c` on Unix, built-in `mini_shell` delegating to Git Bash or `cmd.exe` on Windows) with a 128 KiB command limit, optional `stdin` up to 1 MiB (avoiding temporary helper scripts), configurable timeout (built-in default 300s, max 1800s; see `RuntimeLimits`) with full process-tree cleanup on timeout, 4 MiB per-stream capture, tiered output previews (8 KiB success / 16 KiB failure), and `before_workspace_revision`/`workspace_revision` tracking. Suite output piped through `head`/`tail` (`cargo`/`pytest`/`unittest`) is rejected before any disk work (`EXEC_SUITE_PIPE`, escape with `allow_suite_pipe=true`) because the kernel distills suite summaries automatically; receipts expose `pipeline_stage_failures` when a pipeline stage failed behind a final exit 0 (synchronous mini_shell backend only — not background jobs or shell fallbacks; informational, status and guard semantics unchanged). Suite rejection covers `cargo test`/`nextest`, pytest, and unittest — other cargo subcommands piped into `head` stay allowed. Background `job` starts carry non-blocking hints for stream-buffering pipes and `target/` build-artifact contention (Windows os error 32).
   - **Workspace Containment & `exec` Boundary**: `read`, `edit`, and `write` strictly enforce relative workspace paths via `permitted()` + canonicalized boundary checks (blocking reserved paths and escaping symlinks). By design, **`exec` is NOT OS-sandboxed**: it runs native toolchain commands under the current user's permissions with `cwd` set to the workspace root (OS-specific sandboxes like `bwrap`/`seccomp`/`landlock` are explicitly disallowed by `scripts/check_repo_invariants.py` so Windows, Linux, and macOS stay uniform). Do not run untrusted prompts on sensitive hosts without external isolation.
   - `validate`: Runs external configured checkers (`--checks <file>`) against captured workspace snapshots with process-group cleanup on timeout and intra-turn parallel execution (`std::thread::scope`) while preserving deterministic call-order journaling.
-  - `rollback`: Reverts files touched by `edit`, `write`, or `exec` back to the latest passing `validate` snapshot, run start, or any state event (`user`, `edit_receipt`, `changeset_receipt`, `exec_receipt`, `validation_receipt`, `rollback_receipt`) via `to_event`, with optional `paths` scoping and `dry_run=true` diff preview.
+  - `rollback`: Reverts files touched by `edit`, `write`, or `exec` back to the latest passing `validate` snapshot, run start, or any state event (`user`, `edit_receipt`, `changeset_receipt`, `exec_receipt`, `validation_receipt`, `rollback_receipt`) via `to_event`, with optional `paths` scoping and `dry_run=true` diff preview. When a workspace exceeds `max_list_entries`, ordinary turns disable snapshots after one warning and `rollback` returns `ROLLBACK_UNAVAILABLE`; `validate` keeps strict snapshot behavior.
 - **Timeline Branching & Multi-Worker Merge Gate (`branch.rs`, `merge.rs`)**:
   - `branch`: Forks a new session from any event `seq=K` with byte-identical `0..=K` prompt prefix preservation (100% KV-cache reuse), optional workspace rewind, and distilled lesson steering without dead-end history noise.
   - `worker spawn` / `worker merge`: Runs concurrent agents in isolated workspace copies sharing immutable SHA-256 blobs, then merges back through a serial three-way merge (`diffy::merge`) + mandatory `validate` semantic gate (blocking Write Skew / cross-file semantic conflicts before touching mainline).
@@ -87,6 +87,37 @@ future Electron/Web/IDE frontend that wants to own the child's lifecycle:
 ```powershell
 source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [--model <m>]
 ```
+
+## ACP Agent (`source_harness acp`)
+
+`src/session/acp.rs` serves ACP v1 (Agent Client Protocol) over the same
+single-process stdio pipe, so MyBuddy, Zed, and any other ACP client can spawn
+`source_harness` as an external agent:
+
+```powershell
+source_harness acp [--profile <name>] [--model <m>] [--base-url <url>] [--api-key <key>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]
+```
+
+- Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout. stdout carries
+  protocol frames only; logs go to stderr. No TCP listener and no daemon.
+- Methods: `initialize`, `session/new`, `session/resume`, `session/prompt`,
+  `session/cancel`, `session/close`. `session/prompt` runs on a worker thread so
+  cancellation and close requests are served while a model or tool call is in
+  flight.
+- Each `session/new` uses the ACP `cwd` as the workspace root, creates a durable
+  SourceHarness session there, and merges ACP `mcpServers` over that workspace's
+  `mcp.json`. Tools stay the built-in `read`/`edit`/`write`/`exec`/`job`/
+  `validate`/`rollback` kernel; the agent does not call back into ACP `fs/*` or
+  `terminal/*` yet.
+- `session/resume` reopens that durable session in a new process without
+  replaying the transcript, so clients that start one ACP process per turn
+  (MyBuddy) keep the full journal and model context. A pending cancelled run is
+  continued by the next prompt instead of being rejected.
+- Streaming: text and reasoning map to `agent_message_chunk` /
+  `agent_thought_chunk`, tool activity to `tool_call` / `tool_call_update`, and
+  per-turn token usage to `usage_update`.
+- Exit codes follow the CLI contract; closing stdin cancels in-flight runs and
+  exits cleanly.
 
 ## Verification
 

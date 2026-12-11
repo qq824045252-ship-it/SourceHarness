@@ -23,9 +23,9 @@ fn load_manifest_from(dir: &Path, hash: &str) -> Result<Manifest, String> {
 
 fn checkpoint(event: &Event) -> Option<&str> {
     match event.kind.as_str() {
-        "user" => event.data["workspace_revision_at_start"].as_str(),
+        "user" => event.data["workspace_revision_at_start"].as_str().filter(|hash| !hash.is_empty()),
         "validation_receipt" if event.data["passed"] == true && event.data["workspace_changed_during_check"] == false => {
-            event.data["workspace_revision"].as_str()
+            event.data["workspace_revision"].as_str().filter(|hash| !hash.is_empty())
         }
         _ => None,
     }
@@ -120,6 +120,12 @@ pub(super) fn reconstruct_manifest_at(
 
 pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, raw_args: &Value) -> Reply {
     let args: Args = match parse(raw_args) { Ok(a) => a, Err(e) => return Ok(e) };
+    if ctx.snapshots_disabled() {
+        return Ok(rejected(
+            "ROLLBACK_UNAVAILABLE",
+            "Workspace snapshots were skipped because the directory exceeds max_list_entries.",
+        ));
+    }
     let path_filter = match args.paths {
         None => None,
         Some(list) if list.is_empty() => {

@@ -172,10 +172,16 @@ pub(super) fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: u
         .filter(|e| e.run == cp.run && e.kind == "steer")
         .filter_map(|e| e.data["text"].as_str().map(str::to_owned))
         .collect();
-    let workspace_revision = validation::save_workspace(&session.ctx, &session.journal)?;
-    let (touched_files, touched_files_complete, touched_anchor) = touched_files(
-        &mut session.journal, session.ctx.root(), &baseline, &workspace_revision, cp.run, from_event,
-    )?;
+    let workspace_revision = validation::save_workspace_best_effort(&session.ctx, &session.journal)?;
+    // With snapshots disabled both hashes are empty; there is no manifest to diff.
+    let (touched_files, touched_files_complete, touched_anchor) =
+        if baseline.is_empty() || workspace_revision.is_empty() {
+            (Vec::new(), true, None)
+        } else {
+            touched_files(
+                &mut session.journal, session.ctx.root(), &baseline, &workspace_revision, cp.run, from_event,
+            )?
+        };
     let check_states = check_states(&session.journal, cp.run, &workspace_revision);
     let key_refs = key_refs(&session.journal, cp.run, touched_anchor);
     let mut active_jobs: Vec<ActiveJobSummary> = session.jobs.values().map(|entry| ActiveJobSummary {

@@ -144,29 +144,67 @@ impl Commands {
     }
 }
 
-fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool) -> Result<String, String> {
+enum ManifestError {
+    /// The workspace has more files than `max_list_entries`. Callers that only
+    /// need a best-effort checkpoint can degrade instead of failing the turn.
+    ExceedsFileLimit { limit: usize, root: PathBuf },
+    Other(String),
+}
+
+impl ManifestError {
+    fn into_message(self) -> String {
+        match self {
+            Self::ExceedsFileLimit { limit, root } => format!(
+                "Workspace exceeds validation manifest file limit ({limit} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)",
+                root.display()
+            ),
+            Self::Other(error) => error,
+        }
+    }
+}
+
+impl From<String> for ManifestError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<&str> for ManifestError {
+    fn from(error: &str) -> Self {
+        Self::Other(error.to_owned())
+    }
+}
+
+fn manifest_strict(
+    ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool,
+) -> Result<String, ManifestError> {
     let ignore = super::ignore::Ignore::read(ctx.root());
     let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
-    if !all { return Err(format!("Workspace exceeds validation manifest file limit ({} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)", ctx.config().max_list_entries, ctx.root().display())); }
+    if !all {
+        return Err(ManifestError::ExceedsFileLimit {
+            limit: ctx.config().max_list_entries,
+            root: ctx.root().to_path_buf(),
+        });
+    }
     let mut entries = BTreeMap::new();
     let mut verified_dirs = std::collections::HashSet::new();
     verified_dirs.insert(ctx.root().to_path_buf());
     for path in files {
         let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
         if !super::tools::permitted(rel) {
-            return Err("Workspace snapshot path changed or is unavailable".to_owned());
+            return Err("Workspace snapshot path changed or is unavailable".to_owned().into());
         }
         if let Some(parent) = path.parent() {
             if !verified_dirs.contains(parent) {
                 if crate::workspace::canonicalize_clean(parent).map_err(|e| e.to_string())? != parent {
-                    return Err("Workspace snapshot path changed or is unavailable".to_owned());
+                    return Err("Workspace snapshot path changed or is unavailable".to_owned().into());
                 }
                 verified_dirs.insert(parent.to_path_buf());
             }
         }
         let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if !meta.file_type().is_file() {
-            return Err("Workspace snapshot requires regular files".to_owned());
+            return Err("Workspace snapshot requires regular files".to_owned().into());
         }
         let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
         let hash = if let Some(copy) = copy {
@@ -186,11 +224,33 @@ fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, reta
         };
         entries.insert(name, hash);
     }
-    journal.store_json(&json!(entries))
+    journal.store_json(&json!(entries)).map_err(ManifestError::from)
+}
+
+fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool) -> Result<String, String> {
+    manifest_strict(ctx, journal, copy, retain).map_err(ManifestError::into_message)
 }
 
 pub fn workspace_version(ctx: &WorkspaceContext, journal: &Journal) -> Result<String, String> { manifest(ctx, journal, None, false) }
+#[allow(dead_code)] // Strict snapshots remain available to validate/tests; ordinary turns degrade.
 pub(super) fn save_workspace(ctx: &WorkspaceContext, journal: &Journal) -> Result<String, String> { manifest(ctx, journal, None, true) }
+/// Best-effort checkpoint for ordinary turns: an oversized workspace disables
+/// snapshots once instead of failing every later `edit`/`write`/`exec`.
+pub(super) fn save_workspace_best_effort(ctx: &WorkspaceContext, journal: &Journal) -> Result<String, String> {
+    if ctx.snapshots_disabled() { return Ok(String::new()); }
+    match manifest_strict(ctx, journal, None, true) {
+        Ok(revision) => Ok(revision),
+        Err(ManifestError::ExceedsFileLimit { limit, root }) => {
+            ctx.disable_snapshots();
+            eprintln!(
+                "source_harness: workspace snapshots disabled: `{}` exceeds max_list_entries ({limit}); continuing without rollback checkpoints",
+                root.display()
+            );
+            Ok(String::new())
+        }
+        Err(ManifestError::Other(error)) => Err(error),
+    }
+}
 pub(super) fn copy_workspace(ctx: &WorkspaceContext, journal: &Journal, path: &Path) -> Result<String, String> { manifest(ctx, journal, Some(path), true) }
 
 fn changed_since_checkpoint(journal: &Journal, run: usize, tested_revision: &str) -> Option<Vec<String>> {

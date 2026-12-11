@@ -1,3 +1,4 @@
+mod acp;
 mod branch;
 mod compact;
 mod events_out;
@@ -23,6 +24,7 @@ mod tools;
 mod validation;
 
 pub use branch::{branch_session, read_branch_info, BranchInfo};
+pub use acp::{serve_acp, AcpOptions};
 pub use events_out::{EventSink, JsonlObserver};
 pub use handoff::{handoff_session, HandoffInfo};
 pub use manage::{
@@ -42,7 +44,7 @@ pub use validation::Commands;
 
 use crate::budget::{json_byte_len, truncate_utf8_bytes};
 use crate::config::RuntimeLimits;
-use crate::mcp::McpManager;
+use crate::mcp::{McpConfigFile, McpManager};
 use crate::skills::SkillRegistry;
 use crate::transport::sse::ParsedResponse;
 use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
@@ -213,6 +215,14 @@ fn session_path(root: &Path, name: &str) -> Result<PathBuf, String> {
 
 impl Session {
     pub fn open(root: &Path, name: &str, options: Options) -> Result<Self, String> {
+        Self::open_with_mcp(root, name, options, McpConfigFile::default())
+    }
+
+    /// Opens a session with extra MCP servers supplied by the embedder (ACP
+    /// `session/new`), merged over the workspace/global `mcp.json` entries.
+    pub fn open_with_mcp(
+        root: &Path, name: &str, options: Options, extra_mcp: McpConfigFile,
+    ) -> Result<Self, String> {
         let limits = RuntimeLimits::load_for_workspace(root)?;
         let mut ws_cfg = WorkspaceConfig::with_root(root);
         ws_cfg.max_file_bytes = limits.max_file_bytes;
@@ -234,7 +244,13 @@ impl Session {
             .map_err(|e| format!("Workspace already has an open SourceHarness session: {}", e.describe()))?;
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
         let skills = SkillRegistry::load_for_workspace(ctx.root());
-        let mcp = McpManager::connect_for_workspace(ctx.root())?;
+        let mcp = if extra_mcp.mcp_servers.is_empty() {
+            McpManager::connect_for_workspace(ctx.root())?
+        } else {
+            let mut cfg = McpConfigFile::load_for_workspace(ctx.root())?;
+            cfg.mcp_servers.extend(extra_mcp.mcp_servers);
+            McpManager::connect_from_config(&cfg, ctx.root())
+        };
         let mut session = Self {
             ctx, journal, inbox, options, limits, skills, mcp,
             cancel: Arc::new(AtomicBool::new(false)), jobs: HashMap::new(), next_job: 0,
@@ -377,7 +393,7 @@ impl Session {
         };
 
         if let Some(mut data) = entry {
-            data["workspace_revision_at_start"] = json!(validation::save_workspace(&self.ctx, &self.journal)?);
+            data["workspace_revision_at_start"] = json!(validation::save_workspace_best_effort(&self.ctx, &self.journal)?);
             let run = self.journal.events.len() + 1;
             let user_seq = self.journal.append(run, "user", data.clone())?;
             observer.on_user_checkpoint(run, user_seq, data["text"].as_str().unwrap_or(""));
@@ -959,6 +975,11 @@ impl Session {
                 prepared.push(PreparedSlot::Serial);
             }
         }
+        for (call, slot) in batch.iter().zip(prepared.iter()) {
+            if !matches!(slot, PreparedSlot::Serial) {
+                observer.on_tool_start(&call.operation, &call.name, &call.raw_args);
+            }
+        }
         let ctx = &self.ctx;
         let limits = &self.limits;
         let cancel = self.cancel.as_ref();
@@ -1046,6 +1067,7 @@ impl Session {
     fn execute(&mut self, run: usize, round: usize, call: &Call, observer: &mut dyn RunObserver) -> Result<(Value, Option<Value>), String> {
         let args: Result<Value, _> = serde_json::from_str(&call.raw_args);
         let action_args = args.as_ref().ok();
+        observer.on_tool_start(&call.operation, &call.name, &call.raw_args);
         let input = self.journal.put(call.raw_args.as_bytes())?;
         let attempt = self.journal.append(run, "tool_attempt", json!({
             "operation":call.operation,"round":round,"call_id":call.call_id,"name":call.name,"arguments":input
@@ -1075,7 +1097,7 @@ impl Session {
         // Snapshot before the child starts: the pre-execution revision must not
         // contain writes the process makes, and a snapshot error must not leave
         // a running process behind.
-        let before_workspace_revision = if prepared.read_only { String::new() } else { validation::save_workspace(&self.ctx, &self.journal)? };
+        let before_workspace_revision = if prepared.read_only { String::new() } else { validation::save_workspace_best_effort(&self.ctx, &self.journal)? };
         let job = match exec::spawn_background(&self.ctx, &prepared, &self.limits) {
             Ok(job) => job,
             Err(value) => return Ok(value),
@@ -1212,7 +1234,7 @@ impl Session {
 
     fn finalize_job(&mut self, run: usize, id: &str, outcome: runner::RunOutcome) -> Result<Value, String> {
         let Some(entry) = self.jobs.remove(id) else { return Ok(self.lost_job(run, id)); };
-        let after_workspace_revision = if entry.read_only { String::new() } else { validation::save_workspace(&self.ctx, &self.journal)? };
+        let after_workspace_revision = if entry.read_only { String::new() } else { validation::save_workspace_best_effort(&self.ctx, &self.journal)? };
         let receipt = exec::finish(
             &mut self.journal, entry.run, &entry.operation, outcome,
             &entry.before_workspace_revision, &after_workspace_revision,
@@ -1493,7 +1515,8 @@ fn tool_trace(
     event_seq: usize, checkpoint_seq: Option<usize>, workspace_changed: bool,
 ) -> ToolCallTrace {
     ToolCallTrace {
-        turn, event_seq, checkpoint_seq, workspace_changed, name: call.name.clone(), arguments: call.raw_args.clone(), response_bytes: json_byte_len(result),
+        turn, event_seq, checkpoint_seq, workspace_changed, operation: call.operation.clone(),
+        name: call.name.clone(), arguments: call.raw_args.clone(), response_bytes: json_byte_len(result),
         status: result["status"].as_str().unwrap_or("unknown").to_owned(),
         delivery: result["delivery"].as_str().map(str::to_owned),
         result_ref: result["result_ref"].as_str().map(str::to_owned),

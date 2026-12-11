@@ -1,6 +1,8 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Strips Windows' `\\?\` extended-length verbatim prefix from normal drive
 /// paths shorter than `MAX_PATH` so canonical paths stay human-readable and
@@ -49,6 +51,7 @@ impl WorkspaceConfig {
 pub struct WorkspaceContext {
     root: PathBuf,
     config: WorkspaceConfig,
+    snapshots_disabled: Arc<AtomicBool>,
 }
 
 impl WorkspaceContext {
@@ -58,10 +61,14 @@ impl WorkspaceContext {
         if !canon.is_dir() {
             return Err(format!("Workspace root `{}` is not a directory", canon.display()));
         }
-        Ok(Self { root: canon, config })
+        Ok(Self { root: canon, config, snapshots_disabled: Arc::new(AtomicBool::new(false)) })
     }
     pub fn root(&self) -> &Path { &self.root }
     pub fn config(&self) -> &WorkspaceConfig { &self.config }
+    /// True once a best-effort snapshot hit `max_list_entries`; every later
+    /// snapshot is skipped instead of re-walking the tree.
+    pub fn snapshots_disabled(&self) -> bool { self.snapshots_disabled.load(Ordering::Relaxed) }
+    pub fn disable_snapshots(&self) { self.snapshots_disabled.store(true, Ordering::Relaxed); }
     pub fn relative_display(&self, canon: &Path) -> String {
         match canon.strip_prefix(&self.root) {
             Ok(rel) if rel.as_os_str().is_empty() => ".".to_owned(),
