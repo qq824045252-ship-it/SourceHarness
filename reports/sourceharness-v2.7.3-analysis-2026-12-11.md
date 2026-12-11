@@ -26,8 +26,9 @@
    内核本身没做错，但**只有内核能把 300 秒变成 1 秒**（§三 P0-2）。
 4. 预检有 3 个精度缺口：一层 `sh -c` 即可绕过；`pytest --version | head` 被误伤；
    `head` 消费的掩盖被当成 broken pipe 过滤掉（Windows 上并没有 SIGPIPE）（§四）。
-5. **read-first 依旧无效**——本轮我自己 100 次 exec / 2 次 read，其中 27 条是 `ls/cat/head/sed -n/grep/find`
-   （本轮是评估会话，探针占相当比例；12-11 两次自然会话分别为 3.6:1 与 2.6:1，也没有到"read 优先"）。
+5. **read-first 依旧无效**——终版统计 `exec` **140** : `read` **19**（7.4:1），其中 42 条以
+   `cat/head/tail/sed -n/grep` 开头（`read` 可直接覆盖，占 exec 的 30%），10 条是反复 `cd .sourceharness/… &&
+   python -c` 的分析命令（见 §八 自评）；12-11 两次自然会话为 3.6:1 与 2.6:1，也没有到 read 优先。
    问题不在措辞，在**工具定义顺序**（`exec` 仍排在 `read` 前）与零成本违约。
 6. 证据链已补齐：HEAD 上 **1000/1000** 确定性语料、**150/150** 并发重建下的复跑、
    clippy 0 + **272 passed / 3 ignored**、invariants ok、38 条 Python 单测、
@@ -155,7 +156,7 @@ job 只在 `job` 工具（poll/wait）里被 `finalize_job`，进程早已退出
 | P1-3 | 套件预检可被一层 shell 绕过 | `sh -c "cargo test --workspace 2>&1 \| tail -2"` → 正常执行（走真实 shell，**丢蒸馏也丢阶段报告**） | `sh/bash/zsh/dash -c`、`cmd /c` 单层解包后复用同一判定；错误文案里写明"包一层 shell 不是逃生门" |
 | P1-4 | `pytest --version \| head` 被误伤（seq190） | 该形状没有 `test result:` 聚合行、没有重跑成本 | `--version/-V/--help/--collect-only/--co` 直接放行；`cargo test --no-run` 同理可议 |
 | P1-5 | `head` 消费的掩盖被当 broken-pipe 过滤 | `false \| head -1` → exit 0、无警示；`masked_stage_failures` 对 head 消费者跨平台放行，而 Windows 无 SIGPIPE | 仅当生产者被信号/141 结束时过滤；或"生产者属于套件族"时不过滤；Windows 上至少降级为提示 |
-| P1-6 | read-first 引导无效 | 本轮 exec **100** : read **2**（评估会话，探针多），其中 27 条是 `ls/cat/head/sed -n/grep/find`；12-11 两次为 32:9 → 37:14；`compact.rs` 里 `exec` 定义仍排在 `read` **前面** | ① 把 `read` 提到 `definitions` 第一位；② 对纯读形态 exec 回执追加一行 "read(...) 更快且免快照"；③ A/B 看 exec:read 是否降到 4:1 以下 |
+| P1-6 | read-first 引导无效 | 终版统计 `exec` **140** : `read` **19**（7.4:1），其中 42 条以 `cat/head/tail/sed -n/grep` 开头（`read` 可直接覆盖，占 exec 30%），另 17 条为 `ls/wc/find/git log\|diff`（`read` 不覆盖）；12-11 两次为 32:9 → 37:14；`compact.rs` 里 `exec` 定义仍排在 `read` **前面** | ① 把 `read` 提到 `definitions` 第一位；② 对纯读形态 exec 回执追加一行 "read(...) 更快且免快照"；③ A/B 看 exec:read 是否降到 4:1 以下 |
 | P2-7 | 文档契约没锁住新行为 | `tests/docs_contract.rs` 只校验限额/版本/路径；`EXEC_SUITE_PIPE`、`allow_suite_pipe`、`pipeline_stage_failures`、`docs/journal-schema.md` 章节无人守 | 把上述四项纳入 docs_contract（schema 文件存在性 + 关键字段名 + 错误码） |
 | P2-8 | `/tmp` 跨后端语义仍分裂 | `printf 'hi\n' > /tmp/shprobe.txt` 成功；`python -c "open('/tmp/shprobe.txt')"` → `FileNotFoundError`（seq461） | 原生程序参数做同样的映射，或在描述里写明"/tmp 仅用于重定向，勿作程序参数" |
 | P2-9 | 证据落后 HEAD | `docs/evidence/v2.7.3-regression-2026-12-11` 记录的是 `22d707b`；HEAD 的套件预检收窄（`cbba032`）没有对应证据 | 本轮已补（见 §五），建议把"证据必须指向 HEAD 或其祖先中最后一条改行为的提交"写进发布清单 |
@@ -228,6 +229,12 @@ job 只在 `job` 工具（poll/wait）里被 `finalize_job`，进程早已退出
   与 b12 构成同形状 A/B）。**P0-1 在非受控条件下也已出现**，不只是探针产物；触发条件是"回看间隔 ≥ 超时"，
   自然会话里是否常见取决于模型节奏——12-11 已出现 104 s 的收尸延迟，只是没越过 300 s 阈值。
   评估会话本身也会制造噪声，量比需按自然会话复核。
+- **本会话自评（183 次调用，按 `reports/tool-calls-2026-12-11-v2.7.3/all.jsonl`）**：3 次是我的锅而非内核问题——
+  seq163 把 `job(action="poll")` 当 shell 命令塞给 `exec`、seq1014 漏写 heredoc 终止行（300 s）、
+  seq1028 用 `read(path="r1023")` 而不是 `result_ref`；6 次重复读同一份报告且文件未变
+  （786/790/799/803/880/964），属“验证表演”；10 条分析命令反复 `cd .sourceharness/… && python -c`
+  重解析同一份 `events.jsonl`——这 10 条也把 exec 数推高，**污染了 §四 P1-6 的分子**；
+  另有 1 次口径不一致：打印的表取自 seq≤1000 的旧快照，而导出文件已是 183 条。
 
 ---
 
