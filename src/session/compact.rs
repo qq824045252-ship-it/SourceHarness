@@ -44,6 +44,13 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
     let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of using heredocs (cat << EOF) or writing temporary scripts under /tmp or the workspace. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Piping cargo test/nextest, pytest, or unittest through head/tail is rejected (allow_suite_pipe=true overrides): exec distills suite summaries automatically, and the pipe would truncate the aggregate lines; other cargo subcommands piped into head stay allowed. A receipt's pipeline_stage_failures lists stages whose failure was masked by a later exit 0.";
     let mut definitions = vec![
+        // `read` leads: inspection is the first step of nearly every task, and
+        // the order the tools are offered in nudges that choice.
+        definition("read", "Read numbered text from a live file (a workspace path or an absolute external path; non-UTF-8 bytes are decoded lossily and reported), list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths (optionally sharing start_line/end_line/line_count/force), read a saved result_ref, or pass history=true to view workspace checkpoints, snapshots, edits, and exec/validate/rollback receipts (plus a file's historical snapshots incl. run-start). history=true does not replay per-call tool arguments; read those from result_ref instead. Unchanged live reads already in context return a compact pointer unless force=true.",
+            json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
+                "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
+                "context_lines":{"type":"integer","minimum":0,"maximum":5},"glob":text,"force":{"type":"boolean"},
+                "history":{"type":"boolean"},"start_line":line,"end_line":line,"line_count":line,"start_byte":byte,"end_byte":byte}), &[]),
         definition("exec", exec_desc,
             json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
                 "argv":{"type":"array","items":text,"minItems":1},
@@ -52,11 +59,6 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                 "allow_suite_pipe":{"type":"boolean"},
                 "background":{"type":"boolean"},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
-        definition("read", "Read numbered text from a live file (a workspace path or an absolute external path; non-UTF-8 bytes are decoded lossily and reported), list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths (optionally sharing start_line/end_line/line_count/force), read a saved result_ref, or pass history=true to view workspace checkpoints, snapshots, edits, and exec/validate/rollback receipts (plus a file's historical snapshots incl. run-start). history=true does not replay per-call tool arguments; read those from result_ref instead. Unchanged live reads already in context return a compact pointer unless force=true.",
-            json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
-                "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
-                "context_lines":{"type":"integer","minimum":0,"maximum":5},"glob":text,"force":{"type":"boolean"},
-                "history":{"type":"boolean"},"start_line":line,"end_line":line,"line_count":line,"start_byte":byte,"end_byte":byte}), &[]),
         definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
             json!({"path":text,
                 "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
