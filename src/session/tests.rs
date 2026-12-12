@@ -1710,3 +1710,46 @@ fn snapshots_disabled_survives_reopening_the_session() {
     assert!(reopened.ctx.snapshots_disabled());
     assert_eq!(super::validation::save_workspace_best_effort(&reopened.ctx, &reopened.journal).unwrap(), "");
 }
+
+#[test]
+fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("workspace");
+    let sibling = parent.path().join("sibling");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(sibling.join("note.txt"), "external\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(&root)).unwrap();
+    let mut journal = Journal::open(&root.join(".sourceharness")).unwrap();
+
+    let relative = read(
+        &ctx, &mut journal, 1,
+        &json!({"path": "../sibling/note.txt"}),
+    ).unwrap();
+    assert_eq!(relative["status"], "error", "{relative}");
+    assert_eq!(relative["code"], "EXTERNAL_READ_REQUIRES_ABSOLUTE", "{relative}");
+    assert!(relative["reason"].as_str().unwrap().contains("absolute path"), "{relative}");
+
+    let absolute = sibling.join("note.txt");
+    let external = read(
+        &ctx, &mut journal, 1,
+        &json!({"path": absolute.to_str().unwrap()}),
+    ).unwrap();
+    assert_eq!(external["content"], "external\n");
+
+    let edit = compact::modify(
+        &ctx, &mut journal, 1, "1.1.1", "edit",
+        &json!({"path": "../sibling/note.txt", "changes": [{"old_text": "external", "new_text": "changed"}]}),
+    ).unwrap();
+    assert_eq!(edit["code"], "INVALID_PATH", "{edit}");
+    assert!(edit["reason"].as_str().unwrap().contains("leaves the workspace"), "{edit}");
+    assert_eq!(fs::read_to_string(&absolute).unwrap(), "external\n");
+
+    let write = compact::modify(
+        &ctx, &mut journal, 1, "1.1.2", "write",
+        &json!({"path": "../sibling/new.txt", "content": "x"}),
+    ).unwrap();
+    assert_eq!(write["code"], "INVALID_PATH", "{write}");
+    assert!(write["reason"].as_str().unwrap().contains("leaves the workspace"), "{write}");
+    assert!(!sibling.join("new.txt").exists());
+}

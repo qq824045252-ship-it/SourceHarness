@@ -95,6 +95,12 @@ pub(super) enum ResolvePath { Existing, MissingFile, MissingParents }
 
 pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePath) -> Result<(PathBuf, String), Value> {
     let requested = Path::new(path);
+    if requested.is_absolute() || requested.components().any(|component| matches!(component, Component::ParentDir)) {
+        return Err(rejected(
+            "INVALID_PATH",
+            "This path leaves the workspace. Reads outside it use an absolute path; edits/writes outside it are not supported (use exec, or declare the directory as an additional root).",
+        ));
+    }
     if path.is_empty() || !permitted(requested) {
         return Err(rejected("INVALID_PATH", "Use a relative workspace path outside reserved directories."));
     }
@@ -244,6 +250,20 @@ pub(super) fn file_text_lossy(path: &Path, limit: usize) -> Result<Option<(Vec<u
 /// absolute paths outside the workspace are read-only external documents.
 pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf, String, bool), Value> {
     if !Path::new(path).is_absolute() {
+        if Path::new(path).components().any(|component| matches!(component, Component::ParentDir)) {
+            let candidate = ctx.root().join(path);
+            if let Ok(canonical) = crate::workspace::canonicalize_clean(&candidate) {
+                if !canonical.starts_with(ctx.root()) {
+                    return Err(rejected(
+                        "EXTERNAL_READ_REQUIRES_ABSOLUTE",
+                        &format!(
+                            "`{path}` leaves the workspace. Use its absolute path `{}` for a read-only external read; edits/writes outside the workspace are not supported.",
+                            canonical.display()
+                        ),
+                    ));
+                }
+            }
+        }
         let (file, label) = workspace_path(ctx, path, ResolvePath::Existing)?;
         return Ok((file, label, false));
     }
