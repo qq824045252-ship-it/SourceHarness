@@ -10,6 +10,7 @@ use super::{Options, Session};
 use crate::budget::truncate_utf8_bytes;
 use crate::config::{load_gateway_config_with_profile, GatewayOverrides};
 use crate::mcp::{McpConfigFile, McpServerConfig};
+use crate::transport::sse::UsageMetrics;
 use crate::transport::{GatewayConfig, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -99,6 +100,7 @@ struct PromptDone {
     session: Session,
     result: Result<String, String>,
     cancelled: bool,
+    usage: Option<Value>,
 }
 
 /// Serialized single-line writer shared by the request loop and prompt worker.
@@ -430,6 +432,7 @@ impl Agent {
                 session,
                 result,
                 cancelled,
+                usage: observer.prompt_usage(),
             })));
         });
         Reply::Deferred
@@ -451,7 +454,7 @@ impl Agent {
         if closing {
             self.sessions.remove(&done.session_id);
         }
-        match stop_reason(&done.result, done.cancelled) {
+        match stop_reason(&done.result, done.cancelled, done.usage) {
             Ok(result) => {
                 self.frames.result(&done.id, result);
             }
@@ -532,18 +535,23 @@ fn absolute_cwd<'a>(params: &'a Map<String, Value>, method: &str) -> Result<&'a 
     Ok(root)
 }
 
-fn stop_reason(result: &Result<String, String>, cancelled: bool) -> Result<Value, RpcError> {
-    if cancelled {
-        return Ok(json!({ "stopReason": "cancelled" }));
-    }
-    match result {
-        Ok(_) => Ok(json!({ "stopReason": "end_turn" })),
-        Err(err) if err.contains("cancelled by user") => Ok(json!({ "stopReason": "cancelled" })),
-        Err(err) if err.contains("turn limit") || err.contains("Loop guard") => {
-            Ok(json!({ "stopReason": "max_turn_requests" }))
+fn stop_reason(result: &Result<String, String>, cancelled: bool, usage: Option<Value>) -> Result<Value, RpcError> {
+    let mut response = if cancelled {
+        json!({ "stopReason": "cancelled" })
+    } else {
+        match result {
+            Ok(_) => json!({ "stopReason": "end_turn" }),
+            Err(err) if err.contains("cancelled by user") => json!({ "stopReason": "cancelled" }),
+            Err(err) if err.contains("turn limit") || err.contains("Loop guard") => {
+                json!({ "stopReason": "max_turn_requests" })
+            }
+            Err(err) => return Err(RpcError::internal(err.clone())),
         }
-        Err(err) => Err(RpcError::internal(err.clone())),
+    };
+    if let Some(usage) = usage {
+        response["usage"] = usage;
     }
+    Ok(response)
 }
 
 fn params_object(params: Option<&Value>) -> Result<Map<String, Value>, String> {
@@ -704,6 +712,8 @@ struct AcpObserver {
     root: PathBuf,
     active: BTreeMap<String, VecDeque<String>>,
     streamed_text: String,
+    total_usage: UsageMetrics,
+    usage_reported: bool,
 }
 
 impl AcpObserver {
@@ -715,6 +725,8 @@ impl AcpObserver {
             root,
             active: BTreeMap::new(),
             streamed_text: String::new(),
+            total_usage: UsageMetrics::default(),
+            usage_reported: false,
         }
     }
 
@@ -745,9 +757,35 @@ impl AcpObserver {
             }
         }
     }
+
+    fn prompt_usage(&self) -> Option<Value> {
+        if !self.usage_reported {
+            return None;
+        }
+        let usage = self.total_usage;
+        let total = if usage.total_tokens == 0 {
+            usage.input_tokens.saturating_add(usage.output_tokens)
+        } else {
+            usage.total_tokens
+        };
+        Some(json!({
+            "totalTokens": total,
+            "inputTokens": usage.input_tokens,
+            "outputTokens": usage.output_tokens,
+            "thoughtTokens": usage.reasoning_tokens,
+            "cachedReadTokens": usage.cached_input_tokens,
+            "cachedWriteTokens": 0,
+        }))
+    }
 }
 
 impl RunObserver for AcpObserver {
+    fn on_model_response_usage(&mut self, usage: Option<&UsageMetrics>) {
+        if usage.is_some() {
+            self.usage_reported = true;
+        }
+    }
+
     fn on_text_delta(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
@@ -857,6 +895,12 @@ impl RunObserver for AcpObserver {
     }
 
     fn on_turn_complete(&mut self, metrics: &TurnMetrics) {
+        let usage = &metrics.usage;
+        self.total_usage.input_tokens = self.total_usage.input_tokens.saturating_add(usage.input_tokens);
+        self.total_usage.cached_input_tokens = self.total_usage.cached_input_tokens.saturating_add(usage.cached_input_tokens);
+        self.total_usage.output_tokens = self.total_usage.output_tokens.saturating_add(usage.output_tokens);
+        self.total_usage.reasoning_tokens = self.total_usage.reasoning_tokens.saturating_add(usage.reasoning_tokens);
+        self.total_usage.total_tokens = self.total_usage.total_tokens.saturating_add(usage.total_tokens);
         let used = metrics.usage.input_tokens;
         let size = if self.context_window == 0 {
             used
@@ -1087,6 +1131,13 @@ mod tests {
             error_code: None,
             duration_ms: 5,
         });
+        observer.on_model_response_usage(Some(&UsageMetrics {
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            output_tokens: 10,
+            reasoning_tokens: 0,
+            total_tokens: 110,
+        }));
         observer.on_turn_complete(&TurnMetrics {
             turn: 1,
             reasoning_item_count: 0,
@@ -1123,6 +1174,40 @@ mod tests {
         assert_eq!(updates[5]["sessionUpdate"], "usage_update");
         assert_eq!(updates[5]["used"], 100);
         assert_eq!(updates[5]["size"], 4096);
+        let usage = observer.prompt_usage().expect("reported usage");
+        assert_eq!(usage["inputTokens"], 100);
+        assert_eq!(usage["outputTokens"], 10);
+        assert_eq!(usage["totalTokens"], 110);
+    }
+
+    #[test]
+    fn prompt_response_carries_usage_and_accumulates_turns() {
+        let log = SharedLog::default();
+        let frames = Frames::with_writer(Box::new(log.clone()));
+        let mut observer = AcpObserver::new(frames, "s-1".to_owned(), 4096, PathBuf::from("."));
+        observer.on_model_response_usage(Some(&UsageMetrics {
+            input_tokens: 100, cached_input_tokens: 80, output_tokens: 10, reasoning_tokens: 3, total_tokens: 110,
+        }));
+        observer.on_turn_complete(&TurnMetrics {
+            turn: 1, reasoning_item_count: 0, function_calls: Vec::new(),
+            usage: UsageMetrics { input_tokens: 100, cached_input_tokens: 80, output_tokens: 10, reasoning_tokens: 3, total_tokens: 110 },
+            latency_ms: 1,
+        });
+        observer.on_turn_complete(&TurnMetrics {
+            turn: 2, reasoning_item_count: 0, function_calls: Vec::new(),
+            usage: UsageMetrics { input_tokens: 20, cached_input_tokens: 10, output_tokens: 5, reasoning_tokens: 1, total_tokens: 25 },
+            latency_ms: 1,
+        });
+        let usage = observer.prompt_usage().unwrap();
+        assert_eq!(usage["inputTokens"], 120);
+        assert_eq!(usage["cachedReadTokens"], 90);
+        assert_eq!(usage["outputTokens"], 15);
+        assert_eq!(usage["thoughtTokens"], 4);
+        assert_eq!(usage["totalTokens"], 135);
+
+        let response = stop_reason(&Ok("done".to_owned()), false, Some(usage.clone())).ok().expect("prompt response");
+        assert_eq!(response["stopReason"], "end_turn");
+        assert_eq!(response["usage"], usage);
     }
 
     #[test]
