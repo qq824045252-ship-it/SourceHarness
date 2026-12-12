@@ -429,6 +429,9 @@ fn unterminated_heredoc_reply(delimiter: &str) -> Value {
 /// entry point shares them, so a shape cannot pass one door and fail another.
 fn preflight_command(ctx: &WorkspaceContext, args: &Args) -> Option<Value> {
     if !args.allow_large_scan {
+        if let Some(target) = broad_external_scan(args) {
+            return Some(broad_scan_reply(&target));
+        }
         if let Some(directory) = recursive_ignored_scan(ctx, args) {
             return Some(excluded_directory_reply(&directory));
         }
@@ -969,6 +972,142 @@ fn scan_script(
         recursive |= check_scan_segment(program, rest, cwd.as_deref(), candidates, root_scans);
     }
     recursive
+}
+
+/// `find /`, `find ~`, `find /c/Program Files*`, ... are almost never a
+/// bounded inspection. Keep this to a short root list instead of a regex
+/// blacklist, and let `allow_large_scan` remain the explicit escape hatch.
+fn is_broad_scan_target(raw: &str) -> bool {
+    let mut target = raw.trim_matches(['"', '\'']).replace('\\', "/");
+    while target.len() > 1 && target.ends_with('/') {
+        target.pop();
+    }
+    let lower = target.to_ascii_lowercase();
+    let prefix = lower.split(['*', '?']).next().unwrap_or(lower.as_str());
+    let prefix = if prefix == "/" { "/" } else { prefix.trim_end_matches('/') };
+    const ROOTS: &[&str] = &[
+        "/", "~", "$home", "${home}", "%userprofile%", "%systemdrive%",
+        "c:", "/c", "/c/users", "/c/windows", "/mnt/c",
+        "c:/users", "c:/windows", "c:/program files", "c:/program files (x86)",
+        "/c/program files", "/c/program files (x86)",
+    ];
+    ROOTS.contains(&prefix)
+}
+
+fn broad_find_target(program: &str, rest: &[&str]) -> Option<String> {
+    if normalize_prog_stem(program) != "find" {
+        return None;
+    }
+    if rest.iter().any(|word| *word == "-maxdepth" || word.starts_with("-maxdepth=")) {
+        return None;
+    }
+    let mut skip_next = false;
+    for word in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            *word,
+            "-name" | "-iname" | "-path" | "-ipath" | "-type" | "-size"
+                | "-mtime" | "-mindepth" | "-perm" | "-user" | "-group"
+                | "-newer" | "-regex" | "-iregex" | "-printf" | "-fprint"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        let target = word.trim_matches(['"', '\'']);
+        return is_broad_scan_target(target).then(|| target.to_owned());
+    }
+    None
+}
+
+/// Quote- and backslash-aware words for the broad-scan guard only. Unlike
+/// `command_tokens`, this keeps a path such as `"/c/Program Files"` or
+/// `/c/Program\ Files*` intact, while leaving `C:\Users` backslashes alone.
+fn shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut chars = segment.chars().peekable();
+    let (mut in_single, mut in_double, mut has_word) = (false, false, false);
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_single {
+            if let Some(&next) = chars.peek() {
+                if next.is_whitespace() || next == '"' || next == '\\' {
+                    current.push(next);
+                    chars.next();
+                    has_word = true;
+                    continue;
+                }
+            }
+            current.push('\\');
+            has_word = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            has_word = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            has_word = true;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if has_word {
+                words.push(std::mem::take(&mut current));
+                has_word = false;
+            }
+            continue;
+        }
+        current.push(ch);
+        has_word = true;
+    }
+    if has_word {
+        words.push(current);
+    }
+    words
+}
+
+fn broad_external_scan(args: &Args) -> Option<String> {
+    if let Some(command) = args.command.as_deref() {
+        for segment in split_shell_segments(command) {
+            let mut words = shell_words(segment);
+            while words.first().is_some_and(|word| matches!(
+                word.as_str(),
+                "do" | "then" | "else" | "elif" | "fi" | "done" | "esac" | "{" | "}" | "(" | ")" | "!"
+            )) {
+                words.remove(0);
+            }
+            let Some((program, rest)) = words.split_first() else { continue; };
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            if let Some(target) = broad_find_target(program, &rest) {
+                return Some(target);
+            }
+        }
+    } else if let Some(argv) = args.argv.as_deref() {
+        if let Some(first) = argv.first() {
+            let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            if let Some(target) = broad_find_target(first, &rest) {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+fn broad_scan_reply(target: &str) -> Value {
+    json!({
+        "status": "error",
+        "code": "EXEC_BROAD_SCAN",
+        "reason": format!(
+            "`{target}` is a broad system/home root; an unbounded recursive `find` there can run for minutes. Add `-maxdepth N` or narrow it to a specific subdirectory. Pass allow_large_scan=true only if the full scan is intentional."
+        ),
+    })
 }
 
 /// Recursive scans of an ignored build/output directory are what turned a
@@ -1663,6 +1802,44 @@ mod tests {
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg foo")), None);
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("rg -u foo")).as_deref(), Some("out"));
         assert_eq!(recursive_ignored_scan(&ctx, &cmd("du -sh .")).as_deref(), Some("out"));
+    }
+
+    #[test]
+    fn broad_external_find_requires_maxdepth() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
+        let cmd = |s: &str| Args {
+            command: Some(s.to_owned()), argv: None, timeout_seconds: None,
+            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+        };
+
+        assert_eq!(
+            broad_external_scan(&cmd(r#"find "/c/Program Files" -iname "WebView2.h""#)).as_deref(),
+            Some("/c/Program Files")
+        );
+        assert_eq!(
+            broad_external_scan(&cmd(r"find /c/Program\ Files* -iname WebView2.h")).as_deref(),
+            Some("/c/Program Files*")
+        );
+        assert!(broad_external_scan(&cmd(r#"find "C:\Users" -name "*.go""#)).is_some());
+        assert_eq!(broad_external_scan(&cmd("find ~ -name '*.go'")).as_deref(), Some("~"));
+        assert_eq!(broad_external_scan(&cmd("find $HOME -name '*.go'")).as_deref(), Some("$HOME"));
+
+        assert_eq!(broad_external_scan(&cmd("find / -maxdepth 2 -name '*.go'")), None);
+        assert_eq!(broad_external_scan(&cmd("find ~/projects/mygo -name '*.go'")), None);
+
+        let blocked = Args {
+            command: Some("find / -name '*.go'".to_owned()), argv: None, timeout_seconds: None,
+            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+        };
+        let reply = preflight_command(&ctx, &blocked).unwrap();
+        assert_eq!(reply["code"], "EXEC_BROAD_SCAN", "{reply}");
+
+        let allowed = Args {
+            command: Some("find / -name '*.go'".to_owned()), argv: None, timeout_seconds: None,
+            stdin: None, allow_large_scan: true, allow_suite_pipe: false, background: false,
+        };
+        assert!(preflight_command(&ctx, &allowed).is_none());
     }
 
     /// All three exec paths must hand the child the same environment. A read-only

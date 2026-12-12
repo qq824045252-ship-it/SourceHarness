@@ -1727,7 +1727,7 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
         &json!({"path": "../sibling/note.txt"}),
     ).unwrap();
     assert_eq!(relative["status"], "error", "{relative}");
-    assert_eq!(relative["code"], "EXTERNAL_READ_REQUIRES_ABSOLUTE", "{relative}");
+    assert_eq!(relative["code"], "INVALID_PATH", "{relative}");
     assert!(relative["reason"].as_str().unwrap().contains("absolute path"), "{relative}");
 
     let absolute = sibling.join("note.txt");
@@ -1742,7 +1742,7 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
         &json!({"path": "../sibling/note.txt", "changes": [{"old_text": "external", "new_text": "changed"}]}),
     ).unwrap();
     assert_eq!(edit["code"], "INVALID_PATH", "{edit}");
-    assert!(edit["reason"].as_str().unwrap().contains("leaves the workspace"), "{edit}");
+    assert!(edit["reason"].as_str().unwrap().contains("use exec"), "{edit}");
     assert_eq!(fs::read_to_string(&absolute).unwrap(), "external\n");
 
     let write = compact::modify(
@@ -1750,6 +1750,6 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
         &json!({"path": "../sibling/new.txt", "content": "x"}),
     ).unwrap();
     assert_eq!(write["code"], "INVALID_PATH", "{write}");
-    assert!(write["reason"].as_str().unwrap().contains("leaves the workspace"), "{write}");
+    assert!(write["reason"].as_str().unwrap().contains("use exec"), "{write}");
     assert!(!sibling.join("new.txt").exists());
 }
