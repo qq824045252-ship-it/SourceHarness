@@ -55,12 +55,22 @@ fn excluded_directory_reply(directory: &str) -> Value {
 /// Shared by `exec` (search-command detection) and `output` (tool-family detection) so
 /// both agree on quoted metacharacters and redirections like `2>&1`.
 pub(super) fn split_shell_segments(command: &str) -> Vec<&str> {
+    split_shell_segments_with_pipe(command)
+        .into_iter()
+        .map(|(segment, _)| segment)
+        .collect()
+}
+
+/// Same split as `split_shell_segments`, plus whether each segment follows a
+/// single pipe (so it reads stdin) rather than `||`, `&&`, `;`, or a newline.
+fn split_shell_segments_with_pipe(command: &str) -> Vec<(&str, bool)> {
     let bytes = command.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut start = 0usize;
     let mut segments = Vec::new();
+    let mut from_pipe = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -94,19 +104,22 @@ pub(super) fn split_shell_segments(command: &str) -> Vec<&str> {
             b';' | b'\n' => {
                 let seg = command[start..i].trim();
                 if !seg.is_empty() {
-                    segments.push(seg);
+                    segments.push((seg, from_pipe));
                 }
                 start = i + 1;
+                from_pipe = false;
             }
             b'|' => {
                 let seg = command[start..i].trim();
                 if !seg.is_empty() {
-                    segments.push(seg);
+                    segments.push((seg, from_pipe));
                 }
-                if bytes.get(i + 1) == Some(&b'|') {
+                let double = bytes.get(i + 1) == Some(&b'|');
+                if double {
                     i += 1;
                 }
                 start = i + 1;
+                from_pipe = !double;
             }
             b'&' => {
                 let is_and = bytes.get(i + 1) == Some(&b'&');
@@ -116,12 +129,13 @@ pub(super) fn split_shell_segments(command: &str) -> Vec<&str> {
                 if !is_redir {
                     let seg = command[start..i].trim();
                     if !seg.is_empty() {
-                        segments.push(seg);
+                        segments.push((seg, from_pipe));
                     }
                     if is_and {
                         i += 1;
                     }
                     start = i + 1;
+                    from_pipe = false;
                 }
             }
             _ => {}
@@ -130,7 +144,7 @@ pub(super) fn split_shell_segments(command: &str) -> Vec<&str> {
     }
     let tail = command[start..].trim();
     if !tail.is_empty() {
-        segments.push(tail);
+        segments.push((tail, from_pipe));
     }
     segments
 }
@@ -777,7 +791,7 @@ struct RootScan {
 }
 
 fn check_scan_segment(
-    program: &str, rest: &[&str], cwd: Option<&Path>,
+    program: &str, rest: &[&str], cwd: Option<&Path>, from_pipe: bool,
     candidates: &mut Vec<PathBuf>, root_scans: &mut Vec<RootScan>,
 ) -> bool {
     let name = normalize_prog_stem(program);
@@ -876,7 +890,8 @@ fn check_scan_segment(
         _ => &positionals[..],
     };
 
-    let mut scans_root = paths.is_empty();
+    let mut scans_root = paths.is_empty()
+        && !(from_pipe && matches!(name.as_str(), "rg" | "grep" | "egrep" | "fgrep"));
     for raw in paths {
         // `*.go` / `./*.rs` only expand to files in the current directory; -r
         // cannot descend below them, so they are not a root scan.
@@ -962,16 +977,42 @@ fn scan_script(
     candidates: &mut Vec<PathBuf>, root_scans: &mut Vec<RootScan>,
 ) -> bool {
     let mut recursive = false;
-    for segment in split_shell_segments(script) {
-        let words: Vec<&str> = command_tokens(segment).collect();
+    for (segment, from_pipe) in split_shell_segments_with_pipe(script) {
+        let mut words = shell_words(segment);
+        strip_shell_prefixes(&mut words);
         let Some((program, rest)) = words.split_first() else { continue; };
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         if normalize_prog_stem(program) == "cd" {
-            cwd = apply_cd(cwd.as_deref(), rest);
+            cwd = apply_cd(cwd.as_deref(), &rest);
             continue;
         }
-        recursive |= check_scan_segment(program, rest, cwd.as_deref(), candidates, root_scans);
+        recursive |= check_scan_segment(
+            program, &rest, cwd.as_deref(), from_pipe, candidates, root_scans,
+        );
     }
     recursive
+}
+
+fn strip_shell_prefixes(words: &mut Vec<String>) {
+    while words.first().is_some_and(|word| {
+        matches!(
+            word.as_str(),
+            "do" | "then" | "else" | "elif" | "fi" | "done" | "esac" | "{" | "}" | "(" | ")"
+                | "!" | "time" | "command" | "exec"
+        ) || is_env_assignment(word)
+    }) {
+        words.remove(0);
+    }
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    if word.starts_with('=') || word.starts_with('-') {
+        return false;
+    }
+    let Some((name, _)) = word.split_once('=') else { return false; };
+    !name.is_empty()
+        && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && !name.starts_with(|ch: char| ch.is_ascii_digit())
 }
 
 /// `find /`, `find ~`, `find /c/Program Files*`, ... are almost never a
@@ -1127,7 +1168,7 @@ fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<String>
             } else {
                 let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
                 recursive |= check_scan_segment(
-                    first, &rest, Some(ctx.root()), &mut candidates, &mut root_scans,
+                    first, &rest, Some(ctx.root()), false, &mut candidates, &mut root_scans,
                 );
             }
         }
@@ -1840,6 +1881,63 @@ mod tests {
             stdin: None, allow_large_scan: true, allow_suite_pipe: false, background: false,
         };
         assert!(preflight_command(&ctx, &allowed).is_none());
+    }
+
+    #[test]
+    fn recursive_ignored_scan_keeps_quoted_patterns_and_pipe_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["artifacts", "build", "src"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
+        let cmd = |s: &str| Args {
+            command: Some(s.to_owned()), argv: None, timeout_seconds: None,
+            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+        };
+
+        // Quoted regexes are one token, not paths.
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd(r#"rg -n "function UiIcon|export .*UiIcon" src | head"#)),
+            None
+        );
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd(r#"grep -rn "class .*ImBuffer\|record(" src"#)),
+            None
+        );
+
+        // A search command downstream of a single pipe reads stdin unless it
+        // was given an explicit path.
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd(r#"rg -n foo src | rg -v "extensionModes|bar" | head"#)),
+            None
+        );
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd(r#"rg -n foo src | rg -i "nav|rail" | head"#)),
+            None
+        );
+        assert_eq!(recursive_ignored_scan(&ctx, &cmd("echo x | rg -u foo")), None);
+
+        // Explicit excluded directories and unbounded root scans stay blocked.
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("grep -rln foo src artifacts")).as_deref(),
+            Some("artifacts")
+        );
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("grep -rln foo .")).as_deref(),
+            Some("artifacts")
+        );
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("echo x | grep -rn foo .")).as_deref(),
+            Some("artifacts")
+        );
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("true || rg -u foo")).as_deref(),
+            Some("artifacts")
+        );
+        assert_eq!(
+            recursive_ignored_scan(&ctx, &cmd("true && grep -rn foo")).as_deref(),
+            Some("artifacts")
+        );
     }
 
     /// All three exec paths must hand the child the same environment. A read-only
