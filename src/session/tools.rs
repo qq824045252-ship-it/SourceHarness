@@ -1021,8 +1021,10 @@ fn edit_text(old: &str, changes: Vec<TextChange>) -> Result<String, Value> {
         if let Some(other) = old[next..].find(&needle).map(|o| next + o) {
             let offsets = line_offsets(old);
             let mut error = rejected("AMBIGUOUS_MATCH", "old_text matches more than once. Include unique context.");
-            error["match_lines"] = json!([line_location(&offsets, start), line_location(&offsets, other)]);
+            let match_lines = [line_location(&offsets, start), line_location(&offsets, other)];
+            error["match_lines"] = json!(match_lines);
             error["match_byte_starts"] = json!([start, other]);
+            attach_edit_context(&mut error, old, &match_lines);
             return Err(error);
         }
         located.push((start, start + needle.len(), replacement));
@@ -1049,7 +1051,10 @@ fn missing_text_error(old: &str, needle: &str) -> Value {
             let offsets = line_offsets(old);
             error["reason"] = json!(format!("old_text is absent. The file uses {file_eol} line endings while old_text uses {needle_eol}; read the exact range before retrying."));
             error["line_ending_mismatch"] = json!({"file": file_eol, "old_text": needle_eol});
-            error["candidate_range"] = json!({"start_line": line_location(&offsets, start), "end_line": line_location(&offsets, start + converted.len().saturating_sub(1))});
+            let start_line = line_location(&offsets, start);
+            let end_line = line_location(&offsets, start + converted.len().saturating_sub(1));
+            error["candidate_range"] = json!({"start_line": start_line, "end_line": end_line});
+            attach_edit_context(&mut error, old, &[start_line]);
             return error;
         }
     }
@@ -1062,9 +1067,38 @@ fn missing_text_error(old: &str, needle: &str) -> Value {
         if let Some(&first) = hits.first() {
             error["anchor_lines"] = json!(hits);
             error["candidate_range"] = json!({"start_line": first.saturating_sub(2).max(1), "end_line": (first + 2).min(total.max(1))});
+            attach_edit_context(&mut error, old, &hits);
         }
     }
     error
+}
+
+/// On an edit miss, show the few lines around the failed anchor so the model
+/// can retry without spending another round on `read`. Success paths never
+/// pay for this. The block is capped at 2 KiB.
+fn attach_edit_context(error: &mut Value, old: &str, centers: &[usize]) {
+    let lines: Vec<&str> = old.lines().collect();
+    if lines.is_empty() { return; }
+    let mut wanted = std::collections::BTreeSet::new();
+    for center in centers.iter().copied().take(3) {
+        if center == 0 { continue; }
+        let start = center.saturating_sub(3).max(1);
+        let end = (center + 3).min(lines.len());
+        for line in start..=end { wanted.insert(line); }
+    }
+    if wanted.is_empty() { return; }
+    let mut text = String::from("Nearby source (line numbers):");
+    for line in wanted {
+        let (raw, _) = truncate_utf8_bytes(lines[line - 1], 300);
+        let entry = format!("\n{line:>5} | {raw}");
+        if text.len() + entry.len() > 2048 {
+            let (cut, _) = truncate_utf8_bytes(&text, 1984);
+            text = format!("{cut}\n... (truncated)");
+            break;
+        }
+        text.push_str(&entry);
+    }
+    error["context"] = json!(text);
 }
 
 pub(super) fn resume_edit(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str) -> Option<Reply> {

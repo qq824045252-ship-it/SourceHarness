@@ -62,6 +62,11 @@ fn overlapping_matches_need_unique_context() {
     ).unwrap();
     assert_eq!(ambiguous["code"], "AMBIGUOUS_MATCH");
     assert_eq!(ambiguous["match_byte_starts"], json!([1, 2]));
+    let context = ambiguous["context"].as_str().expect("ambiguous context");
+    assert!(context.contains("    1 | caaaa"), "{ambiguous}");
+    let rendered = compact::present("edit", &ambiguous, None);
+    assert!(rendered.as_str().unwrap().contains("Matches at lines 1, 1"), "{rendered}");
+    assert!(rendered.as_str().unwrap().contains("Nearby source (line numbers):"), "{rendered}");
     assert_eq!(fs::read_to_string(path).unwrap(), "caaaa");
 }
 

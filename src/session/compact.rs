@@ -464,6 +464,13 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usi
             }
             let mut text = format!("{code}: {reason}");
             if let Some(path) = path { let _ = write!(text, "\nFile: {path:?}"); }
+            if let Some(matches) = result["match_lines"].as_array() {
+                let lines: Vec<String> = matches.iter().filter_map(|line| line.as_u64().map(|n| n.to_string())).collect();
+                if !lines.is_empty() { let _ = write!(text, "\nMatches at lines {}.", lines.join(", ")); }
+            }
+            if let Some(context) = result["context"].as_str() {
+                let _ = write!(text, "\n{context}");
+            }
             if let Some(start) = result["candidate_range"]["start_line"].as_u64() {
                 let end = result["candidate_range"]["end_line"].as_u64().unwrap_or(start);
                 let _ = write!(text, "\nRead lines {start}–{end}.");

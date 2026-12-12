@@ -123,6 +123,11 @@ fn edit_text_auto_preserves_crlf_diagnoses_anchors_and_warns_dropped_newline() {
     assert_eq!(anchor_err["code"], "TEXT_NOT_FOUND");
     assert_eq!(anchor_err["anchor_lines"], json!([3]));
     assert!(anchor_err["read"]["result_ref"].is_string());
+    let context = anchor_err["context"].as_str().expect("anchor context");
+    assert!(context.contains("    3 | timeout=60"), "{anchor_err}");
+    assert!(context.len() <= 2048, "context must stay capped: {anchor_err}");
+    let rendered = compact::present("edit", &anchor_err, None);
+    assert!(rendered.as_str().unwrap().contains("Nearby source (line numbers):"), "{rendered}");
 
     let drop_nl = compact::modify(
         &ctx, &mut journal, 1, "1.3.1", "write",
