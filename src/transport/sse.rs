@@ -139,8 +139,13 @@ fn process_sse_event<O: SseObserver + ?Sized>(
     if raw_data.is_empty() || raw_data == "[DONE]" {
         return Ok(());
     }
-    let payload: Value = serde_json::from_str(&raw_data)
-        .map_err(|err| TransportError::Protocol(format!("Invalid JSON in SSE event: {err}")))?;
+    let payload: Value = serde_json::from_str(&raw_data).map_err(|err| {
+        TransportError::Protocol(format!(
+            "Invalid JSON in SSE event: {err} (event={:?}, {})",
+            event_name.as_deref().unwrap_or(""),
+            sse_error_context(&raw_data, &err),
+        ))
+    })?;
     let event_type = event_name.as_deref().or_else(|| payload.get("type").and_then(Value::as_str)).unwrap_or("");
     match event_type {
         "response.output_text.delta" => {
@@ -192,6 +197,43 @@ fn process_sse_event<O: SseObserver + ?Sized>(
         _ => {}
     }
     Ok(())
+}
+
+/// Keep a malformed-frame failure diagnosable without dumping a whole stream:
+/// report the event size and the ~120 bytes around serde's error position.
+fn sse_error_context(raw: &str, err: &serde_json::Error) -> String {
+    let line = err.line();
+    let column = err.column();
+    let line_start = raw
+        .char_indices()
+        .filter(|(_, ch)| *ch == '\n')
+        .take(line.saturating_sub(1))
+        .last()
+        .map(|(index, _)| index + 1)
+        .unwrap_or(0);
+    let line_end = raw[line_start..]
+        .find('\n')
+        .map(|index| line_start + index)
+        .unwrap_or(raw.len());
+    let offset = (line_start + column.saturating_sub(1)).min(line_end).min(raw.len());
+    let start = offset.saturating_sub(60);
+    let end = (offset + 60).min(raw.len());
+    let near = escaped_sse_snippet(&raw.as_bytes()[start..end]);
+    format!("len={}, line={line}, col={column}, near=[{near}]", raw.len())
+}
+
+fn escaped_sse_snippet(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for ch in String::from_utf8_lossy(bytes).chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 fn parse_usage(usage_val: Option<&Value>) -> UsageMetrics {
@@ -350,5 +392,22 @@ mod tests {
         );
         let err2 = parse_sse_stream(Cursor::new(reasoning_only_524)).unwrap_err();
         assert!(err2.is_transient(), "reasoning-only 524 failure must be retryable: {err2}");
+    }
+
+    #[test]
+    fn malformed_frame_error_reports_nearby_bytes_and_escapes_controls() {
+        let err = parse_sse_stream(Cursor::new("data: {\"a\":1}{\"b\":2}\n\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid JSON in SSE event"), "{err}");
+        assert!(err.contains("len="), "{err}");
+        assert!(err.contains("col="), "{err}");
+        assert!(err.contains("near=["), "{err}");
+        assert!(err.contains(r#"{"a":1}{"b":2}"#), "{err}");
+
+        let err = parse_sse_stream(Cursor::new("data: {\"a\":1}\r{\"b\":2}\n\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\\r"), "control bytes must be visible: {err}");
     }
 }
