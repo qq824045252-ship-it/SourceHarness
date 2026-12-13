@@ -82,24 +82,83 @@ impl AppState {
     /// nothing. Called after every input edit so the popup can never lag the text.
     pub fn sync_completion(&mut self) {
         let cursor = self.cursor_byte.min(self.input.len());
+        if self.sync_command_completion(cursor) {
+            return;
+        }
+        self.sync_file_completion(cursor);
+    }
+
+    /// Offers the `:` commands; returns whether the input is a command line at all.
+    fn sync_command_completion(&mut self, cursor: usize) -> bool {
         let head = &self.input[..cursor];
-        let command_word = head.starts_with(':')
-            && !head.contains(char::is_whitespace)
-            && !COMMAND_TABLE.iter().any(|(name, _, _)| *name == head);
-        let items: Vec<CompletionItem> = if command_word {
-            let prefix = head.to_ascii_lowercase();
-            COMMAND_TABLE
-                .iter()
-                .filter(|(name, _, _)| name.starts_with(&prefix))
-                .map(|(name, detail, needs_arg)| CompletionItem {
-                    insert: (*name).to_owned(),
-                    detail,
-                    needs_arg: *needs_arg,
-                })
-                .collect()
-        } else {
-            Vec::new()
+        if !head.starts_with(':') || head.contains(char::is_whitespace) {
+            return false;
+        }
+        // A command typed out in full is not a query for a list of one.
+        if COMMAND_TABLE.iter().any(|(name, _, _)| *name == head) {
+            self.completion = None;
+            return true;
+        }
+        let prefix = head.to_ascii_lowercase();
+        let items: Vec<CompletionItem> = COMMAND_TABLE
+            .iter()
+            .filter(|(name, _, _)| name.starts_with(&prefix))
+            .map(|(name, detail, needs_arg)| CompletionItem {
+                insert: (*name).to_owned(),
+                detail: (*detail).to_owned(),
+                needs_arg: *needs_arg,
+            })
+            .collect();
+        self.install_completion(items, (0, cursor), CompletionKind::Command);
+        true
+    }
+
+    /// Offers workspace paths for the `@` token the cursor sits in.
+    fn sync_file_completion(&mut self, cursor: usize) {
+        let Some((start, end, query)) = self.file_token(cursor) else {
+            self.completion = None;
+            return;
         };
+        if self.workspace_files.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let query = query.to_ascii_lowercase();
+        let mut scored: Vec<(i32, &String)> = self
+            .workspace_files
+            .iter()
+            .filter_map(|path| file_score(path, &query).map(|score| (score, path)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+        let items: Vec<CompletionItem> = scored
+            .into_iter()
+            .take(8)
+            .map(|(_, path)| CompletionItem {
+                insert: format!("@{path}"),
+                detail: path
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir.to_owned())
+                    .unwrap_or_default(),
+                needs_arg: true,
+            })
+            .collect();
+        self.install_completion(items, (start, end), CompletionKind::File);
+    }
+
+    /// The `@` token under the cursor as `(start, end, query)` byte offsets.
+    fn file_token(&self, cursor: usize) -> Option<(usize, usize, String)> {
+        let before = &self.input[..cursor];
+        let start = before.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+        let query = before[start..].strip_prefix('@')?;
+        Some((start, cursor, query.to_owned()))
+    }
+
+    fn install_completion(
+        &mut self,
+        items: Vec<CompletionItem>,
+        span: (usize, usize),
+        kind: CompletionKind,
+    ) {
         if items.is_empty() {
             self.completion = None;
             return;
@@ -110,10 +169,10 @@ impl AppState {
             .map_or(0, |completion| completion.selected)
             .min(items.len() - 1);
         self.completion = Some(Completion {
-            kind: CompletionKind::Command,
+            kind,
             items,
             selected,
-            span: (0, cursor),
+            span,
         });
     }
 
@@ -140,8 +199,10 @@ impl AppState {
         let (start, end) = completion.span;
         let start = start.min(self.input.len());
         let end = end.min(self.input.len()).max(start);
+        // Do not double the space when the text after the token already opens with one.
+        let needs_separator = !self.input[end..].starts_with(' ');
         let mut text = item.insert;
-        if item.needs_arg {
+        if item.needs_arg && needs_separator {
             text.push(' ');
         }
         self.input.replace_range(start..end, &text);
@@ -268,4 +329,36 @@ impl AppState {
         self.input_follow_tail = true;
         std::mem::take(&mut self.input)
     }
+}
+
+/// Subsequence score for `@` completion.
+///
+/// The query has to appear in order, and a hit on the file name outweighs a hit on the
+/// directory, so `ev` prefers `tui/src/events.rs` over a long path that merely contains both
+/// letters. Shorter and shallower paths break ties, which keeps the list feeling local.
+fn file_score(path: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let mut rest = path.chars().map(|c| c.to_ascii_lowercase());
+    for want in query.chars() {
+        loop {
+            match rest.next() {
+                Some(c) if c == want => break,
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    }
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let mut score = 0;
+    if name.starts_with(query) {
+        score += 60;
+    } else if name.contains(query) {
+        score += 40;
+    } else if lower.contains(query) {
+        score += 20;
+    }
+    Some(score - (lower.matches('/').count() as i32) * 2 - (lower.len() / 8) as i32)
 }

@@ -12,6 +12,8 @@ use std::sync::mpsc::Sender;
 pub enum AppEvent {
     Wire(WireEvent),
     BackendClosed,
+    /// File list of the workspace, sent once by the background indexer.
+    WorkspaceFiles(Vec<String>),
     Key(KeyEvent),
     Paste(String),
     Mouse(MouseEvent),

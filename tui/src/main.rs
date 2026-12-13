@@ -180,6 +180,74 @@ const CONSOLE_MODES_OFF: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1
 const SYNC_FRAME_ON: &str = "\x1b[?2026h";
 const SYNC_FRAME_OFF: &str = "\x1b[?2026l";
 
+/// Indexes the workspace for `@` completion without blocking the first frame.
+fn spawn_workspace_index(root: std::path::PathBuf, tx: mpsc::Sender<AppEvent>) {
+    std::thread::spawn(move || {
+        let files = workspace_files(&root);
+        let _ = tx.send(AppEvent::WorkspaceFiles(files));
+    });
+}
+
+/// Tracked files of the workspace, preferring git so `.gitignore` is honoured for free.
+fn workspace_files(root: &std::path::Path) -> Vec<String> {
+    if let Some(files) = git_files(root) {
+        if !files.is_empty() {
+            return files;
+        }
+    }
+    walk_files(root, 6, 10_000)
+}
+
+fn git_files(root: &std::path::Path) -> Option<Vec<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Some(
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .take(10_000)
+            .map(|line| line.replace('\\', "/"))
+            .collect(),
+    )
+}
+
+/// Bounded walk for a workspace that is not a git checkout.
+fn walk_files(root: &std::path::Path, max_depth: usize, cap: usize) -> Vec<String> {
+    const SKIP: [&str; 4] = [".git", "target", "node_modules", ".hg"];
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+            } else if let Ok(relative) = path.strip_prefix(root) {
+                out.push(relative.to_string_lossy().replace('\\', "/"));
+                if out.len() >= cap {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn restore_terminal() {
     #[cfg(windows)]
     vt_input::restore_windows_vt_input();
@@ -204,6 +272,9 @@ fn run() -> Result<(), String> {
         None => Commands::default(),
     };
     let (tx, rx) = mpsc::channel::<AppEvent>();
+    // Index the workspace off the UI thread: `git ls-files` is quick but not free, and the
+    // fallback walk over a large tree would otherwise stall the first frame.
+    spawn_workspace_index(opts.root.clone(), tx.clone());
     let mut backend = BackendClient::start(opts.root, opts.session, commands, opts.cfg, tx.clone())?;
 
     // Install panic hook so terminal raw mode is always restored on crash.
@@ -325,6 +396,7 @@ fn run() -> Result<(), String> {
         let Ok(ev) = rx.recv() else { break };
         match ev {
             AppEvent::Tick => state.on_tick(),
+            AppEvent::WorkspaceFiles(files) => state.workspace_files = files,
             AppEvent::Resize(w) => state.on_resize(w),
             AppEvent::Wire(wire) => state.apply_wire(wire),
             AppEvent::BackendClosed => {

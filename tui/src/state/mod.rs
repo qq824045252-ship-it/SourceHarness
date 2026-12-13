@@ -201,7 +201,7 @@ pub struct CompletionItem {
     /// Text put into the input when the row is accepted.
     pub insert: String,
     /// One-line explanation shown beside it.
-    pub detail: &'static str,
+    pub detail: String,
     /// Whether the command still wants an argument, which decides trailing space and Enter.
     pub needs_arg: bool,
 }
@@ -210,6 +210,7 @@ pub struct CompletionItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionKind {
     Command,
+    File,
 }
 
 /// The completion popup currently on screen.
@@ -227,6 +228,7 @@ impl Completion {
     pub fn title(&self) -> &'static str {
         match self.kind {
             CompletionKind::Command => " commands ",
+            CompletionKind::File => " files ",
         }
     }
 }
@@ -461,6 +463,8 @@ pub struct AppState {
     pub help_open: bool,
     /// Command completion derived from the input line, recomputed after every edit.
     pub completion: Option<Completion>,
+    /// Every tracked workspace path, indexed once in the background for `@` completion.
+    pub workspace_files: Vec<String>,
     /// Geometry of the conversation scroll column drawn by the last frame, so the mouse
     /// handler can hit-test the exact thumb the reader sees.
     pub convo_scrollbar: Option<ScrollbarGeometry>,
@@ -544,6 +548,7 @@ impl AppState {
             hovered_convo_marker: None,
             help_open: false,
             completion: None,
+            workspace_files: Vec::new(),
             convo_scrollbar: None,
             convo_scrollbar_drag: None,
             sidebar_hits: Vec::new(),
@@ -595,6 +600,7 @@ impl AppState {
         self.hovered_convo_marker = None;
         self.help_open = false;
         self.completion = None;
+        self.workspace_files.clear();
         self.convo_scrollbar = None;
         self.convo_scrollbar_drag = None;
         self.selected_timeline_idx = 0;

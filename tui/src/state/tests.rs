@@ -417,3 +417,26 @@ fn completion_closes_for_arguments_plain_text_and_finished_commands() {
     assert!(!state.accept_completion(), ":stop needs no argument");
     assert_eq!(state.input, ":stop");
 }
+
+#[test]
+fn at_completion_replaces_the_token_and_keeps_the_surrounding_text() {
+    let mut state = AppState::new();
+    state.workspace_files = vec![
+        "tui/src/events.rs".to_owned(),
+        "src/main.rs".to_owned(),
+        "docs/readme.md".to_owned(),
+    ];
+    state.input = "check @src/ev please".to_owned();
+    state.cursor_byte = "check @src/ev".len();
+    state.sync_completion();
+
+    let completion = state.completion.as_ref().expect("@ must offer workspace files");
+    assert_eq!(completion.items[0].insert, "@tui/src/events.rs");
+
+    assert!(state.accept_completion(), "a path still needs the rest of the sentence");
+    // The token is replaced in place: the words before and after survive, and the existing
+    // space is not doubled by the separator the completion would normally add.
+    assert_eq!(state.input, "check @tui/src/events.rs please");
+    assert_eq!(state.cursor_byte, "check @tui/src/events.rs".len());
+    assert!(state.completion.is_none());
+}

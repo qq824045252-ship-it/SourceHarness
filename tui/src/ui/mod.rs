@@ -243,7 +243,9 @@ fn render_completion_popup(frame: &mut Frame, completion: &Completion, input: Pa
     let widest = completion
         .items
         .iter()
-        .map(|item| Span::raw(item.insert.as_str()).width() + Span::raw(item.detail).width() + 6)
+        .map(|item| {
+            Span::raw(item.insert.as_str()).width() + Span::raw(item.detail.as_str()).width() + 6
+        })
         .max()
         .unwrap_or(24) as u16;
     let width = widest.min(frame.area().width.saturating_sub(2)).max(24);
