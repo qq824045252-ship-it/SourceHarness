@@ -171,6 +171,7 @@ impl AppState {
                         detail: format!("Run #{run_num} (id {run}) start checkpoint (#{checkpoint_seq})"),
                         branches: Vec::new(),
                         expanded: false,
+                        entry_idx: None,
                     });
                 }
                 self.select_latest_timeline_if_unfocused();
@@ -251,6 +252,9 @@ impl AppState {
                         });
                     }
                 }
+                // The group the card landed in is the entry this step lives in, so a timeline
+                // node can scroll the log back to its own row.
+                let entry_idx = self.entries.len().saturating_sub(1);
                 self.running_tool_progress = None;
                 self.running_tool_label = format!("[{turn_step}] {name} {target}");
                 self.activity = ActivityMode::Thinking;
@@ -264,6 +268,7 @@ impl AppState {
                     workspace_changed,
                     event_seq,
                     duration_ms,
+                    entry_idx,
                 );
             }
             WireEvent::Handoff {
@@ -353,6 +358,7 @@ impl AppState {
                         detail,
                         branches: Vec::new(),
                         expanded: false,
+                        entry_idx: None,
                     });
                 }
                 self.select_latest_timeline_if_unfocused();
@@ -458,6 +464,8 @@ impl AppState {
                             let receipt_seq = detail["receipt_seq"].as_u64().map(|n| n as usize);
                             let dup = receipt_seq.is_some_and(|s| self.has_timeline_seq(s));
                             if !dup {
+                                // The system line below is the entry this node points at.
+                                let entry_idx = self.entries.len();
                                 if let Some(ep) = self.epochs.iter_mut().find(|e| e.active) {
                                     ep.children.push(TimelineChildNode {
                                         kind: TimelineNodeKind::Rollback,
@@ -467,6 +475,7 @@ impl AppState {
                                         detail: format!("Restored workspace to #{}.", target.unwrap_or(0)),
                                         branches: Vec::new(),
                                         expanded: false,
+                                        entry_idx: Some(entry_idx),
                                     });
                                 }
                                 self.select_latest_timeline_if_unfocused();

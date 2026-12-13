@@ -1,7 +1,7 @@
 use super::text::*;
 use super::*;
 use crate::protocol::WireEvent;
-use crate::state::{ConversationEntry, FocusPane, HitTarget, TextSelection};
+use crate::state::{ConversationEntry, FocusPane, HitTarget, ScrollMarkerKind, TextSelection};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
@@ -773,5 +773,116 @@ fn own_prompt_band_covers_the_whole_row_including_a_cjk_prompt() {
         buffer[(convo.x + 1, answer_row)].bg,
         ratatui::style::Color::Rgb(20, 40, 33),
         "assistant text must not sit on the prompt band"
+    );
+}
+
+/// The sample run repeated until the log outgrows a short terminal, so the scroll column exists.
+fn overflowing_state() -> AppState {
+    let mut state = sample_state();
+    for turn in 2..14 {
+        state.apply_wire(WireEvent::TurnStart { turn });
+        state.apply_wire(WireEvent::ToolCall {
+            turn,
+            event_seq: 10 + turn,
+            checkpoint_seq: Some(11 + turn),
+            workspace_changed: false,
+            name: "validate".to_owned(),
+            arguments: r#"{"check":"unit"}"#.to_owned(),
+            status: "failed".to_owned(),
+            delivery: None,
+            result_ref: Some(format!("r{turn}")),
+            error_code: Some("FAILED".to_owned()),
+            response_bytes: 64,
+            duration_ms: 120,
+        });
+        state.apply_wire(WireEvent::TextDelta {
+            delta: format!("第 {turn} 轮回答"),
+        });
+        state.apply_wire(WireEvent::TurnComplete {
+            input_tokens: 1_000,
+            cached_input_tokens: 0,
+            output_tokens: 20,
+            latency_ms: 100,
+        });
+    }
+    state
+}
+
+#[test]
+fn hovering_a_marked_step_draws_its_card_inside_the_log_pane() {
+    let mut state = overflowing_state();
+    let before = render_at(80, 24, &mut state);
+    let failures = state
+        .convo_markers
+        .iter()
+        .position(|marker| marker.kind == ScrollMarkerKind::Fail)
+        .expect("a failed validate must be marked");
+    let title = state.convo_markers[failures].title.clone();
+    let summary = state.convo_markers[failures].summary.clone();
+
+    // A collapsed group never prints its step's own title, so this text can only come from the
+    // card, and the corner can only come from a box.
+    assert!(!before.contains(&title), "the fixture must not already show the step title");
+    let corners = before.matches('┌').count();
+
+    state.hovered_convo_marker = Some(failures);
+    let hovered = render_at(80, 24, &mut state);
+    assert!(hovered.contains(&title), "card title missing from the frame");
+    assert!(hovered.contains(&summary), "card summary missing from the frame");
+    assert_eq!(
+        hovered.matches('┌').count(),
+        corners + 1,
+        "the card must draw exactly one box"
+    );
+
+    // Sliding off the dot takes the card away again.
+    state.hovered_convo_marker = None;
+    let cleared = render_at(80, 24, &mut state);
+    assert!(!cleared.contains(&title), "the card must disappear with the hover");
+    assert_eq!(cleared.matches('┌').count(), corners);
+}
+
+#[test]
+fn the_scroll_column_marks_the_steps_the_log_holds() {
+    let mut state = overflowing_state();
+    let _ = render_at(80, 24, &mut state);
+
+    let geometry = state
+        .convo_scrollbar
+        .expect("the repeated run must overflow a 24-row terminal");
+    assert!(
+        state
+            .convo_markers
+            .iter()
+            .any(|marker| marker.kind == ScrollMarkerKind::Fail),
+        "a failed validate must be marked: {:?}",
+        state
+            .convo_markers
+            .iter()
+            .map(|marker| marker.kind)
+            .collect::<Vec<_>>()
+    );
+    for marker in &state.convo_markers {
+        assert!(
+            marker.track_row >= geometry.track.y
+                && marker.track_row < geometry.track.y + geometry.track.height,
+            "marker escaped the track: {marker:?}"
+        );
+    }
+
+    // The dot has to be painted on the cell the hit test will read back.
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let marked_rows: Vec<u16> = state
+        .convo_markers
+        .iter()
+        .map(|marker| marker.track_row)
+        .collect();
+    assert!(
+        marked_rows
+            .iter()
+            .any(|&row| buffer[(geometry.track.x, row)].symbol() == "▪"),
+        "no dot painted on the column"
     );
 }

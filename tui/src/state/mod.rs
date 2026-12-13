@@ -142,12 +142,54 @@ pub struct TimelineChildNode {
     pub detail: String,
     pub branches: Vec<String>,
     pub expanded: bool,
+    /// Conversation entry this node describes, so selecting the node can scroll the log to it.
+    pub entry_idx: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RollbackPreview {
     pub to_event: usize,
     pub paths: Vec<String>,
+}
+
+/// What a marker on the conversation scroll column stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollMarkerKind {
+    Prompt,
+    Pass,
+    Edit,
+    Handoff,
+    Fail,
+}
+
+impl ScrollMarkerKind {
+    /// A long log compresses several steps onto one track cell; the worst outcome has to survive
+    /// the collision, so a red failure never hides under a green pass.
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::Prompt => 1,
+            Self::Pass => 2,
+            Self::Edit => 3,
+            Self::Handoff => 4,
+            Self::Fail => 5,
+        }
+    }
+}
+
+/// One color-coded stop on the conversation scroll column, drawn where its entry sits.
+#[derive(Debug, Clone)]
+pub struct ScrollMarker {
+    /// Absolute visual row of the entry that owns this marker.
+    pub visual_row: usize,
+    /// Screen row on the scroll column, filled in by the renderer once the track is laid out.
+    pub track_row: u16,
+    pub kind: ScrollMarkerKind,
+    pub title: String,
+    pub summary: String,
+    /// Conversation entry this marker came from, used to reach the timeline node for the step.
+    pub entry_idx: Option<usize>,
+    /// Flat timeline-node index for that step, resolved by the renderer when one exists.
+    pub timeline_flat_idx: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +396,12 @@ pub struct AppState {
     pub convo_max_scroll: usize,
     /// Absolute visual row of every own-prompt band, for Ctrl+Up / Ctrl+Down jumps.
     pub convo_user_rows: Vec<usize>,
+    /// Absolute visual row of every conversation entry, so a timeline node can scroll to its step.
+    pub convo_entry_rows: Vec<usize>,
+    /// Color-coded steps drawn onto the conversation scroll column.
+    pub convo_markers: Vec<ScrollMarker>,
+    /// Index into `convo_markers` under the pointer, driving the hover card.
+    pub hovered_convo_marker: Option<usize>,
     /// Geometry of the conversation scroll column drawn by the last frame, so the mouse
     /// handler can hit-test the exact thumb the reader sees.
     pub convo_scrollbar: Option<ScrollbarGeometry>,
@@ -432,6 +480,9 @@ impl AppState {
             convo_scroll_start: 0,
             convo_max_scroll: 0,
             convo_user_rows: Vec::new(),
+            convo_entry_rows: Vec::new(),
+            convo_markers: Vec::new(),
+            hovered_convo_marker: None,
             convo_scrollbar: None,
             convo_scrollbar_drag: None,
             sidebar_hits: Vec::new(),
@@ -478,6 +529,9 @@ impl AppState {
         self.convo_scroll_start = 0;
         self.convo_max_scroll = 0;
         self.convo_user_rows.clear();
+        self.convo_entry_rows.clear();
+        self.convo_markers.clear();
+        self.hovered_convo_marker = None;
         self.convo_scrollbar = None;
         self.convo_scrollbar_drag = None;
         self.selected_timeline_idx = 0;

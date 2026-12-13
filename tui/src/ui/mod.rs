@@ -6,7 +6,10 @@ mod text;
 #[cfg(test)]
 mod tests;
 
-use crate::state::{format_compact_tokens, ActivityMode, AppState, FocusPane, PaneRect, RunOutcome};
+use crate::state::{
+    format_compact_tokens, ActivityMode, AppState, FocusPane, PaneRect, RunOutcome, ScrollMarker,
+    ScrollMarkerKind,
+};
 use crate::scrollbar::ScrollbarGeometry;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -58,6 +61,46 @@ pub(super) fn draw_scroll_column(buf: &mut ratatui::buffer::Buffer, geometry: Sc
             ("│", BORDER_SUBTLE)
         };
         buf[(x, row)].set_symbol(symbol).set_fg(color);
+    }
+}
+
+/// Paints the conversation scroll column with the run's steps layered on top of the thumb.
+///
+/// One look at the right edge then answers both questions at once: where the viewport sits, and
+/// where the failures, edits, handoffs and passes are. Where several steps collapse onto the same
+/// cell the worst outcome wins, so a red node is never hidden under a green one, and a cell that
+/// holds the thumb keeps a background band so the overlay never erases the viewport.
+pub(super) fn draw_convo_overview_scrollbar(
+    buf: &mut ratatui::buffer::Buffer,
+    geometry: ScrollbarGeometry,
+    markers: &[ScrollMarker],
+    hovered: Option<usize>,
+) {
+    draw_scroll_column(buf, geometry);
+    let x = geometry.track.x;
+    let bottom = geometry.track.y.saturating_add(geometry.track.height);
+    for row in geometry.track.y..bottom {
+        let Some((idx, marker)) = markers
+            .iter()
+            .enumerate()
+            .filter(|(_, marker)| marker.track_row == row)
+            .max_by_key(|(_, marker)| (marker.kind.priority(), marker.visual_row))
+        else {
+            continue;
+        };
+        let color = match marker.kind {
+            ScrollMarkerKind::Fail => ROSE,
+            ScrollMarkerKind::Handoff => AMBER,
+            ScrollMarkerKind::Edit => SKY,
+            ScrollMarkerKind::Pass => EMERALD,
+            ScrollMarkerKind::Prompt => FG_MUTED,
+        };
+        let cell = &mut buf[(x, row)];
+        cell.set_symbol(if hovered == Some(idx) { "●" } else { "▪" });
+        cell.set_fg(color);
+        if geometry.holds_thumb(row) {
+            cell.set_bg(BORDER_SUBTLE);
+        }
     }
 }
 

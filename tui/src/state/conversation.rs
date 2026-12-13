@@ -112,4 +112,43 @@ impl AppState {
             .saturating_sub(start)
             .min(u16::MAX as usize) as u16;
     }
+
+    /// Puts `visual_row` at the top of the viewport, clamped like every other scroll path.
+    pub fn jump_convo_to_row(&mut self, visual_row: usize) {
+        self.set_convo_scroll_start(visual_row);
+    }
+
+    /// Highest-priority marker painted on `(col, row)` of the conversation scroll column.
+    ///
+    /// The hit test runs against the geometry of the last drawn frame, exactly like the thumb
+    /// drag does, so a click always lands on the cell the reader is pointing at.
+    pub fn convo_marker_index_at(&self, col: u16, row: u16) -> Option<usize> {
+        let geometry = self.convo_scrollbar?;
+        if !geometry.contains(col, row) {
+            return None;
+        }
+        self.convo_markers
+            .iter()
+            .enumerate()
+            .filter(|(_, marker)| marker.track_row == row)
+            .max_by_key(|(_, marker)| (marker.kind.priority(), marker.visual_row))
+            .map(|(idx, _)| idx)
+    }
+
+    /// Tracks the marker under the pointer, reporting whether the hover changed.
+    ///
+    /// A drag owns the pointer, so the card is suppressed while one is in flight; returning
+    /// `false` for an unchanged target keeps the caller from treating every motion as news.
+    pub fn update_convo_marker_hover(&mut self, col: u16, row: u16) -> bool {
+        let next = if self.convo_scrollbar_drag.is_some() {
+            None
+        } else {
+            self.convo_marker_index_at(col, row)
+        };
+        if self.hovered_convo_marker == next {
+            return false;
+        }
+        self.hovered_convo_marker = next;
+        true
+    }
 }

@@ -21,6 +21,11 @@ impl AppState {
         self.focus = FocusPane::Timeline;
         self.pending_rollback = None;
         self.selected_timeline_idx = flat_idx;
+        // Selecting a step is also a location gesture: the log follows the tree to the same
+        // step, so the reader can press `r` or `b` against what is now on screen.
+        if let Some(row) = self.timeline_node_convo_row(flat_idx) {
+            self.jump_convo_to_row(row);
+        }
         let mut cursor = 0usize;
         for ep in &mut self.epochs {
             for node in &mut ep.children {
@@ -31,6 +36,16 @@ impl AppState {
                 cursor += 1;
             }
         }
+    }
+
+    /// Visual row of the conversation entry a timeline node points at, when the two are linked.
+    fn timeline_node_convo_row(&self, flat_idx: usize) -> Option<usize> {
+        let entry_idx = {
+            let nodes = self.flat_timeline_nodes();
+            let (_, node) = nodes.get(flat_idx)?;
+            node.entry_idx?
+        };
+        self.convo_entry_rows.get(entry_idx).copied()
     }
 
     pub fn toggle_selected_timeline_node_expanded(&mut self) {
@@ -207,6 +222,9 @@ impl AppState {
                         detail: ch["detail"].as_str().unwrap_or("").to_owned(),
                         branches,
                         expanded: false,
+                        // Hydrated nodes come from the journal with no live conversation to
+                        // point at, so selecting one only selects it.
+                        entry_idx: None,
                     });
                 }
             }
@@ -247,6 +265,7 @@ impl AppState {
         workspace_changed: bool,
         event_seq: usize,
         duration_ms: u64,
+        entry_idx: usize,
     ) {
         if let Some(seq) = checkpoint_seq {
             if self.has_timeline_seq(seq) {
@@ -269,6 +288,7 @@ impl AppState {
                     detail: format!("Modified {target} (#{seq_tag}, {duration_ms}ms)"),
                     branches: Vec::new(),
                     expanded: false,
+                    entry_idx: Some(entry_idx),
                 });
             }
             "exec" if checkpoint_seq.is_some() => {
@@ -284,6 +304,7 @@ impl AppState {
                         ),
                         branches: Vec::new(),
                         expanded: false,
+                        entry_idx: Some(entry_idx),
                     });
                 } else if raw_status == "ok" {
                     let base = format!("› {short_cmd}");
@@ -323,6 +344,7 @@ impl AppState {
                             detail: format!("exec `{target}` ok ({duration_ms}ms, #{seq_tag})"),
                             branches: Vec::new(),
                             expanded: false,
+                            entry_idx: Some(entry_idx),
                         });
                     }
                 } else {
@@ -334,6 +356,7 @@ impl AppState {
                         detail: format!("exec `{target}` failed ({duration_ms}ms, #{seq_tag})"),
                         branches: Vec::new(),
                         expanded: false,
+                        entry_idx: Some(entry_idx),
                     });
                 }
             }
@@ -354,6 +377,7 @@ impl AppState {
                     ),
                     branches: Vec::new(),
                     expanded: false,
+                    entry_idx: Some(entry_idx),
                 });
             }
             "rollback" if raw_status == "ok" => {
@@ -365,6 +389,7 @@ impl AppState {
                     detail: format!("workspace rollback ({duration_ms}ms, #{seq_tag})"),
                     branches: Vec::new(),
                     expanded: false,
+                    entry_idx: Some(entry_idx),
                 });
             }
             _ => {}

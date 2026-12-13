@@ -12,7 +12,7 @@ use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event,
 };
-use crossterm::event::KeyEventKind;
+use crossterm::event::{KeyEventKind, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -161,6 +161,19 @@ fn parse_cli() -> Result<CliOpts, String> {
     })
 }
 
+/// Console mouse modes the Windows path switches on itself, instead of going through
+/// crossterm's `EnableMouseCapture`.
+///
+/// 1000 reports presses, 1002 reports drags, and 1003 reports motion with no button held: the
+/// conversation scroll column raises its hover card from those reports, so leaving 1003 out
+/// makes hovering silently dead. 1006 selects the SGR encoding the VT parser reads, and 2004
+/// turns on bracketed paste. The two strings are kept side by side because a mode that is
+/// switched on but never off keeps the terminal reporting mouse motion after the TUI exits.
+#[cfg(windows)]
+const CONSOLE_MODES_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?2004h";
+#[cfg(windows)]
+const CONSOLE_MODES_OFF: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l";
+
 fn restore_terminal() {
     #[cfg(windows)]
     vt_input::restore_windows_vt_input();
@@ -168,7 +181,7 @@ fn restore_terminal() {
     let mut stdout = io::stdout();
     #[cfg(windows)]
     {
-        let _ = write!(stdout, "\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?2004l");
+        let _ = write!(stdout, "{CONSOLE_MODES_OFF}");
         let _ = stdout.flush();
         let _ = execute!(stdout, LeaveAlternateScreen);
     }
@@ -199,7 +212,7 @@ fn run() -> Result<(), String> {
     #[cfg(windows)]
     {
         execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
-        write!(stdout, "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h").map_err(|e| e.to_string())?;
+        write!(stdout, "{CONSOLE_MODES_ON}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
         vt_input::enable_windows_vt_input()?;
     }
@@ -279,6 +292,9 @@ fn run() -> Result<(), String> {
 
     let mut last_title = String::new();
     let mut should_quit = false;
+    // Pointer motion arrives far faster than the log is worth rebuilding: a frame is only
+    // redrawn when the hover card under the pointer actually changed, or for any other event.
+    let mut needs_draw = true;
     while !should_quit {
         let title = window_title_for_state(&state);
         if title != last_title {
@@ -287,9 +303,12 @@ fn run() -> Result<(), String> {
             let _ = out.flush();
             last_title = title;
         }
-        terminal
-            .draw(|f| ui::draw(f, &mut state))
-            .map_err(|e| e.to_string())?;
+        if needs_draw {
+            terminal
+                .draw(|f| ui::draw(f, &mut state))
+                .map_err(|e| e.to_string())?;
+        }
+        needs_draw = true;
 
         let Ok(ev) = rx.recv() else { break };
         match ev {
@@ -304,7 +323,12 @@ fn run() -> Result<(), String> {
                 state.focus = FocusPane::Input;
                 state.insert_str(&text);
             }
-            AppEvent::Mouse(m) => handle_mouse(&mut state, &mut backend, m),
+            AppEvent::Mouse(m) => {
+                let hovered = state.hovered_convo_marker;
+                handle_mouse(&mut state, &mut backend, m);
+                needs_draw =
+                    m.kind != MouseEventKind::Moved || state.hovered_convo_marker != hovered;
+            }
             AppEvent::Key(key) => {
                 if key.kind != KeyEventKind::Press {
                     continue;
@@ -348,6 +372,28 @@ fn window_title_for_state(state: &AppState) -> String {
 mod tests {
     use super::window_title_for_state;
     use crate::state::{ActivityMode, AppState, RunOutcome};
+
+    #[cfg(windows)]
+    #[test]
+    fn console_mouse_modes_are_paired_and_include_hover_motion() {
+        // Every mode switched on has to be switched back off, or the terminal keeps reporting
+        // mouse motion after the TUI exits.
+        fn modes(seq: &str) -> Vec<String> {
+            seq.split("\x1b[?")
+                .skip(1)
+                .filter_map(|part| part.strip_suffix('h').or_else(|| part.strip_suffix('l')))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        assert_eq!(modes(super::CONSOLE_MODES_ON), modes(super::CONSOLE_MODES_OFF));
+        assert!(
+            modes(super::CONSOLE_MODES_ON)
+                .iter()
+                .any(|mode| mode == "1003"),
+            "hover motion needs DECSET 1003, which 1002 alone does not report"
+        );
+    }
 
     fn titled(outcome: Option<RunOutcome>, activity: ActivityMode) -> String {
         let mut state = AppState::new();

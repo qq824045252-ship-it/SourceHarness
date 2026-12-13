@@ -240,13 +240,14 @@ fn parse_sgr_mouse(params: &str, is_release: bool) -> Option<MouseEvent> {
             _ => return None,
         }
     } else if cb & 32 != 0 {
-        let btn = match button_bits {
-            0 => MouseButton::Left,
-            1 => MouseButton::Middle,
-            2 => MouseButton::Right,
-            _ => return None,
-        };
-        MouseEventKind::Drag(btn)
+        // Button field 3 with the motion bit set means "moved with no button held", which is the
+        // pure hover the conversation scroll column raises its card for.
+        match button_bits {
+            0 => MouseEventKind::Drag(MouseButton::Left),
+            1 => MouseEventKind::Drag(MouseButton::Middle),
+            2 => MouseEventKind::Drag(MouseButton::Right),
+            _ => MouseEventKind::Moved,
+        }
     } else {
         let btn = match button_bits {
             0 => MouseButton::Left,
@@ -483,6 +484,20 @@ mod tests {
         assert!(matches!(
             out[3],
             AppEvent::Mouse(MouseEvent { kind: MouseEventKind::ScrollUp, column: 9, row: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn parses_hover_motion_without_a_button_as_moved() {
+        let mut parser = VtParser::new();
+        let mut out = Vec::new();
+        // 35 is the motion bit (32) plus button field 3: the terminal's "pointer moved with no
+        // button held", which is what the conversation scroll column hovers on.
+        parser.push_str("\x1b[<35;20;7M", &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            out[0],
+            AppEvent::Mouse(MouseEvent { kind: MouseEventKind::Moved, column: 19, row: 6, .. })
         ));
     }
 }

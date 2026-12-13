@@ -531,7 +531,33 @@ fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent)
         return false;
     }
     match m.kind {
+        MouseEventKind::Moved => {
+            // Hover only changes state; the next frame draws the card.
+            state.update_convo_marker_hover(m.column, m.row);
+            false
+        }
         MouseEventKind::Down(MouseButton::Left) => {
+            // A dot on the column is a jump target: it scrolls to that step and selects the
+            // timeline node for it. Only the thumb itself starts a drag.
+            if let Some(idx) = state.convo_marker_index_at(m.column, m.row) {
+                let on_thumb = state
+                    .convo_scrollbar
+                    .is_some_and(|geometry| geometry.holds_thumb(m.row));
+                if !on_thumb {
+                    let (row, flat_idx) = {
+                        let marker = &state.convo_markers[idx];
+                        (marker.visual_row, marker.timeline_flat_idx)
+                    };
+                    state.selection = None;
+                    state.focus = FocusPane::Input;
+                    state.pending_rollback = None;
+                    state.jump_convo_to_row(row);
+                    if let Some(flat_idx) = flat_idx {
+                        state.selected_timeline_idx = flat_idx;
+                    }
+                    return true;
+                }
+            }
             if state.begin_convo_scrollbar_drag(m.column, m.row) {
                 state.focus = FocusPane::Input;
                 state.pending_rollback = None;
@@ -786,7 +812,7 @@ fn handle_session_modal_key(
 mod tests {
     use super::*;
     use crate::scrollbar::ScrollbarGeometry;
-    use crate::state::PaneRect;
+    use crate::state::{PaneRect, ScrollMarker, ScrollMarkerKind};
     use crossterm::event::MouseEvent;
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
@@ -795,6 +821,18 @@ mod tests {
             column,
             row,
             modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn step_marker(track_row: u16, kind: ScrollMarkerKind, visual_row: usize) -> ScrollMarker {
+        ScrollMarker {
+            visual_row,
+            track_row,
+            kind,
+            title: "T1·S1 · edit src/lib.rs".to_owned(),
+            summary: "1 edit · 4ms".to_owned(),
+            entry_idx: Some(0),
+            timeline_flat_idx: None,
         }
     }
 
@@ -957,5 +995,56 @@ mod tests {
         let release = mouse(MouseEventKind::Up(MouseButton::Left), column.x, column.y + 1);
         assert!(handle_scrollbar_mouse(&mut state, release));
         assert!(state.timeline_scrollbar_drag.is_none());
+    }
+
+    #[test]
+    fn collapsed_steps_keep_the_worst_outcome_on_one_track_cell() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+        state.convo_markers = vec![
+            step_marker(column.y + 5, ScrollMarkerKind::Pass, 10),
+            step_marker(column.y + 5, ScrollMarkerKind::Edit, 20),
+            step_marker(column.y + 5, ScrollMarkerKind::Fail, 30),
+        ];
+
+        // Three steps on one cell: the failure has to be the one the reader sees and picks.
+        let idx = state
+            .convo_marker_index_at(column.x, column.y + 5)
+            .expect("collision row must be hit");
+        assert_eq!(state.convo_markers[idx].kind, ScrollMarkerKind::Fail);
+        assert!(state.convo_marker_index_at(column.x - 1, column.y + 5).is_none());
+    }
+
+    #[test]
+    fn hovering_a_dot_raises_its_card_and_leaving_drops_it() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+        state.convo_markers = vec![step_marker(column.y + 4, ScrollMarkerKind::Edit, 12)];
+
+        handle_scrollbar_mouse(&mut state, mouse(MouseEventKind::Moved, column.x, column.y + 4));
+        assert_eq!(state.hovered_convo_marker, Some(0));
+
+        // Sliding off the column, and sliding onto bare track with no step, both clear the card.
+        handle_scrollbar_mouse(&mut state, mouse(MouseEventKind::Moved, column.x, column.y + 6));
+        assert_eq!(state.hovered_convo_marker, None);
+        handle_scrollbar_mouse(&mut state, mouse(MouseEventKind::Moved, column.x - 2, column.y + 4));
+        assert_eq!(state.hovered_convo_marker, None);
+    }
+
+    #[test]
+    fn clicking_a_dot_scrolls_the_log_to_that_exact_step() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+        let mut marker = step_marker(column.y + 7, ScrollMarkerKind::Pass, 33);
+        marker.timeline_flat_idx = Some(4);
+        state.convo_markers = vec![marker];
+
+        // A bare-track press on this row used to jump proportionally (row 7 lands on 25).
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), column.x, column.y + 7);
+        assert!(handle_scrollbar_mouse(&mut state, click));
+        assert_eq!(state.convo_scroll_start, 33);
+        assert_eq!(state.selected_timeline_idx, 4);
+        // Selecting a step is not a drag: the thumb stays where it is.
+        assert!(state.convo_scrollbar_drag.is_none());
     }
 }

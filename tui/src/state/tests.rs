@@ -329,3 +329,44 @@ fn timeline_scrollbar_drag_maps_rows_and_takes_over_selection_follow() {
     state.move_timeline_scrollbar_to(track.y);
     assert_eq!(state.timeline_scroll_from_bottom, 0);
 }
+
+#[test]
+fn selecting_a_timeline_node_scrolls_the_log_to_its_step() {
+    fn linked_node(entry_idx: Option<usize>) -> TimelineChildNode {
+        TimelineChildNode {
+            kind: TimelineNodeKind::Edit,
+            label: "✎ src/lib.rs".to_owned(),
+            seq: Some(9),
+            target_seq: None,
+            detail: "Modified src/lib.rs".to_owned(),
+            branches: Vec::new(),
+            expanded: false,
+            entry_idx,
+        }
+    }
+
+    let mut state = AppState::new();
+    state.convo_max_scroll = 100;
+    state.convo_entry_rows = vec![0, 40, 55];
+    state.epochs = vec![TimelineEpoch {
+        epoch: 0,
+        icon: "◉",
+        turns: 1,
+        steps: 1,
+        ledger_tag: None,
+        active: true,
+        children: vec![linked_node(Some(2))],
+        collapsed: false,
+    }];
+
+    // The node's entry starts at row 55, so the log lands on that step instead of the tail.
+    state.click_timeline_node(0);
+    assert_eq!(state.selected_timeline_idx, 0);
+    assert_eq!(state.convo_scroll_start, 55);
+
+    // Hydrated nodes carry no conversation row: selecting one must leave the log alone.
+    state.epochs[0].children[0] = linked_node(None);
+    state.convo_scroll_start = 0;
+    state.click_timeline_node(0);
+    assert_eq!(state.convo_scroll_start, 0);
+}
