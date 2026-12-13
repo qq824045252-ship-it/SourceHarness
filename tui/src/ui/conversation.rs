@@ -17,6 +17,8 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(3), Constraint::Length(1)])
         .split(area);
+    // The last column is reserved for the scroll column, so wrapping uses width - 1.
+    let band_w = chunks[0].width.saturating_sub(1) as usize;
 
     let mut tagged: Vec<(Line<'static>, Option<HitTarget>)> = Vec::new();
     // Indices into `tagged` that start an own-prompt band; mapped to wrapped rows below.
@@ -220,7 +222,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
             }
             ConversationEntry::Assistant { text, streaming } => {
                 tagged.push((Line::raw(""), None));
-                for line in render_markdown_lines(text, *streaming) {
+                for line in render_markdown_lines(text, *streaming, band_w.max(1)) {
                     tagged.push((line, None));
                 }
             }
@@ -249,8 +251,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     }
 
     let visible_height = chunks[0].height as usize;
-    // The last column is reserved for the scroll column, so wrapping uses width - 1.
-    let band_w = chunks[0].width.saturating_sub(1) as usize;
     // Wrap line by line so a pre-wrap index can be mapped to its absolute wrapped row: this is
     // what lets a multi-line prompt keep exactly one jump target.
     let mut visual_tagged: Vec<(Line<'static>, Option<HitTarget>)> = Vec::with_capacity(tagged.len());
