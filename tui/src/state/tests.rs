@@ -41,7 +41,7 @@ fn groups_consecutive_tools_and_updates_timeline() {
     assert_eq!(tools.len(), 2);
     assert!(!expanded);
     let (breakdown, total_ms, has_fail, all_pass) = summarize_tool_group(tools);
-    assert_eq!(breakdown, "1 read · 1 valid PASS");
+    assert_eq!(breakdown, "1 read · valid PASS");
     assert_eq!(total_ms, 132);
     assert!(!has_fail);
     assert!(all_pass);
@@ -439,4 +439,41 @@ fn at_completion_replaces_the_token_and_keeps_the_surrounding_text() {
     assert_eq!(state.input, "check @tui/src/events.rs please");
     assert_eq!(state.cursor_byte, "check @tui/src/events.rs".len());
     assert!(state.completion.is_none());
+}
+
+#[test]
+fn collapsed_group_names_the_edited_files_and_the_last_validation() {
+    fn card(tool: &str, target: &str, status: &str) -> ToolCardItem {
+        ToolCardItem {
+            turn_step: "T1·S1".to_owned(),
+            tool: tool.to_owned(),
+            target: target.to_owned(),
+            summary: String::new(),
+            status: status.to_owned(),
+            duration_ms: 5,
+            result_ref: None,
+            detail_lines: None,
+            expanded: false,
+        }
+    }
+
+    let tools = vec![
+        card("read", "src/kernel.rs", "pass"),
+        card("edit", "tui/src/text.rs", "pass"),
+        card("write", "tui/src/format.rs", "pass"),
+        card("exec", "cargo test", "pass"),
+        card("valid", "unit", "pass"),
+    ];
+    let (breakdown, _, has_fail, all_pass) = summarize_tool_group(&tools);
+    // What it touched and how it ended, rather than a tally of tool names.
+    assert_eq!(breakdown, "edited text.rs, format.rs · 1 exec · valid PASS");
+    assert!(!has_fail);
+    assert!(all_pass);
+
+    // A failure in the group still has to surface as the verification outcome.
+    let failed = vec![card("edit", "a.rs", "pass"), card("valid", "unit", "fail")];
+    let (breakdown, _, has_fail, all_pass) = summarize_tool_group(&failed);
+    assert_eq!(breakdown, "edited a.rs · valid FAIL");
+    assert!(has_fail);
+    assert!(!all_pass);
 }

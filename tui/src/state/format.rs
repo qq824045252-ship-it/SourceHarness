@@ -7,6 +7,10 @@ pub fn summarize_tool_group(tools: &[ToolCardItem]) -> (String, u64, bool, bool)
     let mut total_ms = 0u64;
     let mut has_fail = false;
     let mut pass_count = 0usize;
+    // What the group actually did, in the order it did it: the collapsed row is the only thing a
+    // reader sees, so file names and the last verification beat a bare tally of tool names.
+    let mut edited: Vec<String> = Vec::new();
+    let mut last_valid: Option<&str> = None;
     for t in tools {
         *counts.entry(t.tool.as_str()).or_insert(0) += 1;
         total_ms = total_ms.saturating_add(t.duration_ms);
@@ -15,24 +19,52 @@ pub fn summarize_tool_group(tools: &[ToolCardItem]) -> (String, u64, bool, bool)
         } else if t.status == "pass" {
             pass_count += 1;
         }
+        if matches!(t.tool.as_str(), "edit" | "write") {
+            if let Some(name) = file_basename(&t.target) {
+                if !edited.contains(&name) {
+                    edited.push(name);
+                }
+            }
+        }
+        if t.tool == "valid" {
+            last_valid = Some(t.status.as_str());
+        }
     }
     let mut parts = Vec::new();
-    for key in ["read", "edit", "write", "exec", "valid", "rb"] {
-        if let Some(&n) = counts.get(key) {
-            if key == "valid" {
-                if has_fail {
-                    parts.push(format!("{n} valid FAIL"));
-                } else if pass_count > 0 {
-                    parts.push(format!("{n} valid PASS"));
-                } else {
-                    parts.push(format!("{n} valid"));
-                }
-            } else {
+    if !edited.is_empty() {
+        let shown: Vec<String> = edited.iter().take(3).cloned().collect();
+        let mut label = format!("edited {}", shown.join(", "));
+        if edited.len() > shown.len() {
+            label.push_str(&format!(" +{}", edited.len() - shown.len()));
+        }
+        parts.push(label);
+    } else if let Some(&reads) = counts.get("read") {
+        parts.push(format!("{reads} read"));
+    }
+    if let Some(&execs) = counts.get("exec") {
+        parts.push(format!("{execs} exec"));
+    }
+    if let Some(status) = last_valid {
+        parts.push(format!(
+            "valid {}",
+            if status == "fail" { "FAIL" } else { "PASS" }
+        ));
+    }
+    if parts.is_empty() {
+        // A group of only rollbacks (or anything unrecognised) still needs a label.
+        for key in ["read", "edit", "write", "exec", "valid", "rb"] {
+            if let Some(&n) = counts.get(key) {
                 parts.push(format!("{n} {key}"));
             }
         }
     }
     (parts.join(" · "), total_ms, has_fail, !has_fail && pass_count > 0)
+}
+
+/// Last path segment of a tool target, so a long path does not crowd the collapsed row out.
+fn file_basename(target: &str) -> Option<String> {
+    let name = target.rsplit(['/', '\\']).next().unwrap_or(target).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 pub fn format_compact_tokens(n: u64) -> String {
@@ -156,4 +188,3 @@ pub(super) fn summarize_tool_call(
     }
     ("ok".to_owned(), format!("{}B", response_bytes))
 }
-
