@@ -1,7 +1,7 @@
 use crate::scrollbar::ScrollbarGeometry;
 use crate::state::{summarize_tool_group, ActivityMode, AppState, ConversationEntry, HitTarget, PaneRect, RunOutcome, ScrollMarker, ScrollMarkerKind};
-use super::{BG_MAIN, BG_TOP, BG_USER, FG_USER, BORDER_SUBTLE, FG_PRIMARY, FG_MUTED, FG_DIM, FG_FAINT, EMERALD, SKY, AMBER, ROSE, to_pane_rect};
-use super::text::{clip_chars, fit_display_width, render_markdown_lines, line_plain_text, apply_selection_highlight, wrap_lines_exact};
+use super::{BG_MAIN, BG_TOP, BG_USER, FG_USER, BORDER_SUBTLE, FG_PRIMARY, FG_MUTED, FG_DIM, FG_FAINT, CYAN, EMERALD, SKY, AMBER, ROSE, to_pane_rect};
+use super::text::{clip_chars, fit_display_width, render_markdown_lines, line_plain_text, apply_selection_highlight, wrap_lines_exact, DIFF_ADD_BG, DIFF_DEL_BG};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -217,17 +217,23 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                         if t.expanded {
                             if let Some(details) = &t.detail_lines {
                                 for dl in details {
-                                    let dl_color = if dl.starts_with('+') || dl.starts_with('✓') {
-                                        EMERALD
-                                    } else if dl.starts_with('-') || dl.starts_with('✗') {
-                                        ROSE
+                                    let dl_style = if dl.starts_with("@@") {
+                                        Style::default().fg(CYAN)
+                                    } else if dl.starts_with('+') {
+                                        Style::default().fg(EMERALD).bg(DIFF_ADD_BG)
+                                    } else if dl.starts_with('-') {
+                                        Style::default().fg(ROSE).bg(DIFF_DEL_BG)
+                                    } else if dl.starts_with('✓') {
+                                        Style::default().fg(EMERALD)
+                                    } else if dl.starts_with('✗') {
+                                        Style::default().fg(ROSE)
                                     } else {
-                                        FG_MUTED
+                                        Style::default().fg(FG_MUTED)
                                     };
                                     tagged.push((
                                         Line::from(vec![
                                             Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
-                                            Span::styled(dl.clone(), Style::default().fg(dl_color)),
+                                            Span::styled(dl.clone(), dl_style),
                                         ]),
                                         None,
                                     ));

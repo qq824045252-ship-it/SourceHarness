@@ -174,6 +174,12 @@ const CONSOLE_MODES_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b
 #[cfg(windows)]
 const CONSOLE_MODES_OFF: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l";
 
+/// DEC private mode 2026 (synchronized output). The terminal holds the frame back until the
+/// closing sequence, so a long log or a streaming append is drawn in one piece instead of
+/// tearing; terminals that do not know the mode ignore both writes.
+const SYNC_FRAME_ON: &str = "\x1b[?2026h";
+const SYNC_FRAME_OFF: &str = "\x1b[?2026l";
+
 fn restore_terminal() {
     #[cfg(windows)]
     vt_input::restore_windows_vt_input();
@@ -304,9 +310,15 @@ fn run() -> Result<(), String> {
             last_title = title;
         }
         if needs_draw {
+            let mut out = io::stdout();
+            let _ = write!(out, "{SYNC_FRAME_ON}");
+            let _ = out.flush();
             terminal
                 .draw(|f| ui::draw(f, &mut state))
                 .map_err(|e| e.to_string())?;
+            let mut out = io::stdout();
+            let _ = write!(out, "{SYNC_FRAME_OFF}");
+            let _ = out.flush();
         }
         needs_draw = true;
 
@@ -393,6 +405,12 @@ mod tests {
                 .any(|mode| mode == "1003"),
             "hover motion needs DECSET 1003, which 1002 alone does not report"
         );
+    }
+
+    #[test]
+    fn synchronized_output_modes_open_and_close_the_frame() {
+        assert!(super::SYNC_FRAME_ON.ends_with("2026h"), "a frame opens with 2026h");
+        assert!(super::SYNC_FRAME_OFF.ends_with("2026l"), "a frame closes with 2026l");
     }
 
     fn titled(outcome: Option<RunOutcome>, activity: ActivityMode) -> String {

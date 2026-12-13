@@ -886,3 +886,34 @@ fn the_scroll_column_marks_the_steps_the_log_holds() {
         "no dot painted on the column"
     );
 }
+
+#[test]
+fn the_help_overlay_lists_the_hidden_keys_and_every_command() {
+    let mut state = sample_state();
+    state.help_open = true;
+    let screen = render_at(110, 32, &mut state);
+    assert!(screen.contains("Ctrl+Y"), "the overlay lists the copy key");
+    assert!(screen.contains(":switch"), "the overlay lists every command");
+    assert!(screen.contains("manual handoff"), "the timeline keys are listed too");
+
+    state.help_open = false;
+    let plain = render_at(110, 32, &mut state);
+    // The chrome already mentions some keys, so the check uses a phrase only the overlay has.
+    assert!(!plain.contains("this cheat sheet"), "the cheat sheet is gone once closed");
+}
+
+#[test]
+fn the_command_popup_shows_above_the_input_box() {
+    let mut state = sample_state();
+    state.input = ":sw".to_owned();
+    state.cursor_byte = 3;
+    state.sync_completion();
+    // The first frame records the input box the popup anchors to.
+    let _ = render_at(110, 32, &mut state);
+    let screen = render_at(110, 32, &mut state);
+    assert!(screen.contains(":switch"), "the matching command must be listed");
+    assert!(
+        screen.contains("switch to another session"),
+        "each row carries its one-line explanation"
+    );
+}

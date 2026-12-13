@@ -370,3 +370,50 @@ fn selecting_a_timeline_node_scrolls_the_log_to_its_step() {
     state.click_timeline_node(0);
     assert_eq!(state.convo_scroll_start, 0);
 }
+
+#[test]
+fn colon_completion_filters_and_accepts_a_command() {
+    let mut state = AppState::new();
+    state.input = ":".to_owned();
+    state.cursor_byte = 1;
+    state.sync_completion();
+    assert_eq!(
+        state
+            .completion
+            .as_ref()
+            .expect("a bare colon lists every command")
+            .items
+            .len(),
+        COMMAND_TABLE.len()
+    );
+
+    state.input = ":sw".to_owned();
+    state.cursor_byte = 3;
+    state.sync_completion();
+    let completion = state.completion.as_ref().expect(":sw must match :switch");
+    assert_eq!(completion.items.len(), 1);
+    assert_eq!(completion.items[0].insert, ":switch");
+
+    assert!(state.accept_completion(), "an argument-taking command waits");
+    assert_eq!(state.input, ":switch ");
+    assert_eq!(state.cursor_byte, state.input.len());
+    assert!(state.completion.is_none(), "accepting closes the popup");
+}
+
+#[test]
+fn completion_closes_for_arguments_plain_text_and_finished_commands() {
+    let mut state = AppState::new();
+    for text in [":switch main", "hello", ":resume"] {
+        state.input = text.to_owned();
+        state.cursor_byte = text.len();
+        state.sync_completion();
+        assert!(state.completion.is_none(), "{text} must not offer commands");
+    }
+
+    // A command that takes no argument is inserted without the trailing space.
+    state.input = ":sto".to_owned();
+    state.cursor_byte = 4;
+    state.sync_completion();
+    assert!(!state.accept_completion(), ":stop needs no argument");
+    assert_eq!(state.input, ":stop");
+}

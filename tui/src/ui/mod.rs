@@ -7,14 +7,14 @@ mod text;
 mod tests;
 
 use crate::state::{
-    format_compact_tokens, ActivityMode, AppState, FocusPane, PaneRect, RunOutcome, ScrollMarker,
-    ScrollMarkerKind,
+    format_compact_tokens, ActivityMode, AppState, Completion, FocusPane, PaneRect, RunOutcome,
+    ScrollMarker, ScrollMarkerKind, COMMAND_TABLE,
 };
 use crate::scrollbar::ScrollbarGeometry;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 const BG_MAIN: Color = Color::Rgb(11, 14, 20);
@@ -157,6 +157,133 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     if state.focus == FocusPane::Sessions {
         sessions::render_sessions_modal(frame, area, state);
     }
+    render_overlays(frame, state);
+}
+
+/// Draws the `?` cheat sheet and the `:` completion popup on top of the panes.
+fn render_overlays(frame: &mut Frame, state: &AppState) {
+    if let Some(completion) = &state.completion {
+        render_completion_popup(frame, completion, state.input_area);
+    }
+    if state.help_open {
+        render_help_overlay(frame);
+    }
+}
+
+fn help_row(key: &str, detail: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("  {key:<16}"), Style::default().fg(CYAN)),
+        Span::styled(detail.to_owned(), Style::default().fg(FG_MUTED)),
+    ])
+}
+
+/// The cheat sheet lists the keys that never appear in the chrome, next to every `:` command.
+fn render_help_overlay(frame: &mut Frame) {
+    const GLOBAL: [(&str, &str); 5] = [
+        ("Ctrl+S", "session picker"),
+        ("Ctrl+T / Ctrl+B", "timeline tree"),
+        ("Ctrl+↑ / Ctrl+↓", "jump between prompts"),
+        ("Ctrl+Y", "copy the last answer"),
+        ("? / F1", "this cheat sheet"),
+    ];
+    const TIMELINE: [(&str, &str); 4] = [
+        ("r", "preview, then confirm rollback"),
+        ("b", "snapshot branch and fork"),
+        ("B", "fork the conversation only"),
+        ("h", "manual handoff"),
+    ];
+
+    let mut left: Vec<Line<'static>> =
+        GLOBAL.iter().map(|(key, detail)| help_row(key, detail)).collect();
+    left.push(Line::raw(""));
+    left.extend(TIMELINE.iter().map(|(key, detail)| help_row(key, detail)));
+    let right: Vec<Line<'static>> = COMMAND_TABLE
+        .iter()
+        .map(|(name, detail, needs_arg)| {
+            let key = if *needs_arg {
+                format!("{name} …")
+            } else {
+                (*name).to_owned()
+            };
+            help_row(&key, detail)
+        })
+        .collect();
+
+    let area = frame.area();
+    let height = (left.len().max(right.len()) as u16)
+        .saturating_add(2)
+        .min(area.height);
+    let width = 74u16.min(area.width).max(24);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" keys ")
+            .border_style(Style::default().fg(BORDER_SUBTLE))
+            .style(Style::default().bg(BG_TOP)),
+        rect,
+    );
+    let inner = Block::default().borders(Borders::ALL).inner(rect);
+    let halves = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(inner);
+    frame.render_widget(Paragraph::new(left), halves[0]);
+    frame.render_widget(Paragraph::new(right), halves[1]);
+}
+
+/// The command list sits directly above the input box, so the eye never leaves what it types.
+fn render_completion_popup(frame: &mut Frame, completion: &Completion, input: PaneRect) {
+    if completion.items.is_empty() || input.width < 8 {
+        return;
+    }
+    let widest = completion
+        .items
+        .iter()
+        .map(|item| Span::raw(item.insert.as_str()).width() + Span::raw(item.detail).width() + 6)
+        .max()
+        .unwrap_or(24) as u16;
+    let width = widest.min(frame.area().width.saturating_sub(2)).max(24);
+    let visible = completion.items.len().min(8);
+    let height = visible as u16 + 2;
+    let y = input.y.saturating_sub(height).max(frame.area().y);
+    let rect = Rect::new(input.x.saturating_add(1), y, width, height);
+    frame.render_widget(Clear, rect);
+
+    let first = completion.selected.saturating_sub(visible - 1);
+    let rows: Vec<Line<'static>> = completion
+        .items
+        .iter()
+        .skip(first)
+        .take(visible)
+        .enumerate()
+        .map(|(offset, item)| {
+            let selected = first + offset == completion.selected;
+            let name_style = if selected {
+                Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_MUTED)
+            };
+            Line::from(vec![
+                Span::styled(if selected { "▸ " } else { "  " }, Style::default().fg(EMERALD)),
+                Span::styled(item.insert.clone(), name_style),
+                Span::styled(format!("  {}", item.detail), Style::default().fg(FG_DIM)),
+            ])
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(rows).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(completion.title())
+                .border_style(Style::default().fg(BORDER_SUBTLE))
+                .style(Style::default().bg(BG_TOP)),
+        ),
+        rect,
+    );
 }
 
 fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {

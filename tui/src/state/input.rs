@@ -1,4 +1,4 @@
-use super::AppState;
+use super::{AppState, Completion, CompletionItem, CompletionKind, COMMAND_TABLE};
 
 impl AppState {
     pub fn scroll_input(&mut self, delta_down: isize) {
@@ -73,6 +73,82 @@ impl AppState {
         self.input_scroll = 0;
         self.input_max_scroll = 0;
         self.input_follow_tail = true;
+    }
+
+    /// Recomputes the `:` completion popup from the input line.
+    ///
+    /// Only the command word of a single-line input counts: once a space starts the arguments,
+    /// or the word is already a complete command, the list closes instead of narrowing to
+    /// nothing. Called after every input edit so the popup can never lag the text.
+    pub fn sync_completion(&mut self) {
+        let cursor = self.cursor_byte.min(self.input.len());
+        let head = &self.input[..cursor];
+        let command_word = head.starts_with(':')
+            && !head.contains(char::is_whitespace)
+            && !COMMAND_TABLE.iter().any(|(name, _, _)| *name == head);
+        let items: Vec<CompletionItem> = if command_word {
+            let prefix = head.to_ascii_lowercase();
+            COMMAND_TABLE
+                .iter()
+                .filter(|(name, _, _)| name.starts_with(&prefix))
+                .map(|(name, detail, needs_arg)| CompletionItem {
+                    insert: (*name).to_owned(),
+                    detail,
+                    needs_arg: *needs_arg,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if items.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let selected = self
+            .completion
+            .as_ref()
+            .map_or(0, |completion| completion.selected)
+            .min(items.len() - 1);
+        self.completion = Some(Completion {
+            kind: CompletionKind::Command,
+            items,
+            selected,
+            span: (0, cursor),
+        });
+    }
+
+    /// Moves the popup selection, clamped to the list.
+    pub fn move_completion(&mut self, delta: isize) {
+        let Some(completion) = self.completion.as_mut() else {
+            return;
+        };
+        let last = completion.items.len().saturating_sub(1) as isize;
+        completion.selected = (completion.selected as isize + delta).clamp(0, last) as usize;
+    }
+
+    /// Accepts the selected row into the input, closing the popup.
+    ///
+    /// Returns whether the command still wants an argument: the caller runs a no-argument
+    /// command straight away and leaves the cursor waiting for the rest otherwise.
+    pub fn accept_completion(&mut self) -> bool {
+        let Some(completion) = self.completion.take() else {
+            return true;
+        };
+        let Some(item) = completion.items.get(completion.selected).cloned() else {
+            return true;
+        };
+        let (start, end) = completion.span;
+        let start = start.min(self.input.len());
+        let end = end.min(self.input.len()).max(start);
+        let mut text = item.insert;
+        if item.needs_arg {
+            text.push(' ');
+        }
+        self.input.replace_range(start..end, &text);
+        self.cursor_byte = start + text.len();
+        self.input_sel_anchor = None;
+        self.input_follow_tail = true;
+        item.needs_arg
     }
 
     pub fn delete_prev_word(&mut self) {

@@ -34,9 +34,58 @@ pub(crate) fn handle_key(
         return KeyOutcome::Continue;
     }
 
+    if key.code == KeyCode::F(1) {
+        state.help_open = !state.help_open;
+        return KeyOutcome::Continue;
+    }
+    if state.help_open {
+        // The cheat sheet owns the keyboard while it is up: Esc or `?` closes it, everything
+        // else is swallowed so a stray keystroke cannot reach the prompt behind it.
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+            state.help_open = false;
+        }
+        return KeyOutcome::Continue;
+    }
     if state.focus == FocusPane::Sessions {
         handle_session_modal_key(state, backend, key);
         return KeyOutcome::Continue;
+    }
+    if state.focus == FocusPane::Input {
+        // `?` only asks for help on an empty prompt; otherwise it is a character the user means.
+        if key.code == KeyCode::Char('?') && !ctrl && !alt && state.input.is_empty() {
+            state.help_open = true;
+            return KeyOutcome::Continue;
+        }
+        if state.completion.is_some() {
+            match key.code {
+                KeyCode::Up => {
+                    state.move_completion(-1);
+                    return KeyOutcome::Continue;
+                }
+                KeyCode::Down => {
+                    state.move_completion(1);
+                    return KeyOutcome::Continue;
+                }
+                KeyCode::Tab => {
+                    state.accept_completion();
+                    return KeyOutcome::Continue;
+                }
+                KeyCode::Esc => {
+                    // The popup closes before the input pane sees Esc, so a cancel needs a
+                    // second press instead of firing while the user was only dismissing the list.
+                    state.completion = None;
+                    return KeyOutcome::Continue;
+                }
+                KeyCode::Enter => {
+                    // A command that takes no argument runs through the ordinary Enter path
+                    // below; one that does only fills the input and waits for the argument.
+                    if state.accept_completion() {
+                        return KeyOutcome::Continue;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     if ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
         state.toggle_sidebar();
@@ -307,6 +356,7 @@ pub(crate) fn handle_key(
         KeyCode::Char(c) if !ctrl => state.insert_char(c),
         _ => {}
     }
+    state.sync_completion();
     KeyOutcome::Continue
 }
 

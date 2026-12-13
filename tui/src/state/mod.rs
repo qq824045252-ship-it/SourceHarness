@@ -176,6 +176,61 @@ impl ScrollMarkerKind {
     }
 }
 
+/// Every `:` command the input line understands, with the argument rule the completion uses.
+///
+/// One table feeds both the popup and the `?` cheat sheet, so a new command cannot appear in one
+/// place and be forgotten in the other.
+pub const COMMAND_TABLE: [(&str, &str, bool); 12] = [
+    (":resume", "resume a paused run", false),
+    (":stop", "stop the running turn", false),
+    (":handoff", "hand the context to a fresh run", false),
+    (":copy", "copy the last answer", false),
+    (":sessions", "open the session picker", false),
+    (":new", "start a new session", true),
+    (":switch", "switch to another session", true),
+    (":rename", "rename this session", true),
+    (":title", "set the session title", true),
+    (":archive", "archive this session", false),
+    (":delete", "delete this session", false),
+    (":quit", "leave the TUI", false),
+];
+
+/// One row of the completion popup.
+#[derive(Debug, Clone)]
+pub struct CompletionItem {
+    /// Text put into the input when the row is accepted.
+    pub insert: String,
+    /// One-line explanation shown beside it.
+    pub detail: &'static str,
+    /// Whether the command still wants an argument, which decides trailing space and Enter.
+    pub needs_arg: bool,
+}
+
+/// Which kind of completion the popup is offering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Command,
+}
+
+/// The completion popup currently on screen.
+#[derive(Debug, Clone)]
+pub struct Completion {
+    pub kind: CompletionKind,
+    pub items: Vec<CompletionItem>,
+    pub selected: usize,
+    /// Byte range of the input text the accepted row replaces.
+    pub span: (usize, usize),
+}
+
+impl Completion {
+    /// Label the popup carries, which also tells the kinds apart at a glance.
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            CompletionKind::Command => " commands ",
+        }
+    }
+}
+
 /// One color-coded stop on the conversation scroll column, drawn where its entry sits.
 #[derive(Debug, Clone)]
 pub struct ScrollMarker {
@@ -402,6 +457,10 @@ pub struct AppState {
     pub convo_markers: Vec<ScrollMarker>,
     /// Index into `convo_markers` under the pointer, driving the hover card.
     pub hovered_convo_marker: Option<usize>,
+    /// The `?` cheat sheet, which swallows keys while it is up.
+    pub help_open: bool,
+    /// Command completion derived from the input line, recomputed after every edit.
+    pub completion: Option<Completion>,
     /// Geometry of the conversation scroll column drawn by the last frame, so the mouse
     /// handler can hit-test the exact thumb the reader sees.
     pub convo_scrollbar: Option<ScrollbarGeometry>,
@@ -483,6 +542,8 @@ impl AppState {
             convo_entry_rows: Vec::new(),
             convo_markers: Vec::new(),
             hovered_convo_marker: None,
+            help_open: false,
+            completion: None,
             convo_scrollbar: None,
             convo_scrollbar_drag: None,
             sidebar_hits: Vec::new(),
@@ -532,6 +593,8 @@ impl AppState {
         self.convo_entry_rows.clear();
         self.convo_markers.clear();
         self.hovered_convo_marker = None;
+        self.help_open = false;
+        self.completion = None;
         self.convo_scrollbar = None;
         self.convo_scrollbar_drag = None;
         self.selected_timeline_idx = 0;

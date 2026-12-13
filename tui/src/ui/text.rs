@@ -1,7 +1,14 @@
 use crate::state::{HitTarget, TextSelection};
-use super::{BG_SELECT, BORDER_SUBTLE, CYAN, EMERALD, FG_MUTED, FG_PRIMARY, FG_SELECT, SKY};
-use ratatui::style::{Modifier, Style};
+use super::{
+    AMBER, BG_SELECT, BORDER_SUBTLE, CYAN, EMERALD, FG_DIM, FG_MUTED, FG_PRIMARY, FG_SELECT, ROSE,
+    SKY,
+};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+
+/// Added and removed lines in a diff get a tinted band, dark enough to sit under body text.
+pub(super) const DIFF_ADD_BG: Color = Color::Rgb(16, 42, 32);
+pub(super) const DIFF_DEL_BG: Color = Color::Rgb(46, 20, 26);
 
 pub(super) fn clip_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
@@ -76,6 +83,8 @@ pub(super) fn render_markdown_lines(
     // Only fences that carry an info string get the bracket lines, so plain ``` blocks keep
     // the flat look they had before.
     let mut fence_labeled = false;
+    // Info string of the open fence, which picks the highlighter for the lines inside it.
+    let mut code_lang = String::new();
     let raw_lines: Vec<&str> = text.lines().collect();
     let total = raw_lines.len();
     let mut idx = 0usize;
@@ -93,6 +102,7 @@ pub(super) fn render_markdown_lines(
                 }
             } else {
                 in_code = true;
+                code_lang = info.to_ascii_lowercase();
                 if !info.is_empty() {
                     fence_labeled = true;
                     spans.push(Span::styled("   ╭─ ", Style::default().fg(BORDER_SUBTLE)));
@@ -136,7 +146,13 @@ pub(super) fn render_markdown_lines(
         let is_last = idx + 1 == total;
         let trimmed = line.trim();
         let mut spans: Vec<Span<'static>> = if in_code {
-            vec![Span::styled(format!("   {line}"), Style::default().fg(CYAN))]
+            if is_diff_lang(&code_lang) {
+                diff_line_spans(line)
+            } else {
+                let mut v = vec![Span::raw("   ")];
+                v.extend(highlight_code_line(line, &code_lang));
+                v
+            }
         } else if is_horizontal_rule(trimmed) {
             let rule_w = max_w.saturating_sub(2).max(3);
             vec![Span::styled(
@@ -196,6 +212,151 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     trimmed.len() >= 3
         && (trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.contains("---")
             || trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.contains("***"))
+}
+
+/// Keywords tinted in the light highlighter below. A fence without a language is left alone, so
+/// this list never has to cover every language: it only needs to make C-like code readable.
+const CODE_KEYWORDS: [&str; 30] = [
+    "fn", "let", "mut", "pub", "struct", "enum", "impl", "match", "if", "else", "return", "async",
+    "await", "func", "type", "import", "const", "def", "use", "mod", "trait", "for", "while",
+    "loop", "in", "where", "var", "class", "static", "self",
+];
+
+fn is_diff_lang(lang: &str) -> bool {
+    lang.starts_with("diff") || lang.starts_with("patch")
+}
+
+/// Comment marker for the fence's language family, empty for a fence with no language.
+fn comment_marker(lang: &str) -> &'static str {
+    if lang.is_empty() {
+        ""
+    } else if lang.starts_with("py")
+        || lang.starts_with("sh")
+        || lang.starts_with("bash")
+        || lang.starts_with("toml")
+        || lang.starts_with("yaml")
+        || lang.starts_with("yml")
+        || lang.starts_with("rb")
+        || lang.starts_with("ini")
+        || lang.starts_with("conf")
+    {
+        "#"
+    } else if lang.starts_with("sql") || lang.starts_with("lua") {
+        "--"
+    } else {
+        "//"
+    }
+}
+
+/// End byte of a string literal starting at `rest[0]`, or the whole slice when it is unterminated.
+fn string_literal_end(rest: &str, quote: char) -> usize {
+    let mut chars = rest.char_indices();
+    chars.next();
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return idx + ch.len_utf8();
+        }
+    }
+    rest.len()
+}
+
+fn is_code_keyword(word: &str) -> bool {
+    CODE_KEYWORDS.contains(&word)
+}
+
+/// Splits one line of fenced code into tinted spans without touching the text itself.
+///
+/// The scan is deliberately shallow - comments, strings, numbers and a keyword list - because a
+/// real parser would cost far more than this tint is worth. Every branch slices the line at a
+/// char boundary and pushes that slice verbatim, so the spans always concatenate back to the
+/// original line and wrapping plus the streaming caret keep working.
+fn highlight_code_line(line: &str, lang: &str) -> Vec<Span<'static>> {
+    let body = Style::default().fg(FG_PRIMARY);
+    let comment = comment_marker(lang);
+    if lang.is_empty() {
+        return vec![Span::styled(line.to_owned(), body)];
+    }
+    let mut out = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        if !comment.is_empty() && rest.starts_with(comment) {
+            out.push(Span::styled(rest.to_owned(), Style::default().fg(FG_DIM)));
+            break;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        if ch == '"' || ch == '\'' {
+            let end = string_literal_end(rest, ch);
+            out.push(Span::styled(rest[..end].to_owned(), Style::default().fg(AMBER)));
+            rest = &rest[end..];
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let end = rest
+                .char_indices()
+                .take_while(|(i, c)| *i == 0 || c.is_ascii_digit() || *c == '.' || *c == '_')
+                .map(|(i, c)| i + c.len_utf8())
+                .last()
+                .unwrap_or(0);
+            out.push(Span::styled(rest[..end].to_owned(), Style::default().fg(CYAN)));
+            rest = &rest[end..];
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let end = rest
+                .char_indices()
+                .take_while(|(i, c)| *i == 0 || c.is_alphanumeric() || *c == '_')
+                .map(|(i, c)| i + c.len_utf8())
+                .last()
+                .unwrap_or(0);
+            let word = &rest[..end];
+            let style = if is_code_keyword(word) {
+                Style::default().fg(SKY)
+            } else {
+                body
+            };
+            out.push(Span::styled(word.to_owned(), style));
+            rest = &rest[end..];
+            continue;
+        }
+        // Punctuation and spaces: group the run so a line does not explode into single spans.
+        let mut end = ch.len_utf8();
+        while end < rest.len() {
+            let next = rest[end..].chars().next().unwrap_or(' ');
+            if next == '"'
+                || next == '\''
+                || next.is_alphanumeric()
+                || next == '_'
+                || (!comment.is_empty() && rest[end..].starts_with(comment))
+            {
+                break;
+            }
+            end += next.len_utf8();
+        }
+        out.push(Span::styled(rest[..end].to_owned(), body));
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// One line of a diff block: file headers, hunk headers, and the added/removed bands.
+fn diff_line_spans(line: &str) -> Vec<Span<'static>> {
+    let style = if line.starts_with("+++") || line.starts_with("---") {
+        Style::default().fg(FG_MUTED).add_modifier(Modifier::BOLD)
+    } else if line.starts_with("@@") {
+        Style::default().fg(CYAN)
+    } else if line.starts_with('+') {
+        Style::default().fg(EMERALD).bg(DIFF_ADD_BG)
+    } else if line.starts_with('-') {
+        Style::default().fg(ROSE).bg(DIFF_DEL_BG)
+    } else {
+        Style::default().fg(FG_PRIMARY)
+    };
+    vec![Span::styled(format!("   {line}"), style)]
 }
 
 /// `1. text` or `12) text` becomes (`" 1."`, `"text"`).
@@ -779,5 +940,57 @@ mod markdown_block_tests {
         let lines = render_markdown_lines("```\ncode\n```", true, 80);
         let plain: Vec<String> = lines.iter().map(line_plain_text).collect();
         assert_eq!(plain, ["   code", " ▌"]);
+    }
+
+    #[test]
+    fn fenced_code_tinting_keeps_every_character_and_the_caret() {
+        let md = "```rust\nfn main() { let s = \"hi\"; // note\n```";
+        let lines = render_markdown_lines(md, true, 80);
+        let plain: Vec<String> = lines.iter().map(line_plain_text).collect();
+        // Splitting the line into spans must not drop, duplicate or reorder a character.
+        assert_eq!(plain[0], "   ╭─ rust");
+        assert_eq!(plain[1], "   fn main() { let s = \"hi\"; // note");
+        assert!(plain[2].ends_with('▌'), "the streaming caret must survive tinting");
+
+        let spans = highlight_code_line("fn main() { let s = \"hi\"; // note", "rust");
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "fn main() { let s = \"hi\"; // note");
+        let style_of = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content.as_ref() == needle)
+                .unwrap_or_else(|| panic!("missing span {needle}"))
+                .style
+                .fg
+        };
+        assert_eq!(style_of("fn"), Some(SKY));
+        assert_eq!(style_of("\"hi\""), Some(crate::ui::AMBER));
+        assert_eq!(style_of("// note"), Some(FG_DIM));
+        let punctuation = spans
+            .iter()
+            .find(|span| span.content.contains('{'))
+            .expect("a span must carry the brace");
+        assert_eq!(punctuation.style.fg, Some(FG_PRIMARY));
+    }
+
+    #[test]
+    fn diff_blocks_tint_headers_hunks_and_changed_lines() {
+        let md = "```diff\n--- a/tui/src/lib.rs\n+++ b/tui/src/lib.rs\n@@ -1 +1 @@\n-old line\n+new line\n```";
+        let lines = render_markdown_lines(md, false, 80);
+        let line_with = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line_plain_text(line).contains(needle))
+                .unwrap_or_else(|| panic!("missing line {needle}"))
+        };
+
+        let added = line_with("+new line").spans[0].style;
+        assert_eq!(added.bg, Some(DIFF_ADD_BG));
+        assert_eq!(added.fg, Some(EMERALD));
+        let removed = line_with("-old line").spans[0].style;
+        assert_eq!(removed.bg, Some(DIFF_DEL_BG));
+        assert_eq!(removed.fg, Some(ROSE));
+        assert_eq!(line_with("@@ -1 +1 @@").spans[0].style.fg, Some(CYAN));
+        assert_eq!(line_with("+++ b/tui/src/lib.rs").spans[0].style.fg, Some(FG_MUTED));
     }
 }
