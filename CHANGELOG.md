@@ -1,9 +1,23 @@
 # Changelog
 
-## Unreleased
+## v2.9.0 — 2026-12-14
 
 ### Added
 
+- ACP v1 over stdio: `initialize`, `session/new|resume|prompt|cancel|close`,
+  streamed text, reasoning, tool calls and usage, MCP servers merged into the
+  workspace configuration, and durable sessions that survive a per-turn
+  client process. A cancelled run resumes on the next prompt instead of being
+  rejected, and completed/cancelled/max-turn responses carry the aggregated
+  experimental `PromptResponse.usage` fields.
+- The TUI gained a draggable scroll column for the conversation, the timeline
+  and the sidebar; GFM tables with measured columns, fenced-block language
+  headers and right-aligned ordered lists; a color-coded step axis on the
+  conversation column whose dots hover, jump and link to timeline nodes; a key
+  cheat sheet (`?`/F1), `:` command completion and `@` workspace-path
+  completion; diff/code tinting; and collapsed tool groups that name the edited
+  files and the last verification instead of a bare tally. Frames are wrapped
+  in DEC 2026 synchronized output.
 - A run-start checkpoint reuses `.sourceharness/stat-cache.json` (`len` +
   `mtime` → hash) and re-reads only files that changed, instead of hashing the
   whole workspace on every turn. A 5,000-file tree went from **14.8 s per
@@ -58,6 +72,11 @@
   in; past a budget the session now continues without rollback checkpoints
   after one warning — the same degradation `max_list_entries` already used,
   which a raised `max_list_entries` (100M) had made unreachable.
+- `exec`'s broad-scan guard no longer refuses a quoted pattern or a pipe
+  filter, judges recursive scans from the effective `cwd`, and `find` roots are
+  checked the same way. An `edit` anchor miss now carries the source context it
+  matched, a malformed SSE frame reports the frame it choked on, and `read`
+  explains why a path outside the workspace cannot be edited.
 
 ### Tests
 
@@ -68,6 +87,9 @@
   deleted blob both force a re-read; the degradation notice is reported once
   and survives reopening the session; the TUI parses `notice` and renders it as
   a system line.
+- The masked-pipeline-stage receipt test is Windows-only: it exercises the
+  `mini_shell` backend, which `exec` only routes to on Windows, so the POSIX CI
+  jobs were red on a test that asserted a platform that cannot produce it.
 
 ## v2.8.0 — 2026-12-11
 
