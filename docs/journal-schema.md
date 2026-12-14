@@ -77,7 +77,20 @@ TUI 把 `notice` 渲染成一条 `⚠` system 行。
 
 - `--prune-requests`：删除**旧的** `model_request.input` 全前缀快照 blob，
   只保留最新若干份；被其他事件引用的哈希永不删除。
-- `--gc-blobs`：回收无任何事件引用的 blob。
+- `--gc-blobs`：回收无任何存活记录引用的 blob，范围是工作区级
+  `.sourceharness/blobs` **和**每个未锁定会话的 `sessions/<name>/blobs`。
+  可达集由全部会话的 `events.jsonl`、`branch.json`、`orch-*` worker 根的
+  `worker.json`（`base_revision`），以及这些记录引用的 manifest 展开而成；
+  构建可达集是 **fail-closed** 的：任一 journal / branch / worker 记录 /
+  可达 manifest 读或解析失败，整轮 GC 中止且**不删除任何文件**。
+  GC 全程持有 `.sourceharness/workspace.lock`（`lock::GC_WAIT`），所以要在没有
+  会话运行时执行；`--dry-run` 在锁被占用时仍会跑，但只作参考（会打一行提示）。
+  `orch-*` worker 目录只参与可达集计算：worker 可能只持自己目录的锁，主仓 GC
+  不会删除 worker 自己的 blob。
+
+删除会话仍然会立刻释放该会话本地的 `blobs/`。`--gc-blobs` 处理的是已经没有任何
+存活会话/分支/worker 记录指向的残留 —— 典型来源是检查点被中断：blob 已经写入，
+而引用它的 `user` 事件从未追加。
 
 快照复用 `.sourceharness/stat-cache.json`（`len` + `mtime` → hash）时不会复用一个
 已被回收的 hash：`Journal::retains` 要求 blob 仍在，否则重新读取并写入。

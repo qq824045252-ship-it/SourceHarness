@@ -989,13 +989,15 @@ fn run_session_subcommand(args: &[String]) -> Result<(), CliError> {
             } else {
                 let verb = if report.dry_run { "Would prune" } else { "Pruned" };
                 println!(
-                    "{verb} {} session(s) ({}), {} request blob(s) ({}), and {} shared blob(s) ({}).",
+                    "{verb} {} session(s) ({}), {} request blob(s) ({}), {} shared blob(s) ({}), and {} session blob(s) ({}).",
                     report.deleted_sessions.len(),
                     format_bytes(report.freed_session_bytes),
                     report.pruned_request_blobs,
                     format_bytes(report.freed_request_blob_bytes),
                     report.pruned_shared_blobs,
                     format_bytes(report.freed_shared_blob_bytes),
+                    report.pruned_local_blobs,
+                    format_bytes(report.freed_local_blob_bytes),
                 );
             }
             Ok(())

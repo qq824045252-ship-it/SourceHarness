@@ -37,6 +37,11 @@ pub(super) const MERGE_WAIT: Duration = Duration::from_secs(5);
 /// its own, so it only has to cover that same teardown window.
 pub(super) const JOURNAL_WAIT: Duration = Duration::from_secs(2);
 
+/// Reclaiming blobs holds the workspace lock across mark-and-sweep, so no
+/// session can write content into the set it is deleting against. A CLI caller
+/// only has to queue behind a teardown; a live session is a refusal, not a wait.
+pub(super) const GC_WAIT: Duration = Duration::from_millis(1500);
+
 #[derive(Debug)]
 pub(super) enum LockError {
     /// Someone held it for the whole wait.

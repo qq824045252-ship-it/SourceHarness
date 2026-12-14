@@ -30,6 +30,19 @@
 
 ### Fixed
 
+- `session prune --gc-blobs` reclaims orphaned blobs in session stores, not just
+  the workspace store. An interrupted run-start checkpoint writes file-content
+  blobs and can die before the `user` event that anchors them; on this
+  workstation that left 21,397 files / 1,418 MB and 11,159 / 432 MB behind,
+  and nothing swept session-local stores. The pass now also fails closed - an
+  unreadable or unparseable journal, branch file, worker record or reachable
+  manifest aborts it before anything is deleted - keeps the store each manifest
+  hash can be read from (per-session blobs are never searched across sessions),
+  and holds `.sourceharness/workspace.lock` for the whole mark-and-sweep, so it
+  refuses while a session is open. `orch-*` worker roots are marked read-only:
+  the main pass keeps their `base_revision` alive but never deletes inside a
+  worker workspace. The report gains `pruned_local_blobs` and
+  `freed_local_blob_bytes`.
 - A run in a folder with a huge tree no longer dies before the first model
   call. In `C:\Users\<user>\Documents` (750k files, 84k directories) the walk
   reached a checked-out repository that contains a file literally named `NUL`;
