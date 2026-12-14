@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `session prune --gc-blobs --dry-run` reports again while a workspace is in
+  use. The pass made the workspace lock advisory for a dry run but still
+  refused on a locked `session.lock`, so it printed the advisory line and then
+  failed with "Session `…` is open" - the exact moment someone wants to look at
+  the store. Only a pass that holds the lock refuses over a live session now;
+  the deleting pass is unchanged.
+
 ## v2.9.0 — 2026-12-14
 
 ### Added

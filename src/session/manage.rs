@@ -1605,12 +1605,19 @@ fn gc_orphan_blobs(root: &Path, excluded_sessions: &HashSet<&str>, dry_run: bool
         }
     };
     let names = session_names(&sh_dir)?;
-    for name in &names {
-        if excluded_sessions.contains(name.as_str()) {
-            continue;
-        }
-        if probe_session_locked(&sh_dir.join("sessions").join(name)) {
-            return Err(format!("Session `{name}` is open; close it before reclaiming blobs."));
+    // The lock is what proves no session can be writing; this probe is a second
+    // opinion for the case where a journal lock outlives it. Only a pass that
+    // actually holds the lock may refuse over it: a dry run deletes nothing and
+    // reports advisably, which is exactly when a user wants to look inside a
+    // workspace that is in use.
+    if _guard.is_some() {
+        for name in &names {
+            if excluded_sessions.contains(name.as_str()) {
+                continue;
+            }
+            if probe_session_locked(&sh_dir.join("sessions").join(name)) {
+                return Err(format!("Session `{name}` is open; close it before reclaiming blobs."));
+            }
         }
     }
 
@@ -2081,6 +2088,25 @@ mod tests {
             worker_sh.join("blobs").join(&worker_orphan).is_file(),
             "the main pass must never delete inside a worker workspace"
         );
+    }
+
+    /// A dry run deletes nothing, so a workspace that is in use can still be
+    /// inspected: only the deleting pass has to refuse.
+    #[test]
+    fn gc_dry_run_still_reports_while_a_session_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = empty_session_dirs(root.path());
+        let orphan = seed_blob(&dir.join("blobs"), b"orphan");
+        let open = Session::open(root.path(), "quiet", Options::default()).unwrap();
+
+        let dry = prune_sessions(
+            root.path(),
+            PruneOptions { gc_shared_blobs: true, dry_run: true, ..Default::default() },
+        )
+        .expect("a dry run must report while a session is open");
+        assert_eq!(dry.pruned_local_blobs, 1);
+        assert!(dir.join("blobs").join(&orphan).is_file());
+        drop(open);
     }
 
     #[test]
