@@ -691,6 +691,11 @@ fn exec_search_no_match_is_ok_and_errors_still_fail() {
     assert_eq!(res_err1["exit_code"], 1, "{res_err1}");
 }
 
+/// Per-stage exits are only observable through the synchronous `mini_shell`
+/// backend, and `exec` only routes shell commands there on Windows; the POSIX
+/// path runs `sh`, which cannot report them (`pipeline_stage_failures` is empty
+/// there by contract).
+#[cfg(windows)]
 #[test]
 fn exec_receipt_surfaces_masked_pipeline_stage_failure() {
     let root = tempfile::tempdir().unwrap();
