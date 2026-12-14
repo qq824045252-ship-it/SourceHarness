@@ -397,9 +397,17 @@ impl Session {
 
         if let Some(mut data) = entry {
             data["workspace_revision_at_start"] = json!(validation::save_workspace_best_effort(&self.ctx, &self.journal)?);
+            // Recorded next to the revision so reopening a degraded session
+            // still explains why it has no rollback checkpoints.
+            if let Some(notice) = self.ctx.checkpoint_notice() {
+                data["workspace_checkpoint_notice"] = json!(notice);
+            }
             let run = self.journal.events.len() + 1;
             let user_seq = self.journal.append(run, "user", data.clone())?;
             observer.on_user_checkpoint(run, user_seq, data["text"].as_str().unwrap_or(""));
+            if let Some(notice) = self.ctx.take_checkpoint_notice() {
+                observer.on_notice(&notice);
+            }
             self.apply_user(&mut cp, run, user_seq, &data)?;
             cp.accounted_events = self.journal.events.len();
         }
@@ -442,6 +450,11 @@ impl Session {
                     self.close_pending_call(run, cp.round, &call, observer, guarded)?
                 };
                 cp.input.push(output);
+            }
+            // A tool can disable checkpoints mid-run (`exec`, `write`, a job
+            // poll). One line, and only the first time this session reports it.
+            if let Some(notice) = self.ctx.take_checkpoint_notice() {
+                observer.on_notice(&notice);
             }
             if let Some((mut metrics, start)) = turn.take() {
                 metrics.latency_ms = start.elapsed().as_millis();

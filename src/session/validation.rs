@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type InputRevisions = BTreeMap<PathBuf, String>;
 
@@ -30,14 +30,6 @@ pub(super) fn current_manifest_hash(name: &str, path: &Path, meta: &fs::Metadata
         Ok(metadata_revision(name, meta))
     } else {
         Ok(revision(&fs::read(path).map_err(|e| e.to_string())?))
-    }
-}
-
-fn manifest_file_revision(name: &str, path: &Path, meta: &fs::Metadata, journal: &Journal, retain: bool) -> Result<String, String> {
-    if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
-        Ok(metadata_revision(name, meta))
-    } else {
-        journal.hash_cached_file(path, meta, retain)
     }
 }
 
@@ -148,6 +140,10 @@ enum ManifestError {
     /// The workspace has more files than `max_list_entries`. Callers that only
     /// need a best-effort checkpoint can degrade instead of failing the turn.
     ExceedsFileLimit { limit: usize, root: PathBuf },
+    /// A best-effort checkpoint ran out of its time budget: the tree is too
+    /// large to walk and hash before a run starts. Degrades like an oversized
+    /// workspace instead of stalling the first model call for minutes.
+    BudgetExceeded { entries: usize, root: PathBuf, seconds: u64 },
     Other(String),
 }
 
@@ -157,6 +153,10 @@ impl ManifestError {
             Self::ExceedsFileLimit { limit, root } => format!(
                 "Workspace exceeds validation manifest file limit ({limit} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)",
                 root.display()
+            ),
+            Self::BudgetExceeded { entries, root, seconds } => format!(
+                "Workspace checkpoint did not finish within {seconds}s ({entries} entries so far in `{}`); it is too large to snapshot before each run",
+                root.display(),
             ),
             Self::Other(error) => error,
         }
@@ -175,60 +175,242 @@ impl From<&str> for ManifestError {
     }
 }
 
+/// One path's last checkpointed stat: enough to trust `hash` without reading
+/// the file again.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedStat {
+    len: u64,
+    modified_ns: u64,
+    hash: String,
+    /// The bytes were stored, so rollback can serve this hash.
+    retained: bool,
+}
+
+/// Persisted `len + mtime → hash` from the last checkpoint, so a checkpoint
+/// re-reads only files that changed since. This is git's index rule: a stat
+/// match is trusted only while the recorded mtime is older than
+/// `RACY_WINDOW_NS`, because a rewrite inside the same filesystem timestamp
+/// tick keeps both stamps identical and must still be read.
+///
+/// Nothing here is authoritative: a miss just costs a read, a wrong hit would
+/// report stale content, so the rules above are deliberately conservative.
+pub(super) struct StatCache {
+    path: PathBuf,
+    previous: BTreeMap<String, CachedStat>,
+    current: BTreeMap<String, CachedStat>,
+    persist: bool,
+}
+
+impl StatCache {
+    fn load(root: &Path, persist: bool) -> Self {
+        let path = root.join(".sourceharness/stat-cache.json");
+        let previous = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        };
+        Self { path, previous, current: BTreeMap::new(), persist }
+    }
+
+    /// A hit is carried into `current` too: the commit that follows replaces
+    /// the map, so an entry left behind would be dropped and re-read next time.
+    fn lookup(&mut self, name: &str, meta: &fs::Metadata, retain: bool, journal: &Journal) -> Option<String> {
+        let entry = self.previous.get(name)?.clone();
+        let (len, modified_ns) = stat_stamp(meta)?;
+        if entry.len != len || entry.modified_ns != modified_ns { return None; }
+        // Too fresh to judge by stat alone.
+        if now_ns().saturating_sub(modified_ns) < RACY_WINDOW_NS { return None; }
+        // A retained checkpoint may only reuse a hash whose bytes are still here.
+        if retain && (!entry.retained || !journal.retains(&entry.hash)) { return None; }
+        let hash = entry.hash.clone();
+        self.current.insert(name.to_owned(), entry);
+        Some(hash)
+    }
+
+    fn record(&mut self, name: &str, meta: &fs::Metadata, hash: &str, retained: bool) {
+        let Some((len, modified_ns)) = stat_stamp(meta) else { return };
+        self.current.insert(name.to_owned(), CachedStat { len, modified_ns, hash: hash.to_owned(), retained });
+    }
+
+    /// Replace the persisted map with this manifest's entries (dropping files
+    /// that no longer exist) when anything actually changed.
+    fn commit(&mut self) {
+        if !self.persist || self.current == self.previous { return; }
+        let Ok(bytes) = serde_json::to_vec(&self.current) else { return };
+        if let Some(parent) = self.path.parent() {
+            // Best effort: a cache that cannot be written only costs re-reads.
+            let _ = fs::create_dir_all(parent);
+        }
+        if atomic_write_durable(&self.path, &bytes).is_ok() {
+            self.previous = std::mem::take(&mut self.current);
+        }
+    }
+}
+
+fn stat_stamp(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    let modified_ns = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    Some((meta.len(), modified_ns))
+}
+
+/// A checkpoint records what it can: one entry whose bytes cannot be read (an
+/// AV-locked or permission-denied file) must never abort a run. Its metadata
+/// still pins the revision, so change detection keeps working, and the
+/// rollback path already reports entries whose bytes were not retained.
+fn checkpoint_file_revision(
+    name: &str, path: &Path, meta: &fs::Metadata, journal: &Journal, retain: bool,
+    cache: &mut StatCache, skipped: &mut Vec<String>,
+) -> Result<String, String> {
+    if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES { return Ok(metadata_revision(name, meta)); }
+    if let Some(hash) = cache.lookup(name, meta, retain, journal) { return Ok(hash); }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            skipped.push(format!("{name} ({err})"));
+            return Ok(metadata_revision(name, meta));
+        }
+    };
+    let hash = if retain { journal.put(&bytes).map_err(|e| format!("{name}: {e}"))? } else { revision(&bytes) };
+    cache.record(name, meta, &hash, retain);
+    Ok(hash)
+}
+
+/// One line, never fatal: skipped entries are named so a workspace that hides
+/// files from its own checkpoints says so instead of failing the run.
+fn report_skipped(skipped: &[String]) {
+    if skipped.is_empty() { return; }
+    let shown: Vec<&str> = skipped.iter().take(3).map(String::as_str).collect();
+    eprintln!(
+        "source_harness: workspace checkpoint skipped {} entr{} it cannot include ({}); they stay outside this checkpoint",
+        skipped.len(),
+        if skipped.len() == 1 { "y" } else { "ies" },
+        shown.join(", ")
+    );
+}
+
+/// One walked path, classified for a checkpoint. Entries the checkpoint cannot
+/// include come back with the reason instead of aborting the whole manifest.
+enum CheckpointEntry {
+    Include { name: String, meta: fs::Metadata },
+    Skip(String),
+}
+
+fn classify_entry(
+    ctx: &WorkspaceContext, path: &Path, verified_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Result<CheckpointEntry, ManifestError> {
+    // Entries the checkpoint cannot include are skipped with their name and
+    // reason. Skipping must never be silent, and it must never abort a run: a
+    // checkout of a repository containing a file named `NUL` used to end every
+    // run in that workspace with a bare `os error 1`.
+    let Ok(rel) = path.strip_prefix(ctx.root()) else {
+        return Ok(CheckpointEntry::Skip(format!("{} (outside the workspace root)", path.display())));
+    };
+    // A parent that resolves somewhere else means the tree changed while it was
+    // walked (a symlink swap). That is structural, so it still fails.
+    if let Some(parent) = path.parent() {
+        if !verified_dirs.contains(parent) {
+            if crate::workspace::canonicalize_clean(parent).map_err(|e| format!("{}: {e}", parent.display()))? != parent {
+                return Err("Workspace snapshot path changed or is unavailable".to_owned().into());
+            }
+            verified_dirs.insert(parent.to_path_buf());
+        }
+    }
+    let Some(name) = rel.to_str().map(|name| name.replace(std::path::MAIN_SEPARATOR, "/")) else {
+        return Ok(CheckpointEntry::Skip(format!("{} (path is not valid Unicode)", path.display())));
+    };
+    if !super::tools::permitted(rel) {
+        return Ok(CheckpointEntry::Skip(format!("{name} (not a permitted workspace path)")));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(CheckpointEntry::Include { name, meta }),
+        Ok(_) => Ok(CheckpointEntry::Skip(format!("{name} (not a regular file)"))),
+        Err(err) => Ok(CheckpointEntry::Skip(format!("{name} ({err})"))),
+    }
+}
+
+/// Both phases of a best-effort checkpoint are bounded, for two different
+/// reasons: a tree that cannot even be *listed* in `walk` is not a source
+/// workspace, while the first checkpoint of a large repository has to read
+/// every file before the stat cache can make the next one cheap.
+#[derive(Clone, Copy)]
+struct CheckpointBudget {
+    walk: Duration,
+    hash: Duration,
+}
+
+/// A tree this slow to list is a user data folder, not a project.
+const CHECKPOINT_WALK_BUDGET: Duration = Duration::from_secs(10);
+/// Generous on purpose: one cold pass over a large repository (paid once, then
+/// cached) must fit, so this only catches a workspace too big to checkpoint.
+const CHECKPOINT_HASH_BUDGET: Duration = Duration::from_secs(120);
+
 fn manifest_strict(
-    ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool,
+    ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool, budget: Option<CheckpointBudget>,
 ) -> Result<String, ManifestError> {
     let ignore = super::ignore::Ignore::read(ctx.root());
-    let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
-    if !all {
-        return Err(ManifestError::ExceedsFileLimit {
+    let walk_until = budget.map(|budget| Instant::now() + budget.walk);
+    let (files, stop) = super::tools::walk_capture_until(ctx.root(), ctx.config().max_list_entries, &ignore, walk_until)?;
+    match stop {
+        super::tools::WalkStop::Complete => {}
+        super::tools::WalkStop::Limit => return Err(ManifestError::ExceedsFileLimit {
             limit: ctx.config().max_list_entries,
             root: ctx.root().to_path_buf(),
-        });
+        }),
+        super::tools::WalkStop::Deadline => return Err(ManifestError::BudgetExceeded {
+            entries: files.len(),
+            root: ctx.root().to_path_buf(),
+            seconds: budget.map_or(0, |budget| budget.walk.as_secs()),
+        }),
     }
+    let hash_until = budget.map(|budget| Instant::now() + budget.hash);
     let mut entries = BTreeMap::new();
+    let mut skipped = Vec::new();
+    // A staging copy does not visit every file here, so it must not replace the
+    // map (that would blank the cache and lose the next run's head start).
+    let mut cache = StatCache::load(ctx.root(), retain && copy.is_none());
     let mut verified_dirs = std::collections::HashSet::new();
     verified_dirs.insert(ctx.root().to_path_buf());
     for path in files {
-        let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
-        if !super::tools::permitted(rel) {
-            return Err("Workspace snapshot path changed or is unavailable".to_owned().into());
+        if hash_until.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(ManifestError::BudgetExceeded {
+                entries: entries.len(),
+                root: ctx.root().to_path_buf(),
+                seconds: budget.map_or(0, |budget| budget.hash.as_secs()),
+            });
         }
-        if let Some(parent) = path.parent() {
-            if !verified_dirs.contains(parent) {
-                if crate::workspace::canonicalize_clean(parent).map_err(|e| e.to_string())? != parent {
-                    return Err("Workspace snapshot path changed or is unavailable".to_owned().into());
-                }
-                verified_dirs.insert(parent.to_path_buf());
+        let (name, meta) = match classify_entry(ctx, &path, &mut verified_dirs)? {
+            CheckpointEntry::Include { name, meta } => (name, meta),
+            CheckpointEntry::Skip(reason) => {
+                skipped.push(reason);
+                continue;
             }
-        }
-        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if !meta.file_type().is_file() {
-            return Err("Workspace snapshot requires regular files".to_owned().into());
-        }
-        let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
+        };
         let hash = if let Some(copy) = copy {
             let dest = copy.join(&name);
             if meta.len() > MAX_RETAINED_SNAPSHOT_BYTES {
-                copy_large_file_durable(&path, &dest, meta.permissions())?;
+                copy_large_file_durable(&path, &dest, meta.permissions()).map_err(|e| format!("{name}: {e}"))?;
                 metadata_revision(&name, &meta)
             } else {
-                let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-                fs::create_dir_all(dest.parent().ok_or("Missing snapshot parent")?).map_err(|e| e.to_string())?;
-                atomic_write_durable(&dest, &bytes)?;
-                fs::set_permissions(dest, meta.permissions()).map_err(|e| e.to_string())?;
-                if retain { journal.put(&bytes)? } else { revision(&bytes) }
+                let bytes = fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
+                fs::create_dir_all(dest.parent().ok_or("Missing snapshot parent")?).map_err(|e| format!("{name}: {e}"))?;
+                atomic_write_durable(&dest, &bytes).map_err(|e| format!("{name}: {e}"))?;
+                fs::set_permissions(dest, meta.permissions()).map_err(|e| format!("{name}: {e}"))?;
+                if retain { journal.put(&bytes).map_err(|e| format!("{name}: {e}"))? } else { revision(&bytes) }
             }
         } else {
-            manifest_file_revision(&name, &path, &meta, journal, retain)?
+            checkpoint_file_revision(&name, &path, &meta, journal, retain, &mut cache, &mut skipped)?
         };
         entries.insert(name, hash);
     }
-    journal.store_json(&json!(entries)).map_err(ManifestError::from)
+    report_skipped(&skipped);
+    let revision = journal.store_json(&json!(entries)).map_err(ManifestError::from)?;
+    cache.commit();
+    Ok(revision)
 }
 
 fn manifest(ctx: &WorkspaceContext, journal: &Journal, copy: Option<&Path>, retain: bool) -> Result<String, String> {
-    manifest_strict(ctx, journal, copy, retain).map_err(ManifestError::into_message)
+    // Strict manifests (validate, rollback, worker merge) stay unbounded: the
+    // user asked for that checkpoint, so it either completes or names the file
+    // that stopped it.
+    manifest_strict(ctx, journal, copy, retain, None).map_err(ManifestError::into_message)
 }
 
 pub fn workspace_version(ctx: &WorkspaceContext, journal: &Journal) -> Result<String, String> { manifest(ctx, journal, None, false) }
@@ -243,22 +425,68 @@ pub(super) fn journal_snapshots_disabled(journal: &Journal) -> bool {
         .is_some_and(str::is_empty)
 }
 
-/// Best-effort checkpoint for ordinary turns: an oversized workspace disables
-/// snapshots once instead of failing every later `edit`/`write`/`exec`.
+/// The reason recorded when the session first degraded, so reopening it still
+/// explains itself instead of silently running without checkpoints.
+fn journal_checkpoint_notice(journal: &Journal) -> Option<String> {
+    journal.events.iter().rev()
+        .find(|event| event.kind == "user")
+        .and_then(|event| event.data["workspace_checkpoint_notice"].as_str())
+        .map(str::to_owned)
+}
+
+/// Best-effort checkpoint for ordinary turns: an oversized or too-slow
+/// workspace disables snapshots once instead of failing every later
+/// `edit`/`write`/`exec`.
 pub(super) fn save_workspace_best_effort(ctx: &WorkspaceContext, journal: &Journal) -> Result<String, String> {
+    checkpoint_within(ctx, journal, CheckpointBudget { walk: CHECKPOINT_WALK_BUDGET, hash: CHECKPOINT_HASH_BUDGET })
+}
+
+/// Every phase gets the same budget: callers that need to prove the degradation
+/// path use a short one.
+#[cfg(test)]
+pub(super) fn save_workspace_best_effort_within(
+    ctx: &WorkspaceContext, journal: &Journal, budget: Duration,
+) -> Result<String, String> {
+    checkpoint_within(ctx, journal, CheckpointBudget { walk: budget, hash: budget })
+}
+
+fn checkpoint_within(
+    ctx: &WorkspaceContext, journal: &Journal, budget: CheckpointBudget,
+) -> Result<String, String> {
+    // `Session::open` disables snapshots as soon as the journal says so, which
+    // skips the branch below — restore the recorded reason here or the reopened
+    // session would never explain itself.
+    if ctx.checkpoint_notice().is_none() {
+        if let Some(notice) = journal_checkpoint_notice(journal) {
+            ctx.set_checkpoint_notice(notice);
+        }
+    }
     if ctx.snapshots_disabled() { return Ok(String::new()); }
     if journal_snapshots_disabled(journal) {
         ctx.disable_snapshots();
         return Ok(String::new());
     }
-    match manifest_strict(ctx, journal, None, true) {
+    match manifest_strict(ctx, journal, None, true, Some(budget)) {
         Ok(revision) => Ok(revision),
         Err(ManifestError::ExceedsFileLimit { limit, root }) => {
             ctx.disable_snapshots();
-            eprintln!(
-                "source_harness: workspace snapshots disabled: `{}` exceeds max_list_entries ({limit}); continuing without rollback checkpoints",
+            let notice = format!(
+                "workspace snapshots disabled: `{}` exceeds max_list_entries ({limit}); this session runs without rollback checkpoints",
                 root.display()
             );
+            eprintln!("source_harness: {notice}");
+            ctx.set_checkpoint_notice(notice);
+            Ok(String::new())
+        }
+        Err(ManifestError::BudgetExceeded { entries, root, seconds }) => {
+            ctx.disable_snapshots();
+            let notice = format!(
+                "workspace snapshots disabled: `{}` did not finish checkpointing within {}s ({entries} entries); this session runs without rollback checkpoints",
+                root.display(),
+                seconds
+            );
+            eprintln!("source_harness: {notice}");
+            ctx.set_checkpoint_notice(notice);
             Ok(String::new())
         }
         Err(ManifestError::Other(error)) => Err(error),
@@ -367,28 +595,22 @@ fn snapshot_manifest(ctx: &WorkspaceContext, journal: &Journal) -> Result<BTreeM
     let (files, all) = super::tools::walk_capture(ctx.root(), ctx.config().max_list_entries, &ignore)?;
     if !all { return Err(format!("Workspace exceeds validation manifest file limit ({} files in `{}`; open a project directory or raise `max_list_entries` in `.sourceharness/config.json`)", ctx.config().max_list_entries, ctx.root().display())); }
     let mut entries = BTreeMap::new();
+    let mut skipped = Vec::new();
+    let mut cache = StatCache::load(ctx.root(), true);
     let mut verified_dirs = std::collections::HashSet::new();
     verified_dirs.insert(ctx.root().to_path_buf());
     for path in files {
-        let rel = path.strip_prefix(ctx.root()).map_err(|e| e.to_string())?;
-        if !super::tools::permitted(rel) {
-            return Err("Workspace snapshot path changed or is unavailable".to_owned());
-        }
-        if let Some(parent) = path.parent() {
-            if !verified_dirs.contains(parent) {
-                if crate::workspace::canonicalize_clean(parent).map_err(|e| e.to_string())? != parent {
-                    return Err("Workspace snapshot path changed or is unavailable".to_owned());
-                }
-                verified_dirs.insert(parent.to_path_buf());
+        let (name, meta) = match classify_entry(ctx, &path, &mut verified_dirs).map_err(ManifestError::into_message)? {
+            CheckpointEntry::Include { name, meta } => (name, meta),
+            CheckpointEntry::Skip(reason) => {
+                skipped.push(reason);
+                continue;
             }
-        }
-        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if !meta.file_type().is_file() {
-            return Err("Workspace snapshot requires regular files".to_owned());
-        }
-        let name = rel.to_str().ok_or("Workspace snapshot requires UTF-8 paths")?.replace(std::path::MAIN_SEPARATOR, "/");
-        entries.insert(name.clone(), manifest_file_revision(&name, &path, &meta, journal, true)?);
+        };
+        entries.insert(name.clone(), checkpoint_file_revision(&name, &path, &meta, journal, true, &mut cache, &mut skipped)?);
     }
+    report_skipped(&skipped);
+    cache.commit();
     Ok(entries)
 }
 

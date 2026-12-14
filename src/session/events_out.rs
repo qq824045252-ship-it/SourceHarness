@@ -202,6 +202,10 @@ impl RunObserver for JsonlObserver {
         self.emit_event("turn_start", json!({ "turn": turn }));
     }
 
+    fn on_notice(&mut self, text: &str) {
+        self.emit_event("notice", json!({ "level": "warn", "text": text }));
+    }
+
     fn on_text_delta(&mut self, delta: &str) {
         if self.emit_deltas && !delta.is_empty() {
             self.emit_event("text_delta", json!({ "turn": self.current_turn, "delta": delta }));

@@ -477,3 +477,32 @@ fn collapsed_group_names_the_edited_files_and_the_last_validation() {
     assert!(has_fail);
     assert!(!all_pass);
 }
+
+#[test]
+fn parses_a_notice_wire_event() {
+    let event = crate::protocol::parse_wire_event(r#"{"event":"notice","level":"warn","text":"hi"}"#)
+        .expect("a notice line must parse");
+    match event {
+        WireEvent::Notice { level, text } => {
+            assert_eq!(level, "warn");
+            assert_eq!(text, "hi");
+        }
+        _ => panic!("wrong event variant"),
+    }
+}
+
+/// A degraded workspace has to be visible in the transcript: the kernel's
+/// stderr never reaches the user.
+#[test]
+fn a_notice_lands_in_the_transcript_as_a_system_line() {
+    let mut state = AppState::new();
+    state.apply_wire(WireEvent::Notice {
+        level: "warn".to_owned(),
+        text: "workspace snapshots disabled: no rollback checkpoints".to_owned(),
+    });
+    let Some(ConversationEntry::System { text }) = state.entries.last() else {
+        panic!("a notice must become a system entry");
+    };
+    assert!(text.starts_with("⚠ "), "{text}");
+    assert!(text.contains("no rollback checkpoints"), "{text}");
+}

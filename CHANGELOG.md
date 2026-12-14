@@ -1,5 +1,61 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A run-start checkpoint reuses `.sourceharness/stat-cache.json` (`len` +
+  `mtime` → hash) and re-reads only files that changed, instead of hashing the
+  whole workspace on every turn. A 5,000-file tree went from **14.8 s per
+  checkpoint to ~0.9 s** (measured on this workstation; the first pass still
+  pays for every file). The map follows git's index rule: a stat match is
+  trusted only while the recorded mtime is older than the 2 s racy window, and
+  a retained checkpoint never reuses a hash whose blob is gone
+  (`Journal::retains`), so `--gc-blobs` cannot leave a manifest naming content
+  that rollback cannot serve.
+- A degraded workspace now says so in the session instead of only on the
+  kernel's stderr, which the TUI never shows. `RunObserver::on_notice` emits a
+  `notice` wire event (`level`, `text`), the TUI renders it as a `⚠` system
+  line, and the reason is recorded on the run's `user` event
+  (`workspace_checkpoint_notice`) so reopening the session explains itself
+  again. One line per session, not per turn.
+
+### Changed
+
+- Checkpoint budgets are per phase: listing the workspace gets 10 s (a folder
+  that cannot even be listed is not a source tree), hashing gets 120 s (one
+  cold pass over a large repository must fit, and the stat cache makes every
+  later pass cheap). Before, a single 10 s ceiling would have degraded any
+  workspace above ~3.5k files on its first run.
+
+### Fixed
+
+- A run in a folder with a huge tree no longer dies before the first model
+  call. In `C:\Users\<user>\Documents` (750k files, 84k directories) the walk
+  reached a checked-out repository that contains a file literally named `NUL`;
+  `symlink_metadata` on that path resolves to the Windows device and fails
+  with `os error 1`, which aborted the whole run with a bare
+  `函数不正确。 (os error 1)` and no tool activity at all. Checkpoints now skip
+  entries they cannot include and name them on stderr, so one unreadable file
+  costs that file's place in the checkpoint instead of the run. A failure to
+  *store* retained bytes stays fatal and names the file.
+- Run-start checkpoints are bounded in time (`CHECKPOINT_WALK_BUDGET`,
+  `CHECKPOINT_HASH_BUDGET`). Before this, the same workspace walked and hashed
+  every entry before each run and only stopped when a read failed ~3 minutes
+  in; past a budget the session now continues without rollback checkpoints
+  after one warning — the same degradation `max_list_entries` already used,
+  which a raised `max_list_entries` (100M) had made unreachable.
+
+### Tests
+
+- New regressions: a workspace containing a device-named `NUL` entry completes
+  both the best-effort and the strict checkpoint while skipping exactly that
+  entry; an exhausted budget degrades once instead of failing; a stat-cache hit
+  returns the cached hash without reading the file; a same-length rewrite and a
+  deleted blob both force a re-read; the degradation notice is reported once
+  and survives reopening the session; the TUI parses `notice` and renders it as
+  a system line.
+
 ## v2.8.0 — 2026-12-11
 
 ### Contract changes

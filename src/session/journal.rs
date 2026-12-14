@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -105,14 +103,11 @@ pub struct Artifact {
     pub bytes: usize,
 }
 
-type StatEntry = (u64, u128, String, bool);
-
 pub struct Journal {
     dir: PathBuf,
     file: File,
     _lock: File,
     pub events: Vec<Event>,
-    stat_cache: RefCell<HashMap<PathBuf, StatEntry>>,
 }
 
 impl Journal {
@@ -126,7 +121,7 @@ impl Journal {
             file.set_len(length).map_err(io_error)?;
         }
         file.seek(SeekFrom::End(0)).map_err(io_error)?;
-        Ok(Self { dir: dir.to_path_buf(), file, events, _lock: lock, stat_cache: RefCell::new(HashMap::new()) })
+        Ok(Self { dir: dir.to_path_buf(), file, events, _lock: lock })
     }
 
     pub fn dir(&self) -> &Path { &self.dir }
@@ -190,26 +185,10 @@ impl Journal {
         serde_json::from_value(event.data.clone()).ok()
     }
 
-    pub fn hash_cached_file(&self, path: &Path, meta: &fs::Metadata, retain: bool) -> Result<String, String> {
-        let len = meta.len();
-        let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
-        let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        // Racy-clean guard: skip re-reading only when mtime is at least 2s older than now.
-        let racy_clean = mtime_ns > 0 && now_ns.saturating_sub(mtime_ns) >= 2_000_000_000;
-        let prev_retained = {
-            let cache = self.stat_cache.borrow();
-            if let Some((c_len, c_mtime, c_hash, c_ret)) = cache.get(path) {
-                if racy_clean && *c_len == len && *c_mtime == mtime_ns && (!retain || *c_ret) {
-                    return Ok(c_hash.clone());
-                }
-                (*c_ret, Some(c_hash.clone()))
-            } else { (false, None) }
-        };
-        let bytes = fs::read(path).map_err(io_error)?;
-        let hash = if retain { self.put(&bytes)? } else { revision(&bytes) };
-        let kept = retain || (prev_retained.0 && prev_retained.1.as_deref() == Some(hash.as_str()));
-        self.stat_cache.borrow_mut().insert(path.to_path_buf(), (len, mtime_ns, hash.clone(), kept));
-        Ok(hash)
+    /// True when these bytes are still stored: a checkpoint may only reuse a
+    /// cached hash when rollback can still serve the content it names.
+    pub fn retains(&self, hash: &str) -> bool {
+        self.dir.join("blobs").join(hash).is_file() || shared_blobs_dir(&self.dir).join(hash).is_file()
     }
 }
 

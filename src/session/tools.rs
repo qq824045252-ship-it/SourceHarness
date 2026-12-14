@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 #[cfg(test)]
 #[path = "write_tests.rs"]
@@ -167,14 +168,39 @@ fn create_parents(ctx: &WorkspaceContext, parent: &Path) -> Result<(), Value> {
     Ok(())
 }
 
-pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ignore) -> Result<(Vec<PathBuf>, bool), String> {
-    walk_in(root, root, limit, ignore)
+/// Why a walk stopped short of the whole tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalkStop {
+    Complete,
+    /// The tree holds more entries than the configured `max_list_entries`.
+    Limit,
+    /// A best-effort checkpoint ran out of time before the tree was walked.
+    Deadline,
 }
 
-fn walk_in(base: &Path, start: &Path, limit: usize, ignore: &super::ignore::Ignore) -> Result<(Vec<PathBuf>, bool), String> {
-    if start.is_file() { return Ok((vec![start.to_path_buf()], true)); }
+pub(crate) fn walk_capture(root: &Path, limit: usize, ignore: &super::ignore::Ignore) -> Result<(Vec<PathBuf>, bool), String> {
+    let (files, stop) = walk_capture_until(root, limit, ignore, None)?;
+    Ok((files, stop == WalkStop::Complete))
+}
+
+/// `deadline` bounds a best-effort checkpoint: a user data folder with
+/// hundreds of thousands of entries stops early instead of walking all of it
+/// before every run.
+pub(crate) fn walk_capture_until(
+    root: &Path, limit: usize, ignore: &super::ignore::Ignore, deadline: Option<Instant>,
+) -> Result<(Vec<PathBuf>, WalkStop), String> {
+    walk_in(root, root, limit, ignore, deadline)
+}
+
+fn walk_in(
+    base: &Path, start: &Path, limit: usize, ignore: &super::ignore::Ignore, deadline: Option<Instant>,
+) -> Result<(Vec<PathBuf>, WalkStop), String> {
+    if start.is_file() { return Ok((vec![start.to_path_buf()], WalkStop::Complete)); }
     let (mut files, mut pending) = (Vec::new(), vec![start.to_path_buf()]);
     while let Some(dir) = pending.pop() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok((files, WalkStop::Deadline));
+        }
         let mut children = fs::read_dir(dir).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         children.sort_by_key(|e| e.file_name());
         for entry in children {
@@ -188,13 +214,13 @@ fn walk_in(base: &Path, start: &Path, limit: usize, ignore: &super::ignore::Igno
                 pending.push(path);
             } else if kind.is_file() {
                 if ignore.ignored(&rel, false) { continue; }
-                if files.len() >= limit { return Ok((files, false)); }
+                if files.len() >= limit { return Ok((files, WalkStop::Limit)); }
                 files.push(path);
             }
         }
     }
     files.sort();
-    Ok((files, true))
+    Ok((files, WalkStop::Complete))
 }
 
 fn glob_filter_matches(pattern: &str, rel: &str) -> bool {
@@ -677,7 +703,8 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
                 let (file, path, external) = match read_target(ctx, path) { Ok(p) => p, Err(e) => return Ok(e) };
                 if file.is_dir() {
                     let ignore = super::ignore::Ignore::read(ctx.root());
-                    let (entries, complete) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
+                    let (entries, stop) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore, None)?;
+                    let complete = stop == WalkStop::Complete;
                     dir_meta = Some((entries.len(), complete));
                     let mut listing = format_directory_listing(ctx, &file, &entries);
                     if !complete { listing.push_str("... (truncated at file limit)\n"); }
@@ -794,7 +821,7 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
             let (file, rel, _) = match read_target(ctx, p) { Ok(v) => v, Err(e) => return Ok(e) };
             if file.is_dir() {
                 let ignore = super::ignore::Ignore::read(ctx.root());
-                let (files, _) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore)?;
+                let (files, _) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore, None)?;
                 let glob_pat = args.glob.as_deref().map(str::trim).filter(|g| !g.is_empty());
                 for f in files {
                     let disp = ctx.relative_display(&f);

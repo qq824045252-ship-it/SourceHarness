@@ -1758,3 +1758,170 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
     assert!(write["reason"].as_str().unwrap().contains("use exec"), "{write}");
     assert!(!sibling.join("new.txt").exists());
 }
+
+/// An entry that Windows cannot stat (a checkout can create a file whose name is
+/// the device name `NUL`) used to abort the whole run before the first model
+/// call with a bare `os error 1`. The checkpoint now skips it by name.
+#[cfg(windows)]
+#[test]
+fn an_entry_windows_cannot_stat_is_skipped_instead_of_failing_the_run() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("ok.txt"), "ok\n").unwrap();
+    fs::create_dir_all(root.path().join("sub")).unwrap();
+    fs::write(root.path().join("sub/note.txt"), "note\n").unwrap();
+    // `symlink_metadata` on the normal path resolves to the device and fails,
+    // so the literal `\\?\` path is the only way to create and remove it.
+    // Nesting it inside a subdirectory mirrors the real failure: Documents has
+    // no root `.gitignore`, so a checkout's `NUL` was never ignored.
+    let literal = format!(r"\\?\{}\sub\NUL", root.path().display());
+    fs::write(&literal, "device-named").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let revision = super::validation::save_workspace_best_effort(&ctx, &journal)
+        .expect("one unstatable entry must not fail the run-start checkpoint");
+    assert!(!revision.is_empty(), "the checkpoint must still be written");
+    let manifest: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&journal.get(&revision).unwrap()).unwrap();
+    assert_eq!(
+        manifest.keys().cloned().collect::<Vec<_>>(),
+        vec!["ok.txt".to_owned(), "sub/note.txt".to_owned()]
+    );
+
+    // Strict manifests (validate/rollback) tolerate it the same way.
+    super::validation::workspace_version(&ctx, &journal)
+        .expect("a strict workspace version must survive an unstatable entry");
+    let _ = fs::remove_file(&literal);
+}
+
+/// A workspace that cannot finish checkpointing inside its budget degrades to
+/// "no rollback checkpoints" instead of stalling every run or failing it.
+#[test]
+fn a_checkpoint_past_its_budget_degrades_instead_of_stalling() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "a\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+
+    let revision = super::validation::save_workspace_best_effort_within(
+        &ctx, &journal, std::time::Duration::ZERO,
+    ).expect("an exhausted budget must degrade, not fail");
+    assert_eq!(revision, "");
+    assert!(ctx.snapshots_disabled(), "the decision is recorded once, not retried per turn");
+    assert_eq!(super::validation::save_workspace_best_effort(&ctx, &journal).unwrap(), "");
+}
+
+/// Push a file's mtime out of the checkpoint's racy window so stat alone can
+/// decide whether it changed.
+fn age_file_mtime(path: &std::path::Path, seconds_ago: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago);
+    file.set_times(fs::FileTimes::new().set_modified(when)).unwrap();
+}
+
+/// The stat cache is the only way a hash is produced without reading the file:
+/// poisoning an entry that still matches on length and mtime must therefore
+/// reach the next manifest verbatim.
+#[test]
+fn a_stat_cache_hit_replaces_the_file_read() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("a.txt");
+    fs::write(&path, "aaaa\n").unwrap();
+    age_file_mtime(&path, 30);
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
+    let manifest = |revision: &str| -> std::collections::BTreeMap<String, String> {
+        serde_json::from_slice(&journal.get(revision).unwrap()).unwrap()
+    };
+
+    let cold = super::validation::save_workspace(&ctx, &journal).unwrap();
+    let real = manifest(&cold)["a.txt"].clone();
+
+    // Keep len+mtime valid, swap the hash, and give the swapped hash stored
+    // bytes so the retained-bytes rule still passes.
+    let poisoned = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let cache_path = root.path().join(".sourceharness/stat-cache.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    assert_eq!(cache["a.txt"]["hash"], json!(real));
+    cache["a.txt"]["hash"] = json!(poisoned);
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    fs::write(journal.dir().join("blobs").join(poisoned), b"poisoned").unwrap();
+
+    let warm = super::validation::save_workspace(&ctx, &journal).unwrap();
+    assert_eq!(manifest(&warm)["a.txt"], poisoned, "a stat match must skip the read");
+}
+
+#[test]
+fn a_changed_file_is_reread_instead_of_reusing_its_cached_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("a.txt");
+    fs::write(&path, "aaaa\n").unwrap();
+    age_file_mtime(&path, 30);
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
+    let cold = super::validation::save_workspace(&ctx, &journal).unwrap();
+    let first: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&journal.get(&cold).unwrap()).unwrap();
+
+    // Same length, later stamp: exactly what a rewrite looks like to the cache.
+    fs::write(&path, "bbbb\n").unwrap();
+    age_file_mtime(&path, 60);
+    let warm = super::validation::save_workspace(&ctx, &journal).unwrap();
+    let second: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&journal.get(&warm).unwrap()).unwrap();
+    assert_ne!(first["a.txt"], second["a.txt"]);
+    assert_eq!(second["a.txt"], super::journal::revision(b"bbbb\n"));
+}
+
+/// A reused hash is a promise that rollback can serve those bytes: when the
+/// blob is gone the checkpoint has to read the file again and store it.
+#[test]
+fn a_cached_hash_is_not_trusted_when_its_bytes_are_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("a.txt");
+    fs::write(&path, "aaaa\n").unwrap();
+    age_file_mtime(&path, 30);
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
+    let cold = super::validation::save_workspace(&ctx, &journal).unwrap();
+    let hash = serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&journal.get(&cold).unwrap()).unwrap()["a.txt"].clone();
+    let blob = journal.dir().join("blobs").join(&hash);
+    assert!(blob.is_file());
+
+    fs::remove_file(&blob).unwrap();
+    let warm = super::validation::save_workspace(&ctx, &journal).unwrap();
+    assert_eq!(warm, cold, "unchanged content must keep the same revision");
+    assert!(blob.is_file(), "the bytes the hash names must be stored again");
+}
+
+/// The user has to learn that this session has no rollback checkpoints, and
+/// has to learn it once — including after reopening the session.
+#[test]
+fn a_degraded_workspace_reports_itself_once_and_after_reopening() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "a\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
+
+    assert_eq!(
+        super::validation::save_workspace_best_effort_within(&ctx, &journal, std::time::Duration::ZERO).unwrap(),
+        ""
+    );
+    let notice = ctx.take_checkpoint_notice().expect("a degraded checkpoint must be reportable");
+    assert!(notice.contains("without rollback checkpoints"), "{notice}");
+    assert!(ctx.take_checkpoint_notice().is_none(), "one line per session, not one per turn");
+    assert_eq!(ctx.checkpoint_notice().as_deref(), Some(notice.as_str()));
+
+    journal.append(1, "user", json!({
+        "text": "go", "workspace_revision_at_start": "", "workspace_checkpoint_notice": notice,
+    })).unwrap();
+    drop(journal);
+
+    let reopened = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
+    // `Session::open` marks the context disabled before any checkpoint runs, so
+    // the notice has to be restored even then.
+    reopened.disable_snapshots();
+    assert_eq!(super::validation::save_workspace_best_effort(&reopened, &journal).unwrap(), "");
+    assert_eq!(reopened.take_checkpoint_notice().as_deref(), Some(notice.as_str()));
+}

@@ -96,6 +96,10 @@ pub enum WireEvent {
         reason: String,
         round: usize,
     },
+    Notice {
+        level: String,
+        text: String,
+    },
     WorkerMerge {
         worker: String,
         status: String,
@@ -220,6 +224,10 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
             worker: val["worker"].as_str().unwrap_or("worker").to_owned(),
             status: val["status"].as_str().unwrap_or("ok").to_owned(),
             code: val["code"].as_str().map(str::to_owned),
+        }),
+        "notice" => Some(WireEvent::Notice {
+            level: val["level"].as_str().unwrap_or("warn").to_owned(),
+            text: val["text"].as_str().unwrap_or("").to_owned(),
         }),
         "run_end" => Some(WireEvent::RunEnd {
             status: val["status"].as_str().unwrap_or("ok").to_owned(),

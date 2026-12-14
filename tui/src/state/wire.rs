@@ -339,6 +339,13 @@ impl AppState {
                 self.last_run_outcome = Some(RunOutcome::Paused { round });
                 self.push_system(format!("⏸ Paused at turn {round}: {reason}"));
             }
+            // Session-level warnings (a degraded workspace, for one) belong in
+            // the transcript, not on the kernel's stderr where the user never
+            // sees them.
+            WireEvent::Notice { level, text } => {
+                let glyph = if level == "warn" { "⚠" } else { "·" };
+                self.push_system(format!("{glyph} {text}"));
+            }
             WireEvent::WorkerMerge {
                 worker,
                 status,

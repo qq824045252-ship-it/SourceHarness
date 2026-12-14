@@ -50,7 +50,7 @@
 
 | 组 | kinds | 关键 data 字段 |
 | --- | --- | --- |
-| 输入 | `user` | `text`；恢复时带 `continuation`（`run`/`round`/`outputs`/`correction`/`carry_steering`） |
+| 输入 | `user` | `text`；`workspace_revision_at_start`（本次 run 开始时的快照 revision，空串表示本会话已停用快照）；`workspace_checkpoint_notice`（仅在停用快照时出现，说明停用原因，重开会话后据此恢复提示）；恢复时带 `continuation`（`run`/`round`/`outputs`/`correction`/`carry_steering`） |
 | 模型 | `model_request` | `round`、`input`（blob 引用，完整请求前缀） |
 | | `model_response` / `model_partial` / `model_error` / `model_rejected` | `round`、usage、错误信息 |
 | 工具 | `tool_attempt` | `operation`（如 `1.2.1`）、`round`、`call_id`、`name`、`arguments`（blob 引用） |
@@ -62,9 +62,13 @@
 | 产物 | `artifact` | `result_ref`（`r<seq>`）、`source`、`revision`（blob 引用）、`bytes` |
 | 控制 | `handoff` / `handoff_skipped`、`paused`、`steer`、`progress_nudge`、`merge_receipt` | 交接 seed、暂停原因、注入文本 |
 
-`run_start` / `run_end` / `turn_start` / `turn_complete` 是 **observer 事件**
+`run_start` / `run_end` / `turn_start` / `turn_complete` / `notice` 是 **observer 事件**
 （`src/session/events_out.rs`，供 TUI/stdio 消费），**不写入 journal**；
 journal 里 run 的边界由 `user`（含 continuation）与 `paused`/`handoff` 推断。
+
+`notice`（`level`、`text`）也是 observer 事件，承载会话级提示，例如
+“本会话已停用回滚快照”。它必须走这条通道：kernel 的 stderr 到不了 TUI 界面，
+TUI 把 `notice` 渲染成一条 `⚠` system 行。
 
 ## 5. prune 后的可回放边界
 
@@ -74,6 +78,10 @@ journal 里 run 的边界由 `user`（含 continuation）与 `paused`/`handoff` 
 - `--prune-requests`：删除**旧的** `model_request.input` 全前缀快照 blob，
   只保留最新若干份；被其他事件引用的哈希永不删除。
 - `--gc-blobs`：回收无任何事件引用的 blob。
+
+快照复用 `.sourceharness/stat-cache.json`（`len` + `mtime` → hash）时不会复用一个
+已被回收的 hash：`Journal::retains` 要求 blob 仍在，否则重新读取并写入。
+因此 gc 之后不可能出现“清单声称有内容、回滚却取不到”的记录。
 
 因此 **prune 之后 `model_request.data.input` 可能指向已删除的 blob**。
 解析器必须容忍 `FileNotFoundError`（跳过并计数，不要崩溃）；恢复/回放不依赖

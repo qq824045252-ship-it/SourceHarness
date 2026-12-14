@@ -206,6 +206,10 @@ pub trait RunObserver {
     fn on_handoff(&mut self, _event: &HandoffEvent) {}
     fn on_turn_complete(&mut self, _metrics: &TurnMetrics) {}
     fn on_paused(&mut self, _reason: &str, _round: usize) {}
+    /// One session-level line the user should read (for example "this session
+    /// runs without rollback checkpoints"). Surfaces render it as a system
+    /// message; transports without such a channel ignore it.
+    fn on_notice(&mut self, _text: &str) {}
 }
 
 #[derive(Debug, Default, Clone, Copy)]
