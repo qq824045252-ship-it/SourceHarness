@@ -26,6 +26,16 @@ const BUILT_IN: [&str; 22] = [
     "out", "release", "vendor", "artifacts", ".cache", ".turbo",
 ];
 
+/// Office applications drop transient lock files beside a document they hold
+/// open: Excel/WPS use `~$<name>`, LibreOffice uses `.~lock.<name>#`. They carry
+/// a live process handle instead of user content, so they must never enter a
+/// capture (change tracking, checkpoints, merges).
+fn is_transient_office_lock(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    name.starts_with("~$")
+        || (name.starts_with(".~lock.") && name.ends_with('#'))
+}
+
 impl Ignore {
     pub(super) fn read(root: &std::path::Path) -> Self {
         let mut rules = Vec::new();
@@ -39,6 +49,9 @@ impl Ignore {
     /// True when the relative path is excluded from capture.
     pub(super) fn ignored(&self, relative: &str, directory: bool) -> bool {
         if relative.split('/').any(|part| BUILT_IN.iter().any(|reserved| part.eq_ignore_ascii_case(reserved))) {
+            return true;
+        }
+        if !directory && is_transient_office_lock(relative) {
             return true;
         }
         self.ignored_by_gitignore(relative, directory)
@@ -151,5 +164,18 @@ mod tests {
         assert!(rules.ignored("target/debug/x", false));
         assert!(rules.ignored("node_modules/pkg/index.js", false));
         assert!(!rules.ignored("src/main.rs", false));
+    }
+
+    #[test]
+    fn ignores_office_lock_files_without_blocking_normal_office_docs() {
+        let rules = ignore("");
+        assert!(rules.ignored("~$CA-14302采样分析汇总表.xlsx", false));
+        assert!(rules.ignored("sub/~$report.docx", false));
+        assert!(rules.ignored(".~lock.sheet.xlsx#", false));
+        assert!(!rules.ignored("CA-14302采样分析汇总表.xlsx", false));
+        assert!(!rules.ignored("sub/report.docx", false));
+        // A directory that happens to be named like a lock file is still a
+        // directory the walker must descend into (its contents are filtered).
+        assert!(!rules.ignored("~$dir", true));
     }
 }

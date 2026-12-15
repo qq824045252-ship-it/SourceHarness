@@ -24,6 +24,9 @@ pub(super) const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("PYTHON_BASIC_REPL", "1"),
     ("MSYS_NO_PATHCONV", "1"),
     ("MSYS2_ARG_CONV_EXCL", "*"),
+    // ChildGuard kills the process tree on exit (KILL_ON_JOB_CLOSE / process group),
+    // which terminates officecli's background resident before flush (resident_died_dirty).
+    ("OFFICECLI_NO_AUTO_RESIDENT", "1"),
 ];
 
 /// An empty stdin that a child can read to EOF and that is not a terminal.
@@ -1159,6 +1162,62 @@ mod tests {
             text.contains("KEY=%") || text.ends_with("KEY="),
             "api key must be scrubbed: {text}"
         );
+    }
+
+    /// `officecli` auto-starts a resident process on first write and flushes it
+    /// lazily. `ChildGuard` kills the entire process tree when the exec ends, so
+    /// an implicitly started resident dies with unflushed edits. The opt-out must
+    /// reach every backend (`mini_shell`, the fallback shells, and direct argv),
+    /// and an explicit assignment written inside the command must still win.
+    #[test]
+    fn non_interactive_env_disables_officecli_auto_resident() {
+        let dir = tempfile::tempdir().unwrap();
+        fn probe<'a>(cwd: &'a Path, launch: Launch<'a>) -> RunSpec<'a> {
+            RunSpec {
+                launch,
+                cwd,
+                timeout: Duration::from_secs(10),
+                poll_interval: Duration::from_millis(20),
+                stdin: None,
+                stream_limit: 64 * 1024,
+                env_overrides: &[],
+                cancel: None,
+                on_progress: None,
+            }
+        }
+
+        let shell = "echo OFFICECLI_NO_AUTO_RESIDENT=$OFFICECLI_NO_AUTO_RESIDENT";
+        let out = run(&mut probe(dir.path(), Launch::Shell(shell))).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{:?}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OFFICECLI_NO_AUTO_RESIDENT=1");
+        #[cfg(windows)]
+        assert_eq!(out.backend, "mini_shell", "the shell probe must exercise mini_shell, not the cmd fallback");
+
+        let overridden = "OFFICECLI_NO_AUTO_RESIDENT=0 echo OFFICECLI_NO_AUTO_RESIDENT=$OFFICECLI_NO_AUTO_RESIDENT";
+        let out = run(&mut probe(dir.path(), Launch::Shell(overridden))).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{:?}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "OFFICECLI_NO_AUTO_RESIDENT=0",
+            "an explicit assignment inside the command must override the default"
+        );
+
+        #[cfg(windows)]
+        {
+            let args = ["-c".to_owned(), "import os; print(os.environ['OFFICECLI_NO_AUTO_RESIDENT'])".to_owned()];
+            let out = run(&mut probe(dir.path(), Launch::Direct { program: Path::new("python"), args: &args })).unwrap();
+            assert_eq!(out.backend, "direct");
+            assert_eq!(out.exit_code, Some(0), "{:?}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+        }
+        #[cfg(not(windows))]
+        {
+            let args = ["OFFICECLI_NO_AUTO_RESIDENT".to_owned()];
+            let out = run(&mut probe(dir.path(), Launch::Direct { program: Path::new("printenv"), args: &args })).unwrap();
+            assert_eq!(out.backend, "direct");
+            assert_eq!(out.exit_code, Some(0), "{:?}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+        }
     }
 
     #[test]

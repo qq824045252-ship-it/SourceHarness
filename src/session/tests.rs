@@ -990,6 +990,25 @@ fn read_only_exec_skips_workspace_snapshots_and_reports_no_change() {
     assert_eq!(result["changed"], json!([]), "{result}");
 }
 
+/// Excel/WPS scatter `~$<name>` lock files beside an open workbook; they hold a
+/// live process handle, not user content. Change tracking, checkpoints, and
+/// rollback must ignore them while still reporting the real document.
+#[test]
+fn exec_receipt_does_not_report_transient_office_lock_files() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
+    let command = "echo ok > report.xlsx && echo lock > '~$report.xlsx'";
+    let result = super::exec::run(
+        &ctx, &mut journal, 1, "1.1.1", &json!({"command": command}),
+        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
+    ).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert!(root.path().join("report.xlsx").is_file(), "the command must write the document");
+    assert!(root.path().join("~$report.xlsx").is_file(), "the command must write the lock file");
+    assert_eq!(result["changed"], json!(["report.xlsx"]), "{result}");
+}
+
 #[test]
 fn exec_rejects_recursive_scan_of_an_ignored_build_directory() {
     let root = tempfile::tempdir().unwrap();

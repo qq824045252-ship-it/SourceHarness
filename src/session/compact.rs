@@ -15,6 +15,7 @@ macro_rules! instructions_with_host {
             "Batch independent read-only inspections in parallel in a single turn (multiple read/search calls or combined shell checks) instead of one call per turn. ",
             "Prefer read over shell grep/cat/sed: read(path=\".\") lists workspace files, read(paths=[...]) batches up to 32 files, and read(path=\"...\", pattern=\"...\", regex=true, ignore_case=true, context_lines=3, glob=\"*.rs\") searches with context; read headers report line count, bytes, and line endings (lf/crlf). ",
             "Prefer edit for targeted updates to existing files (including atomic multi-file changesets via files=[...]), and write for creating new files or full rewrites; clean up any temporary files you create. ",
+            "Workspace files (including binary documents such as .xlsx/.docx) are checkpointed automatically; use rollback(paths=[...]) to undo bad edits instead of creating manual _bak copies in the workspace. ",
             "Use exec with command (already cwd at workspace root—no need to prepend cd <root>; built-in cross-platform POSIX shell with chains, pipes, redirections, ~, and globs) or argv=[\"program\", ...] for direct execution without shell quoting (never wrap bash/sh in argv); pass stdin (e.g. command=\"python -\", stdin=\"...\") for inline scripts. ",
             "If the user explicitly requests a strict output format (such as raw JSON), match it exactly; otherwise respond clearly and concisely with what you changed and verified.",
             $host
@@ -24,7 +25,7 @@ macro_rules! instructions_with_host {
 
 #[cfg(target_os = "windows")]
 pub(super) const INSTRUCTIONS: &str = instructions_with_host!(
-    " Host OS: Windows (native toolchain; exec command runs a built-in POSIX shell—use native Windows tools and paths rather than WSL, /mnt/c, or /tmp temp files; pass stdin instead of heredoc << EOF scripts)."
+    " Host OS: Windows (native toolchain; exec command runs a built-in POSIX shell—use native Windows tools and paths rather than WSL, /mnt/c, or /tmp temp files; native Windows commands take single-slash flags like /F rather than Git Bash //F; pass stdin instead of heredoc << EOF scripts)."
 );
 #[cfg(target_os = "macos")]
 pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: macOS.");
