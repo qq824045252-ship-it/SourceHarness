@@ -1,5 +1,24 @@
 # Changelog
 
+## v3.0.1 — 2026-12-16
+
+### Fixed
+
+- `skills.rs`: when `SOURCE_HARNESS_HOME` is explicitly set,
+  `load_for_workspace_with_filter` skips `~/.agents/skills` (matching
+  `AGENTS.md` discovery) so isolated homes do not see the host user's skills.
+- `skills.rs`: flow-map metadata parsing tracks nested `{ ... }` brace depth
+  and no longer truncates at the first inner `}`; commas inside nested maps
+  stay in the value.
+- `mcp.rs`: workspace partial `mcpServers` overrides only merge into entries
+  that survived inheritance (`inherit_global: false` can no longer be
+  bypassed); an unmatched partial override is skipped with a warning. An
+  omitted `disabled` field now keeps the inherited value instead of silently
+  re-enabling the server.
+- `session/compact.rs`: batch `read(paths=[...])` caps total inline image bytes
+  per call at 8 MiB; images beyond that budget degrade to a text hint with no
+  delivered range, avoiding HTTP 413 on oversized multimodal requests.
+
 ## v3.0.0 — 2026-12-16
 
 ### Added
