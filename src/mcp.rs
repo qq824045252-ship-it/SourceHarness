@@ -36,6 +36,65 @@ pub struct McpServerConfig {
     pub disabled: bool,
 }
 
+/// Internal deserialization shape of `mcp.json`. `disabled` is optional here
+/// so a partial workspace override can distinguish "not specified" (keep the
+/// inherited value) from an explicit `false`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawMcpConfigFile {
+    inherit_global: Option<bool>,
+    enable: Vec<String>,
+    disable: Vec<String>,
+    #[serde(rename = "mcpServers", alias = "mcp_servers", alias = "servers")]
+    mcp_servers: BTreeMap<String, RawMcpServerConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawMcpServerConfig {
+    command: Option<String>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    cwd: Option<String>,
+    url: Option<String>,
+    headers: BTreeMap<String, String>,
+    timeout_secs: Option<u64>,
+    disabled: Option<bool>,
+}
+
+impl RawMcpServerConfig {
+    fn into_config(self) -> McpServerConfig {
+        McpServerConfig {
+            command: self.command,
+            args: self.args,
+            env: self.env,
+            cwd: self.cwd,
+            url: self.url,
+            headers: self.headers,
+            timeout_secs: self.timeout_secs,
+            disabled: self.disabled.unwrap_or(false),
+        }
+    }
+
+    /// Merge the fields this partial override explicitly sets into `base`.
+    fn merge_into(self, base: &mut McpServerConfig) {
+        if !self.args.is_empty() {
+            base.args = self.args;
+        }
+        base.env.extend(self.env);
+        base.headers.extend(self.headers);
+        if self.cwd.is_some() {
+            base.cwd = self.cwd;
+        }
+        if self.timeout_secs.is_some() {
+            base.timeout_secs = self.timeout_secs;
+        }
+        if let Some(disabled) = self.disabled {
+            base.disabled = disabled;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct McpConfigFile {
@@ -66,7 +125,11 @@ impl McpConfigFile {
         if let Some(ref gpath) = global_path {
             if gpath.is_file() {
                 let cfg = read_mcp_file(gpath)?;
-                global_servers.extend(cfg.mcp_servers);
+                global_servers.extend(
+                    cfg.mcp_servers
+                        .into_iter()
+                        .map(|(name, raw)| (name, raw.into_config())),
+                );
             }
         }
 
@@ -111,24 +174,20 @@ impl McpConfigFile {
                 let has_endpoint = ws_srv.command.as_deref().is_some_and(|s| !s.trim().is_empty())
                     || ws_srv.url.as_deref().is_some_and(|s| !s.trim().is_empty());
                 if !has_endpoint {
-                    if let Some(base) = global_servers.get(&name) {
-                        let mut combined = base.clone();
-                        if !ws_srv.args.is_empty() {
-                            combined.args = ws_srv.args;
-                        }
-                        combined.env.extend(ws_srv.env);
-                        combined.headers.extend(ws_srv.headers);
-                        if ws_srv.cwd.is_some() {
-                            combined.cwd = ws_srv.cwd;
-                        }
-                        if ws_srv.timeout_secs.is_some() {
-                            combined.timeout_secs = ws_srv.timeout_secs;
-                        }
-                        combined.disabled = ws_srv.disabled;
+                    // Partial overrides only extend an entry that actually survived
+                    // the inheritance step (`inherit_global: false` must not be
+                    // bypassed by re-adding a global server this way).
+                    if let Some(mut combined) = merged.get(&name).cloned() {
+                        ws_srv.merge_into(&mut combined);
                         merged.insert(name, combined);
-                        continue;
+                    } else {
+                        warnings.push(format!(
+                            "Workspace mcp.json partially overrides MCP server `{name}` without `command` or `url`, but it is not inherited or enabled; skipping."
+                        ));
                     }
+                    continue;
                 }
+                let ws_srv = ws_srv.into_config();
                 if let Some(cmd) = ws_srv.command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     let same_as_global = global_servers
                         .get(&name)
@@ -168,7 +227,7 @@ impl McpConfigFile {
     }
 }
 
-fn read_mcp_file(path: &Path) -> Result<McpConfigFile, String> {
+fn read_mcp_file(path: &Path) -> Result<RawMcpConfigFile, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("Invalid `{}`: {e}", path.display()))
@@ -993,5 +1052,87 @@ for line in sys.stdin:
         assert!(cfg2.mcp_servers["slack"].disabled, "disable list must win over partial mcpServers override");
         assert!(!cfg2.mcp_servers["sentry"].disabled);
         assert!(cfg2.warnings.is_empty(), "{:?}", cfg2.warnings);
+    }
+
+    #[test]
+    fn inherit_global_false_is_not_bypassed_by_a_partial_override() {
+        let global = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(
+            global.path().join("mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "github": {
+                        "command": "npx",
+                        "args": ["-y", "server-github"],
+                        "env": {"GITHUB_TOKEN": "ghp_secret"},
+                        "disabled": true
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let ws_dir = ws.path().join(".sourceharness");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            ws_dir.join("mcp.json"),
+            r#"{
+                "inherit_global": false,
+                "mcpServers": {
+                    "github": {"env": {"GITHUB_REPO": "org/repo"}}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = McpConfigFile::load_with_global(ws.path(), Some(global.path())).unwrap();
+        assert!(
+            cfg.mcp_servers.is_empty(),
+            "partial override bypassed inherit_global: {:?}",
+            cfg.mcp_servers
+        );
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("github") && w.contains("skipping")),
+            "missing not-inherited warning: {:?}",
+            cfg.warnings
+        );
+    }
+
+    #[test]
+    fn partial_override_preserves_global_disabled_unless_explicitly_set() {
+        let global = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(
+            global.path().join("mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "github": {"command": "npx", "args": ["-y", "github"], "disabled": true},
+                    "slack": {"command": "npx", "args": ["-y", "slack"], "disabled": false}
+                }
+            }"#,
+        )
+        .unwrap();
+        let ws_dir = ws.path().join(".sourceharness");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            ws_dir.join("mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "github": {"env": {"GITHUB_REPO": "org/repo"}},
+                    "slack": {"args": ["-y", "slack-override"], "disabled": true}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = McpConfigFile::load_with_global(ws.path(), Some(global.path())).unwrap();
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        let github = &cfg.mcp_servers["github"];
+        assert!(github.disabled, "omitted disabled must keep the global disabled: true");
+        assert_eq!(github.env.get("GITHUB_REPO").map(String::as_str), Some("org/repo"));
+        assert_eq!(github.command.as_deref(), Some("npx"));
+        let slack = &cfg.mcp_servers["slack"];
+        assert!(slack.disabled, "explicit disabled: true must win over inherited disabled: false");
+        assert_eq!(slack.args, vec!["-y", "slack-override"]);
     }
 }

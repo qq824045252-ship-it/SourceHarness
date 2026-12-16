@@ -97,8 +97,15 @@ impl SkillRegistry {
     }
 
     pub fn load_for_workspace_with_filter(root: &Path, filter: &SkillFilter) -> Self {
+        let custom_home = std::env::var_os("SOURCE_HARNESS_HOME")
+            .filter(|v| !v.is_empty())
+            .is_some();
         let global_sh = global_config_dir().map(|d| d.join("skills"));
-        let global_agents = user_home_dir().map(|h| h.join(".agents").join("skills"));
+        let global_agents = if custom_home {
+            None
+        } else {
+            user_home_dir().map(|h| h.join(".agents").join("skills"))
+        };
         Self::load_with_dirs(root, global_sh.as_deref(), global_agents.as_deref(), filter)
     }
 
@@ -868,10 +875,12 @@ fn parse_flow_map(raw: &str) -> Vec<(String, String)> {
     let Some(after_open) = trimmed.strip_prefix('{') else {
         return Vec::new();
     };
-    // Find matching closing `}` outside single/double quotes.
+    // Find matching closing `}` outside single/double quotes, skipping nested
+    // `{ ... }` maps so an inner brace cannot terminate the outer map early.
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut brace_depth = 0usize;
     let mut close_idx = None;
     let mut chars = after_open.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
@@ -898,9 +907,13 @@ fn parse_flow_map(raw: &str) -> Vec<(String, String)> {
         match ch {
             '"' => in_double = true,
             '\'' => in_single = true,
+            '{' => brace_depth += 1,
             '}' => {
-                close_idx = Some(idx);
-                break;
+                if brace_depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+                brace_depth -= 1;
             }
             _ => {}
         }
@@ -910,12 +923,14 @@ fn parse_flow_map(raw: &str) -> Vec<(String, String)> {
         None => after_open,
     };
 
-    // Split top-level `,` separators outside quotes.
+    // Split top-level `,` separators outside quotes; commas inside nested
+    // `{ ... }` maps belong to the value, not to the outer map.
     let mut entries = Vec::new();
     let mut start = 0usize;
     in_single = false;
     in_double = false;
     escaped = false;
+    brace_depth = 0;
     let mut iter = inner.char_indices().peekable();
     while let Some((idx, ch)) = iter.next() {
         if in_double {
@@ -941,7 +956,9 @@ fn parse_flow_map(raw: &str) -> Vec<(String, String)> {
         match ch {
             '"' => in_double = true,
             '\'' => in_single = true,
-            ',' => {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ',' if brace_depth == 0 => {
                 if let Some(kv) = parse_flow_entry(&inner[start..idx]) {
                     entries.push(kv);
                 }
@@ -1109,6 +1126,18 @@ mod tests {
         assert_eq!(meta2.metadata.get("x-cli-bin").map(String::as_str), Some("nsh"));
         assert_eq!(meta2.metadata.get("note").map(String::as_str), Some("a, b: 'c'"));
         assert_eq!(&flow_doc[meta2.body_offset..], "# 标题\r\n中文说明段落\r\n");
+    }
+
+    #[test]
+    fn flow_map_metadata_survives_nested_braces() {
+        let nested_doc = "---\nname: nested-flow\ndescription: Nested flow map\nmetadata: { outer: { inner: \"x\", deep: { k: v, n: 1 } }, tail: last } # trailing\n---\nBody\n";
+        let meta = parse_skill_metadata(nested_doc);
+        assert_eq!(meta.name.as_deref(), Some("nested-flow"));
+        assert_eq!(
+            meta.metadata.get("outer").map(String::as_str),
+            Some("{ inner: \"x\", deep: { k: v, n: 1 } }")
+        );
+        assert_eq!(meta.metadata.get("tail").map(String::as_str), Some("last"));
     }
 
     #[test]

@@ -33,6 +33,11 @@ pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: macOS."
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: Linux.");
 const MAX_READ_PATHS: usize = 32;
+/// Total inline image bytes attached to a single tool response (e.g. a batch
+/// `read(paths=[...])`). Individual images are capped by `MAX_IMAGE_BYTES`;
+/// this caps the sum so several large images cannot blow past the transport's
+/// request body limit (HTTP 413).
+const MAX_INLINE_IMAGE_BYTES_PER_CALL: usize = 8 * 1024 * 1024;
 /// Single source of truth for the `job wait` cap: the model-visible schema
 /// and the session's clamp must agree (the 12-09 archive showed a stale
 /// hard-coded limit text drifting from the kernel).
@@ -302,6 +307,7 @@ pub(super) fn present_with_vision(tool: &str, result: &Value, warning: Option<&V
     let budget = MAX_RESPONSE_BYTES.saturating_sub(footer.len());
     let mut shown_ranges = Vec::new();
     let mut image_blocks: Vec<Value> = Vec::new();
+    let mut inline_image_bytes: usize = 0;
     let text = if let Some(files) = result["files"].as_array().filter(|_| tool == "read") {
         let batch_budget = budget.min(32_768);
         let mut text = String::new();
@@ -310,7 +316,7 @@ pub(super) fn present_with_vision(tool: &str, result: &Value, warning: Option<&V
             if i > 0 { text.push_str("\n\n"); }
             let bytes = batch_budget.saturating_sub(text.len() + 2 * (files.len() - 1 - i)) / (files.len() - i);
             let (part, delivered) = if file["status"] == "ok" && file["kind"] == "image" {
-                present_image_entry(file, vision_enabled, &mut image_blocks)
+                present_image_entry(file, vision_enabled, &mut image_blocks, &mut inline_image_bytes)
             } else {
                 result_text(tool, file, bytes)
             };
@@ -321,7 +327,7 @@ pub(super) fn present_with_vision(tool: &str, result: &Value, warning: Option<&V
         }
         text
     } else if tool == "read" && result["status"] == "ok" && result["kind"] == "image" {
-        let (part, delivered) = present_image_entry(result, vision_enabled, &mut image_blocks);
+        let (part, delivered) = present_image_entry(result, vision_enabled, &mut image_blocks, &mut inline_image_bytes);
         if let Some(shown) = delivered.filter(|&n| n > 0) {
             let start = result["range"]["byte_start"].as_u64().unwrap_or(0) as usize;
             if result["source"]["kind"] == "workspace" && result["deduped"] != true {
@@ -351,7 +357,12 @@ pub(super) fn present_with_vision(tool: &str, result: &Value, warning: Option<&V
     Presented { text: output, shown_ranges }
 }
 
-fn present_image_entry(result: &Value, vision_enabled: bool, image_blocks: &mut Vec<Value>) -> (String, Option<usize>) {
+fn present_image_entry(
+    result: &Value,
+    vision_enabled: bool,
+    image_blocks: &mut Vec<Value>,
+    inline_image_bytes: &mut usize,
+) -> (String, Option<usize>) {
     let summary = result["content"].as_str().unwrap_or("").to_owned();
     if result["deduped"] == true || result["image_omitted"] == true {
         return (summary, None);
@@ -360,8 +371,18 @@ fn present_image_entry(result: &Value, vision_enabled: bool, image_blocks: &mut 
         return (format!("{summary} [image content omitted: vision disabled for current model]"), None);
     }
     if let Some(data_url) = result["image"]["data_url"].as_str() {
-        image_blocks.push(json!({"type": "input_image", "image_url": data_url}));
         let bytes = result["image"]["bytes"].as_u64().map(|n| n as usize);
+        let next_total = inline_image_bytes.saturating_add(bytes.unwrap_or(0));
+        if next_total > MAX_INLINE_IMAGE_BYTES_PER_CALL {
+            return (
+                format!(
+                    "{summary} [image omitted: inline image bytes for this call would exceed the {MAX_INLINE_IMAGE_BYTES_PER_CALL} byte total limit — read this image on its own or resize it]"
+                ),
+                None,
+            );
+        }
+        *inline_image_bytes = next_total;
+        image_blocks.push(json!({"type": "input_image", "image_url": data_url}));
         return (summary, bytes);
     }
     (summary, None)
@@ -941,5 +962,40 @@ mod tests {
         let obs = batch_observations(&[over.clone(), txt.clone()], &[None, Some((0, 11))]);
         assert_eq!(obs.len(), 1, "oversized omitted image must be skipped in batch_observations: {obs:?}");
         assert_eq!(obs[0]["path"], "notes.txt");
+    }
+
+    #[test]
+    fn batch_read_caps_total_inline_image_bytes() {
+        let image = |name: &str, bytes: usize| json!({
+            "status": "ok",
+            "kind": "image",
+            "source": {"kind": "workspace", "path": name},
+            "range": {"byte_start": 0, "byte_end": bytes},
+            "content": format!("{name:?} (image image/png, {bytes}B, r1)"),
+            "image": {"mime_type": "image/png", "bytes": bytes, "data_url": "data:image/png;base64,AAAA"},
+        });
+        let three_mib = 3 * 1024 * 1024;
+        let batch = json!({
+            "status": "ok",
+            "files": [image("a.png", three_mib), image("b.png", three_mib), image("c.png", three_mib)],
+        });
+        let presented = present_with_vision("read", &batch, None, true);
+        let parts = presented.text.as_array().expect("batch with images must return blocks");
+        assert_eq!(parts.len(), 3, "only the two images within the per-call total stay inline: {parts:?}");
+        let text = parts[0]["text"].as_str().unwrap();
+        assert!(text.contains("total limit"), "{text}");
+        assert_eq!(presented.shown_ranges.len(), 3);
+        assert_eq!(presented.shown_ranges[0], Some((0, three_mib)));
+        assert_eq!(presented.shown_ranges[1], Some((0, three_mib)));
+        assert_eq!(presented.shown_ranges[2], None, "degraded image must have delivered=None");
+
+        // Two 3 MiB images fit under the 8 MiB per-call cap and both stay inline.
+        let two = json!({
+            "status": "ok",
+            "files": [image("a.png", three_mib), image("b.png", three_mib)],
+        });
+        let both = present_with_vision("read", &two, None, true);
+        assert_eq!(both.text.as_array().unwrap().len(), 3, "two 3 MiB images must both stay inline");
+        assert!(both.shown_ranges.iter().all(Option::is_some));
     }
 }

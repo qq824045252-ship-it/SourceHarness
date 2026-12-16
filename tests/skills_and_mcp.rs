@@ -279,3 +279,43 @@ fn agent_injects_global_and_workspace_agents_md_and_respects_isolation() {
     assert!(out2.status.success(), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
     assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "ok-ws-only");
 }
+
+#[test]
+fn custom_source_harness_home_skips_agents_skills_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let sh_home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+
+    // A fake OS home with ~/.agents/skills that must be skipped when
+    // SOURCE_HARNESS_HOME is explicitly set (matching AGENTS.md behavior).
+    let agents_skill = home.path().join(".agents/skills/agents-only");
+    fs::create_dir_all(&agents_skill).unwrap();
+    fs::write(
+        agents_skill.join("SKILL.md"),
+        "---\nname: agents-only\ndescription: From ~/.agents/skills.\n---\nBody\n",
+    )
+    .unwrap();
+
+    let sh_skill = sh_home.path().join("skills/sh-only");
+    fs::create_dir_all(&sh_skill).unwrap();
+    fs::write(
+        sh_skill.join("SKILL.md"),
+        "---\nname: sh-only\ndescription: From SOURCE_HARNESS_HOME/skills.\n---\nBody\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["skills", "check", "--root", ws.path().to_str().unwrap()])
+        .env("SOURCE_HARNESS_HOME", sh_home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stdout: {stdout} stderr: {stderr}");
+    assert!(
+        stdout.contains("1 skill(s)"),
+        "expected only the SOURCE_HARNESS_HOME skill (agents skills skipped): {stdout}"
+    );
+}
