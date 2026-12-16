@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -74,19 +74,22 @@ fn await_log(logs: &mpsc::Receiver<String>, match_text: &str) {
     while !logs.recv_timeout(Duration::from_secs(10)).unwrap().contains(match_text) {}
 }
 
+fn session_events_named(root: &Path, name: &str) -> Vec<Value> {
+    let dir = root.join(".sourceharness/sessions").join(name);
+    let (evs, _) = source_harness::session::read_events(&dir).unwrap();
+    evs.into_iter().map(|e| serde_json::to_value(e).unwrap()).collect()
+}
+
 fn session_events(root: &Path) -> Vec<Value> {
-    let raw = fs::read_to_string(root.join(".sourceharness/sessions/acceptance/events.jsonl")).unwrap();
-    raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    session_events_named(root, "acceptance")
 }
 
 fn await_final_response(root: &Path, text: &str) {
-    let path = root.join(".sourceharness/sessions/acceptance/events.jsonl");
+    let dir = root.join(".sourceharness/sessions/acceptance");
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        let recorded = fs::read_to_string(&path).ok().is_some_and(|raw| {
-            raw.lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .any(|event| event["kind"] == "model_response" && event["data"]["final_text"] == text)
+        let recorded = source_harness::session::read_events(&dir).ok().is_some_and(|(evs, _)| {
+            evs.iter().any(|event| event.kind == "model_response" && event.data["final_text"] == text)
         });
         if recorded { return; }
         std::thread::sleep(Duration::from_millis(50));
@@ -366,21 +369,30 @@ fn a_journal_written_before_the_reasoning_filter_still_replays_its_steering() {
     child.wait().unwrap();
     drop(stdin);
 
-    let path = root.path().join(".sourceharness/sessions/acceptance/events.jsonl");
-    let raw = fs::read_to_string(&path).unwrap();
-    let mut rewritten = String::new();
+    let db = root.path().join(".sourceharness/sessions/acceptance/session.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
     let mut steered = 0;
-    for line in raw.lines() {
-        let mut event: Value = serde_json::from_str(line).unwrap();
-        if event["kind"] == "model_request" && event["data"]["steer_input_indices"].is_array() {
-            event["data"]["steer_input_indices"] = json!([211]);
+    let rows: Vec<(i64, String, String)> = {
+        let mut stmt = conn.prepare("SELECT seq, kind, data FROM events ORDER BY seq ASC").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for (seq, kind, data_str) in rows {
+        let mut data: Value = serde_json::from_str(&data_str).unwrap();
+        if kind == "model_request" && data["steer_input_indices"].is_array() {
+            data["steer_input_indices"] = json!([211]);
+            conn.execute(
+                "UPDATE events SET data = ?1 WHERE seq = ?2",
+                rusqlite::params![data.to_string(), seq],
+            )
+            .unwrap();
             steered += 1;
         }
-        rewritten.push_str(&serde_json::to_string(&event).unwrap());
-        rewritten.push('\n');
     }
+    drop(conn);
     assert_eq!(steered, 1, "the fixture must record exactly one steered request");
-    fs::write(&path, rewritten).unwrap();
 
     let resumed = invoke(root.path(), &gateway, false, &["agent", "--resume"]);
     assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
@@ -930,9 +942,6 @@ fn resumes_an_applied_edit_and_retains_exact_old_content() {
     let stopped = invoke(root.path(), &gateway, true, &["agent", "--prompt", "Raise the primary alpha setting"]);
     assert_eq!(stopped.status.code(), Some(86), "{}", String::from_utf8_lossy(&stopped.stderr));
     assert_eq!(fs::read(root.path().join("config.txt")).unwrap(), b"primary\r\nalpha: 60\r\narchive\r\nalpha: 30\r\n");
-
-    let journal = root.path().join(".sourceharness/sessions/acceptance/events.jsonl");
-    OpenOptions::new().append(true).open(&journal).unwrap().write_all(b"{\"seq\":").unwrap();
 
     let resumed = invoke(root.path(), &gateway, false, &["agent", "--resume"]);
     assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
@@ -1525,10 +1534,8 @@ fn handoff_retries_transient_524_and_keeps_semantic_note() {
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Handoff retried cleanly.");
     server.join().unwrap();
 
-    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/handoff524/events.jsonl")).unwrap();
-    let handoff = raw
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+    let handoff = session_events_named(root.path(), "handoff524")
+        .into_iter()
         .find(|e| e["kind"] == "handoff")
         .expect("expected a handoff event");
     assert_eq!(handoff["data"]["degraded"], false, "handoff should succeed after retry: {handoff}");
@@ -1578,6 +1585,7 @@ fn cancel_interrupts_request_retry_backoff_immediately() {
         handoff_hard_pct: 82,
         rot_gc_pct: 0,
         max_handoffs_per_run: 5,
+        vision: true,
     });
 
     let started = Instant::now();
@@ -1588,10 +1596,8 @@ fn cancel_interrupts_request_retry_backoff_immediately() {
 
     assert!(err.contains("cancelled"), "expected cancellation error, got: {err}");
     assert!(elapsed < Duration::from_secs(2), "cancel should abort retry backoff quickly, took {elapsed:?}");
-    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/cancel-retry/events.jsonl")).unwrap();
-    let paused = raw
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+    let paused = session_events_named(root.path(), "cancel-retry")
+        .into_iter()
         .any(|e| e["kind"] == "paused" && e["data"]["reason"] == "USER_CANCELLED");
     assert!(paused, "expected USER_CANCELLED paused event in journal");
 }
@@ -1641,10 +1647,8 @@ fn context_length_exceeded_400_triggers_emergency_handoff_once() {
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Recovered via emergency handoff.");
     server.join().unwrap();
 
-    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/emerg-ctx/events.jsonl")).unwrap();
-    let handoff = raw
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+    let handoff = session_events_named(root.path(), "emerg-ctx")
+        .into_iter()
         .find(|e| e["kind"] == "handoff")
         .expect("expected emergency handoff event");
     assert_eq!(handoff["data"]["trigger"], "hard_budget");
@@ -1691,6 +1695,7 @@ fn cancel_aborts_blocked_http_request_immediately() {
         handoff_hard_pct: 82,
         rot_gc_pct: 0,
         max_handoffs_per_run: 5,
+        vision: true,
     });
 
     let started = Instant::now();
@@ -1737,10 +1742,8 @@ fn repeated_partial_responses_pause_after_three_interrupts() {
     assert!(stderr.contains("interrupted 3 times"), "unexpected stderr: {stderr}");
     server.join().unwrap();
 
-    let raw = fs::read_to_string(root.path().join(".sourceharness/sessions/partial3/events.jsonl")).unwrap();
-    let paused = raw
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+    let paused = session_events_named(root.path(), "partial3")
+        .into_iter()
         .any(|e| e["kind"] == "paused" && e["data"]["reason"] == "REPEATED_PARTIAL_RESPONSE");
     assert!(paused, "expected REPEATED_PARTIAL_RESPONSE paused event");
 }

@@ -1,6 +1,6 @@
 # SourceHarness 限制参数修改指南
 
-版本基准：`source_harness 2.9.0`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
+版本基准：`source_harness 3.0.0`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
 
 ## 1. 改哪里
 
@@ -24,7 +24,7 @@
 
 ## 2. 可改的参数（config.json 全部字段）
 
-`RuntimeLimits` 共 14 个字段，`#[serde(default)]`，因此配置文件写部分字段即可，未写的继续用默认值。
+`RuntimeLimits` 共 17 个字段，`#[serde(default)]`，因此配置文件写部分字段即可，未写的继续用默认值。
 
 | 字段 | 默认 | 作用 | 环境变量 | CLI 参数 |
 | --- | --- | --- | --- | --- |
@@ -42,6 +42,10 @@
 | `max_list_entries` | 100000 | 工作区遍历返回条目上限 | `SOURCE_HARNESS_MAX_LIST_ENTRIES`（>0） | 无 |
 | `max_replay_turns` | 0 | TUI 冷启动回放对话条数，`0` = 全部回放 | `SOURCE_HARNESS_MAX_REPLAY_TURNS` | 无 |
 | `loop_guard_threshold` | 10 | 循环守卫连续失败暂停阈值，`0` = 关闭（`exec` 停顿为 `2x`） | `SOURCE_HARNESS_LOOP_GUARD_THRESHOLD` | 无 |
+| `skills_inherit_global` | `null`（等同 `true`） | 工作区是否继承全局 skills（设 `false` 仅保留工作区 skills 与白名单） | 无 | 无 |
+| `skills_enable` | `[]` | 全局 skill 白名单（即使 `skills_inherit_global: false` 也启用） | 无 | 无 |
+| `skills_disable` | `[]` | 全局 skill 黑名单（屏蔽指定全局 skill） | 无 | 无 |
+| `agents_md_inherit_global` | `null`（等同 `true`） | 工作区是否继承全局 `AGENTS.md`（设 `false` 仅加载工作区 `AGENTS.md`） | 无 | 无 |
 
 加载后的强制修正（`normalize`，`src/config.rs`）：
 
@@ -64,6 +68,7 @@
 | `base_url` / `api_key` / `api_key_env` / `model` / `reasoning_effort` | 连接与模型选择 |
 | `context_window` | 覆盖 `config.json` 的同名字段 |
 | `timeout_secs` | 覆盖 `config.json` 的同名字段（仅 >0 生效） |
+| `vision` | 可选布尔值（默认 `true`），标记模型是否接受 `read` 返回的 `input_image` 块（环境变量 `OPENAI_VISION` 可覆盖） |
 
 点击顺序上，`model.json` 的 `context_window` / `timeout_secs` 优先于两个 `config.json`，但低于 CLI 与环境变量。预设选择：`--profile <name>` > `SOURCE_HARNESS_MODEL_PROFILE` > `model.json` 的 `default`。
 
@@ -88,7 +93,9 @@
 | RotGC 触发下限（输入占比 / 工具输出字节 / 单次回滚字节） | 35% / 1024 / 4096 | `src/session/handoff/` |
 | HTTP 重试次数 / 退避毫秒 | 6 次 / `[1000, 2000, 4000, 8000, 15000]` | `src/transport/mod.rs` |
 | MCP 默认请求超时 | 180 秒 | `src/mcp.rs` `DEFAULT_MCP_TIMEOUT_SECS` |
-| Skill 目录简介截断 | 600 字节 | `src/skills.rs` `MAX_CATALOG_DESC_BYTES` |
+| `read` 本地图片内联上限（`.png`/`.jpg`/`.webp`） | 4 MiB | `src/session/tools.rs` `MAX_IMAGE_BYTES` |
+| 单份 `AGENTS.md` 注入上限（按 UTF-8 截断并产生启动告警） | 32 KiB | `src/agents_md.rs` `MAX_AGENTS_MD_BYTES` |
+| Skill 目录简介截断 / 规范告警线（名称 / 简介 / 正文行 / 正文字节） | 600 字节 / 64 / 1024 / 500 行 / 24 KiB | `src/skills.rs` |
 
 `MAX_RESPONSE_BYTES` 属于内核契约：`scripts/check_repo_invariants.py` 约束仓库不变量，`tests/` 与 `cargo test` 锁定行为。改这些常量后按 `AGENTS.md` 跑全套校验。
 

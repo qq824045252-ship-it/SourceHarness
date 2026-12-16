@@ -311,6 +311,9 @@ impl Agent {
                 return Err(RpcError::internal(err));
             }
         };
+        for warning in session.startup_warnings() {
+            eprintln!("[warn] {warning}");
+        }
 
         let mut session_id = created.name.clone();
         while self.sessions.contains_key(&session_id) {
@@ -349,6 +352,9 @@ impl Agent {
         self.options.overrides.apply(&mut config);
         let session = Session::open_with_mcp(root, &session_id, Options::default(), mcp)
             .map_err(RpcError::internal)?;
+        for warning in session.startup_warnings() {
+            eprintln!("[warn] {warning}");
+        }
         let cancel = session.cancel_handle();
         self.sessions.insert(
             session_id,

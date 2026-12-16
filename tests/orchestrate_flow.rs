@@ -127,6 +127,7 @@ fn gateway_cfg(url: String) -> GatewayConfig {
         handoff_hard_pct: 82,
         max_handoffs_per_run: 12,
         rot_gc_pct: 40,
+        vision: true,
     }
 }
 

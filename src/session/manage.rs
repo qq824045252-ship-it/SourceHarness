@@ -1,10 +1,11 @@
 use super::branch::{read_branch_info, BranchInfo};
-use super::journal::{atomic_write_durable, read_events, sync_dir, Event};
+use super::journal::{blob_stats, db_path, delete_blobs_in_db, event_count_quick, has_db, init_empty_db, read_events, Event, Journal};
+use super::write_atomic;
 use crate::budget::truncate_utf8_bytes;
 use crate::workspace::canonicalize_clean;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -47,7 +48,6 @@ pub struct SessionMetaFile {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CachedJournalSummary {
-    pub events_bytes: u64,
     pub updated_ms: u64,
     pub auto_title: Option<String>,
     pub event_count: usize,
@@ -121,22 +121,20 @@ pub struct PruneOptions {
     pub keep_recent: Option<usize>,
     pub empty_only: bool,
     pub archived_only: bool,
-    pub gc_shared_blobs: bool,
     pub prune_request_blobs: bool,
     pub dry_run: bool,
 }
 
 impl PruneOptions {
     /// Safe default retention policy: keep pinned sessions and the 10 most recent
-    /// sessions, remove older sessions past 14 days, reclaim redundant full-prefix
-    /// `model_request` input blobs, and GC unreferenced blobs.
+    /// sessions, remove older sessions past 14 days, and reclaim redundant full-prefix
+    /// `model_request` input blobs.
     pub fn default_policy(dry_run: bool) -> Self {
         Self {
             older_than_days: Some(14),
             keep_recent: Some(10),
             empty_only: false,
             archived_only: false,
-            gc_shared_blobs: true,
             prune_request_blobs: true,
             dry_run,
         }
@@ -148,12 +146,6 @@ pub struct PruneReport {
     pub dry_run: bool,
     pub deleted_sessions: Vec<String>,
     pub freed_session_bytes: u64,
-    pub pruned_shared_blobs: usize,
-    pub freed_shared_blob_bytes: u64,
-    #[serde(default)]
-    pub pruned_local_blobs: usize,
-    #[serde(default)]
-    pub freed_local_blob_bytes: u64,
     #[serde(default)]
     pub pruned_request_blobs: usize,
     #[serde(default)]
@@ -251,7 +243,7 @@ pub fn write_last_session(root: &Path, name: &str) -> Result<(), String> {
             return Err("Refusing to write non-regular last_session pointer".to_owned());
         }
     }
-    atomic_write_durable(&path, format!("{name}\n").as_bytes())
+    write_atomic(&path, format!("{name}\n").as_bytes())
 }
 
 pub fn clear_last_session(root: &Path) {
@@ -388,7 +380,7 @@ pub fn read_meta_file(dir: &Path) -> SessionMetaFile {
 
 fn write_meta_file(dir: &Path, meta: &SessionMetaFile) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
-    atomic_write_durable(&dir.join("meta.json"), &bytes)
+    write_atomic(&dir.join("meta.json"), &bytes)
 }
 
 fn file_mtime_ms(path: &Path) -> u64 {
@@ -418,13 +410,11 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-fn compute_journal_summary(dir: &Path, events_bytes: u64, fallback_ms: u64) -> CachedJournalSummary {
-    let events_path = dir.join("events.jsonl");
-    if events_bytes == 0 || !events_path.is_file() {
-        let updated = file_mtime_ms(&events_path).max(fallback_ms);
+fn compute_journal_summary(dir: &Path, fallback_ms: u64) -> CachedJournalSummary {
+    let db = db_path(dir);
+    if !db.is_file() {
         return CachedJournalSummary {
-            events_bytes: 0,
-            updated_ms: updated,
+            updated_ms: fallback_ms,
             auto_title: None,
             event_count: 0,
             run_count: 0,
@@ -438,8 +428,7 @@ fn compute_journal_summary(dir: &Path, events_bytes: u64, fallback_ms: u64) -> C
         Ok((events, _)) => events,
         Err(_) => {
             return CachedJournalSummary {
-                events_bytes,
-                updated_ms: file_mtime_ms(&events_path).max(fallback_ms),
+                updated_ms: file_mtime_ms(&db).max(fallback_ms),
                 auto_title: None,
                 event_count: 0,
                 run_count: 0,
@@ -450,13 +439,12 @@ fn compute_journal_summary(dir: &Path, events_bytes: u64, fallback_ms: u64) -> C
             };
         }
     };
-    summarize_events(&events, events_bytes, file_mtime_ms(&events_path).max(fallback_ms))
+    summarize_events(&events, file_mtime_ms(&db).max(fallback_ms))
 }
 
-fn summarize_events(events: &[Event], events_bytes: u64, fallback_ms: u64) -> CachedJournalSummary {
+fn summarize_events(events: &[Event], fallback_ms: u64) -> CachedJournalSummary {
     if events.is_empty() {
         return CachedJournalSummary {
-            events_bytes,
             updated_ms: fallback_ms,
             auto_title: None,
             event_count: 0,
@@ -552,7 +540,6 @@ fn summarize_events(events: &[Event], events_bytes: u64, fallback_ms: u64) -> Ca
     };
 
     CachedJournalSummary {
-        events_bytes,
         updated_ms,
         auto_title,
         event_count: events.len(),
@@ -572,9 +559,7 @@ fn load_session_summary(
 ) -> SessionSummary {
     let mut meta = read_meta_file(dir);
     let is_locked = probe_session_locked(dir);
-    let events_bytes = fs::metadata(dir.join("events.jsonl"))
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let live_event_count = event_count_quick(dir);
     let created_ms = if meta.created_ms > 0 {
         meta.created_ms
     } else {
@@ -582,10 +567,14 @@ fn load_session_summary(
     };
     let branch = read_branch_info(dir);
 
-    let cache = match meta.cache.as_ref() {
-        Some(c) if c.events_bytes == events_bytes => c.clone(),
+    let cache = match (meta.cache.as_ref(), live_event_count) {
+        (Some(c), Some(count))
+            if c.event_count == count && c.pause_reason.as_deref() != Some("CORRUPT_JOURNAL") =>
+        {
+            c.clone()
+        }
         _ => {
-            let computed = compute_journal_summary(dir, events_bytes, created_ms);
+            let computed = compute_journal_summary(dir, created_ms);
             if !is_locked {
                 meta.created_ms = created_ms;
                 meta.cache = Some(computed.clone());
@@ -806,21 +795,9 @@ pub fn show_session(root: &Path, name: &str) -> Result<SessionDetail, String> {
         .collect();
     let summary = load_session_summary(&dir, name, current.as_deref(), children);
 
-    let blobs_dir = dir.join("blobs");
-    let mut blob_count = 0usize;
-    let mut blob_bytes = 0u64;
-    if let Ok(entries) = fs::read_dir(&blobs_dir) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    blob_count += 1;
-                    blob_bytes = blob_bytes.saturating_add(meta.len());
-                }
-            }
-        }
-    }
+    let (blob_count, blob_bytes) = blob_stats(&dir);
 
-    let events = if dir.join("events.jsonl").is_file() {
+    let events = if has_db(&dir) {
         read_events(&dir).map(|(ev, _)| ev).unwrap_or_default()
     } else {
         Vec::new()
@@ -903,11 +880,7 @@ pub fn create_session(
         None => generate_session_name(root, prefix)?,
     };
     let dir = session_dir_checked(root, &target_name)?;
-    fs::create_dir_all(dir.join("blobs")).map_err(|e| e.to_string())?;
-    let events_path = dir.join("events.jsonl");
-    if !events_path.exists() {
-        fs::File::create(&events_path).map_err(|e| e.to_string())?;
-    }
+    init_empty_db(&dir)?;
     let clean_title = title
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -919,7 +892,6 @@ pub fn create_session(
         pinned: false,
         archived: false,
         cache: Some(CachedJournalSummary {
-            events_bytes: 0,
             updated_ms: created,
             auto_title: None,
             event_count: 0,
@@ -990,15 +962,12 @@ pub fn rename_session(root: &Path, old: &str, new: &str) -> Result<SessionSummar
     }
     fs::rename(&old_dir, &new_dir)
         .map_err(|e| format!("Failed to rename session `{old}` to `{new}`: {e}"))?;
-    if let Some(parent) = new_dir.parent() {
-        let _ = sync_dir(parent);
-    }
 
     // Update this session's own branch.json if it is a branch.
     if let Some(mut info) = read_branch_info(&new_dir) {
         info.session = new.to_owned();
         if let Ok(bytes) = serde_json::to_vec_pretty(&info) {
-            let _ = atomic_write_durable(&new_dir.join("branch.json"), &bytes);
+            let _ = write_atomic(&new_dir.join("branch.json"), &bytes);
         }
     }
 
@@ -1014,7 +983,7 @@ pub fn rename_session(root: &Path, old: &str, new: &str) -> Result<SessionSummar
                 if info.parent_session == old {
                     info.parent_session = new.to_owned();
                     if let Ok(bytes) = serde_json::to_vec_pretty(&info) {
-                        let _ = atomic_write_durable(&child_dir.join("branch.json"), &bytes);
+                        let _ = write_atomic(&child_dir.join("branch.json"), &bytes);
                     }
                 }
             }
@@ -1096,9 +1065,9 @@ pub fn prune_sessions(root: &Path, opts: PruneOptions) -> Result<PruneReport, St
         || opts.keep_recent.is_some()
         || opts.empty_only
         || opts.archived_only;
-    if !has_session_filter && !opts.gc_shared_blobs && !opts.prune_request_blobs {
+    if !has_session_filter && !opts.prune_request_blobs {
         return Err(
-            "Specify at least one prune criterion (--days, --keep, --empty, --archived-only, --gc-blobs, or --prune-requests)."
+            "Specify at least one prune criterion (--days, --keep, --empty, --archived-only, or --prune-requests)."
                 .to_owned(),
         );
     }
@@ -1154,26 +1123,10 @@ pub fn prune_sessions(root: &Path, opts: PruneOptions) -> Result<PruneReport, St
         freed_request_blob_bytes = bytes;
     }
 
-    let mut pruned_shared_blobs = 0usize;
-    let mut freed_shared_blob_bytes = 0u64;
-    let mut pruned_local_blobs = 0usize;
-    let mut freed_local_blob_bytes = 0u64;
-    if opts.gc_shared_blobs {
-        let gc = gc_orphan_blobs(root, &excluded, opts.dry_run)?;
-        pruned_shared_blobs = gc.shared_blobs;
-        freed_shared_blob_bytes = gc.shared_bytes;
-        pruned_local_blobs = gc.local_blobs;
-        freed_local_blob_bytes = gc.local_bytes;
-    }
-
     Ok(PruneReport {
         dry_run: opts.dry_run,
         deleted_sessions,
         freed_session_bytes,
-        pruned_shared_blobs,
-        freed_shared_blob_bytes,
-        pruned_local_blobs,
-        freed_local_blob_bytes,
         pruned_request_blobs,
         freed_request_blob_bytes,
     })
@@ -1223,38 +1176,18 @@ fn prune_model_request_blobs(
                 collect_hashes_in_value(&ev.data, &mut protected);
             }
         }
-        let blobs_dir = dir.join("blobs");
-        for hash in req_hashes {
-            if protected.contains(&hash) {
-                continue;
-            }
-            let path = blobs_dir.join(&hash);
-            if !path.is_file() {
-                continue;
-            }
-            let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if !dry_run {
-                fs::remove_file(&path).map_err(|e| e.to_string())?;
-            }
-            pruned += 1;
-            freed = freed.saturating_add(len);
-        }
+        let to_delete: Vec<String> = req_hashes
+            .into_iter()
+            .filter(|h| !protected.contains(h))
+            .collect();
+        let (c, b) = delete_blobs_in_db(&dir, &to_delete, dry_run)?;
+        pruned += c;
+        freed = freed.saturating_add(b);
     }
     Ok((pruned, freed))
 }
 
-/// Keep only the newest `keep` full-input snapshots for the live session. Every
-/// request stores a copy of the growing `cp.input`; on a 120-round run those
-/// copies dominated disk use even after old tool output was folded. Replay does
-/// not depend on old request bodies (responses and tool results carry what the
-/// checkpoint rebuilds), so the tail is enough for debugging the latest turns.
-#[cfg(test)]
-pub(super) fn prune_request_blobs_for_session(dir: &Path, keep: usize) -> Result<usize, String> {
-    let (events, _) = read_events(dir)?;
-    prune_request_blobs_for_events(dir, &events, keep)
-}
-
-pub(super) fn prune_request_blobs_for_events(dir: &Path, events: &[Event], keep: usize) -> Result<usize, String> {
+fn prunable_request_blob_hashes(events: &[Event], keep: usize) -> Vec<String> {
     let mut requests: Vec<String> = Vec::new();
     for event in events {
         if event.kind == "model_request" {
@@ -1263,33 +1196,44 @@ pub(super) fn prune_request_blobs_for_events(dir: &Path, events: &[Event], keep:
             }
         }
     }
-    if requests.len() <= keep { return Ok(0); }
+    if requests.len() <= keep { return Vec::new(); }
     let mut protected = HashSet::new();
     for event in events {
         if event.kind != "model_request" {
             collect_hashes_in_value(&event.data, &mut protected);
         }
     }
-    let blobs = dir.join("blobs");
-    let mut pruned = 0usize;
-    for hash in &requests[..requests.len() - keep] {
-        if protected.contains(hash) { continue; }
-        let path = blobs.join(hash);
-        if fs::remove_file(&path).is_ok() { pruned += 1; }
-    }
+    requests[..requests.len() - keep]
+        .iter()
+        .filter(|h| !protected.contains(*h))
+        .cloned()
+        .collect()
+}
+
+/// Keep only the newest `keep` full-input snapshots for the live session, reusing
+/// the session's open SQLite connection instead of opening a second RW handle.
+pub(super) fn prune_request_blobs_for_journal(journal: &mut Journal, keep: usize) -> Result<usize, String> {
+    let to_delete = prunable_request_blob_hashes(&journal.events, keep);
+    if to_delete.is_empty() { return Ok(0); }
+    let (pruned, _) = journal.delete_blobs(&to_delete)?;
     Ok(pruned)
 }
 
-/// Refresh the on-disk summary while the session lock is held. `list_sessions`
-/// already recomputes for the UI, but `meta.json` stayed at `event_count: 0`
-/// for a 1222-event run because the write-back was skipped for locked sessions
-/// and the run never refreshed it. This is called from the session loop.
+#[cfg(test)]
+pub(super) fn prune_request_blobs_for_session(dir: &Path, keep: usize) -> Result<usize, String> {
+    let (events, _) = read_events(dir)?;
+    let to_delete = prunable_request_blob_hashes(&events, keep);
+    if to_delete.is_empty() { return Ok(0); }
+    let (pruned, _) = delete_blobs_in_db(dir, &to_delete, false)?;
+    Ok(pruned)
+}
+
+/// Refresh the on-disk summary while the session lock is held.
 pub(super) fn sync_session_meta(dir: &Path, events: &[Event]) -> Result<(), String> {
-    let events_bytes = fs::metadata(dir.join("events.jsonl")).map(|m| m.len()).unwrap_or(0);
     let mut meta = read_meta_file(dir);
     let created = if meta.created_ms > 0 { meta.created_ms } else { file_mtime_ms(dir).max(now_ms()) };
     meta.created_ms = created;
-    meta.cache = Some(summarize_events(events, events_bytes, now_ms()));
+    meta.cache = Some(summarize_events(events, now_ms()));
     write_meta_file(dir, &meta)
 }
 
@@ -1316,335 +1260,13 @@ fn collect_hashes_in_value(val: &Value, out: &mut HashSet<String>) {
     }
 }
 
-/// Fields whose value is a stored manifest (`path -> content hash`).
-const MANIFEST_KEYS: [&str; 6] = [
-    "workspace_revision",
-    "workspace_revision_at_start",
-    "before_workspace_revision",
-    "base_revision",
-    "head_revision",
-    "merged_revision",
-];
-
-/// Every hash a surviving session, branch, worker or manifest can still ask for.
-///
-/// Building this set is fail-closed: an unreadable journal, branch file, worker
-/// record or reachable manifest aborts the whole pass. A silently skipped source
-/// would shrink the set and let the sweep delete content rollback still needs.
-struct Reachability {
-    hashes: HashSet<String>,
-    /// Manifest hash -> blob stores that may hold it. Blobs are per session
-    /// (`get_blob` never searches another session's store), so keeping only the
-    /// hash would lose the one place the manifest can be read from.
-    manifests: HashMap<String, Vec<PathBuf>>,
-}
-
-impl Reachability {
-    fn new() -> Self {
-        Self { hashes: HashSet::new(), manifests: HashMap::new() }
-    }
-
-    fn note_manifest(&mut self, hash: &str, stores: &[PathBuf]) {
-        if !is_sha256_hex(hash) {
-            return;
-        }
-        self.hashes.insert(hash.to_owned());
-        let slot = self.manifests.entry(hash.to_owned()).or_default();
-        for store in stores {
-            if !slot.contains(store) {
-                slot.push(store.clone());
-            }
-        }
-    }
-}
-
-/// Blob stores a journal may read from: its own, then the workspace store.
-fn journal_stores(dir: &Path) -> Vec<PathBuf> {
-    let mut stores = vec![dir.join("blobs")];
-    let shared = super::journal::shared_blobs_dir(dir);
-    if !stores.contains(&shared) {
-        stores.push(shared);
-    }
-    stores
-}
-
-/// Read a blob reachability depends on. Missing or corrupt is fatal: the sweep
-/// would not know what the manifest referenced.
-fn read_stored_blob(stores: &[PathBuf], hash: &str) -> Result<Vec<u8>, String> {
-    for store in stores {
-        let path = store.join(hash);
-        match fs::read(&path) {
-            Ok(bytes) => {
-                if crate::session::journal::revision(&bytes) != hash {
-                    return Err(format!("blob `{}` does not match its hash {hash}", path.display()));
-                }
-                return Ok(bytes);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("{}: {err}", path.display())),
-        }
-    }
-    let tried: Vec<String> = stores.iter().map(|store| store.display().to_string()).collect();
-    Err(format!("reachable manifest {hash} is missing from {}", tried.join(", ")))
-}
-
-/// Sessions that still exist. A missing `sessions` directory is an empty
-/// workspace, not an error.
-fn session_names(sh_dir: &Path) -> Result<Vec<String>, String> {
-    let base = sh_dir.join("sessions");
-    let entries = match fs::read_dir(&base) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("{}: {err}", base.display())),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("{}: {err}", base.display()))?;
-        if !entry.path().is_dir() {
-            continue;
-        }
-        if let Some(name) = entry.file_name().to_str() {
-            names.push(name.to_owned());
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
-fn read_events_strict(dir: &Path) -> Result<Vec<Event>, String> {
-    let path = dir.join("events.jsonl");
-    match fs::metadata(&path) {
-        Ok(_) => read_events(dir).map(|(events, _)| events).map_err(|err| format!("{}: {err}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(format!("{}: {err}", path.display())),
-    }
-}
-
-fn read_branch_strict(dir: &Path) -> Result<Option<BranchInfo>, String> {
-    let path = dir.join("branch.json");
-    match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|err| format!("{}: {err}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("{}: {err}", path.display())),
-    }
-}
-
-fn read_worker_base_revision(sh_dir: &Path) -> Result<Option<String>, String> {
-    let path = sh_dir.join("worker.json");
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let info: super::merge::WorkerInfo =
-                serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
-            Ok(Some(info.base_revision))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("{}: {err}", path.display())),
-    }
-}
-
-fn mark_journal(reachable: &mut Reachability, dir: &Path) -> Result<(), String> {
-    let stores = journal_stores(dir);
-    if let Some(info) = read_branch_strict(dir)? {
-        reachable.note_manifest(&info.workspace_revision, &stores);
-    }
-    for event in read_events_strict(dir)? {
-        collect_hashes_in_value(&event.data, &mut reachable.hashes);
-        for key in MANIFEST_KEYS {
-            if let Some(hash) = event.data.get(key).and_then(Value::as_str) {
-                reachable.note_manifest(hash, &stores);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn mark_reachability(root: &Path, excluded_sessions: &HashSet<&str>) -> Result<Reachability, String> {
-    let sh_dir = resolved_root(root).join(".sourceharness");
-    let mut reachable = Reachability::new();
-    for name in session_names(&sh_dir)? {
-        if excluded_sessions.contains(name.as_str()) {
-            continue;
-        }
-        mark_journal(&mut reachable, &sh_dir.join("sessions").join(&name))?;
-    }
-
-    // `orch-*` worker roots are read-only here. A worker can hold its own
-    // workspace lock without holding this one, so the main pass must never
-    // delete inside a worker workspace; it only keeps alive the base manifest
-    // `spawn_worker` wrote into the workspace store.
-    let batches = match fs::read_dir(&sh_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            expand_manifests(&mut reachable)?;
-            return Ok(reachable);
-        }
-        Err(err) => return Err(format!("{}: {err}", sh_dir.display())),
-    };
-    for batch in batches {
-        let batch = batch.map_err(|err| format!("{}: {err}", sh_dir.display()))?;
-        let name = batch.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("orch-") || !batch.path().is_dir() {
-            continue;
-        }
-        for worker in fs::read_dir(batch.path()).map_err(|err| format!("{}: {err}", batch.path().display()))? {
-            let worker = worker.map_err(|err| format!("{}: {err}", batch.path().display()))?;
-            let worker_sh = worker.path().join(".sourceharness");
-            if !worker_sh.is_dir() {
-                continue;
-            }
-            if let Some(base) = read_worker_base_revision(&worker_sh)? {
-                let mut stores = vec![sh_dir.join("blobs")];
-                let own = worker_sh.join("blobs");
-                if !stores.contains(&own) {
-                    stores.push(own);
-                }
-                reachable.note_manifest(&base, &stores);
-            }
-            let worker_sessions = worker_sh.join("sessions");
-            let entries = match fs::read_dir(&worker_sessions) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(format!("{}: {err}", worker_sessions.display())),
-            };
-            for entry in entries {
-                let entry = entry.map_err(|err| format!("{}: {err}", worker_sessions.display()))?;
-                if entry.path().is_dir() {
-                    mark_journal(&mut reachable, &entry.path())?;
-                }
-            }
-        }
-    }
-    expand_manifests(&mut reachable)?;
-    Ok(reachable)
-}
-
-/// Expand manifest blobs so the file content hashes they name stay live.
-fn expand_manifests(reachable: &mut Reachability) -> Result<(), String> {
-    let manifests = std::mem::take(&mut reachable.manifests);
-    for (hash, stores) in manifests {
-        let bytes = read_stored_blob(&stores, &hash)?;
-        let entries: BTreeMap<String, String> = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("manifest {hash} is not a path -> revision map: {err}"))?;
-        if let Some((path, value)) = entries.iter().find(|(_, value)| !is_sha256_hex(value)) {
-            return Err(format!("manifest {hash} points `{path}` at `{value}`, which is not a revision"));
-        }
-        reachable.hashes.extend(entries.into_values());
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct GcReport {
-    shared_blobs: usize,
-    shared_bytes: u64,
-    local_blobs: usize,
-    local_bytes: u64,
-}
-
-/// Delete everything in one blob store the reachable set does not name.
-fn sweep_store(store: &Path, reachable: &HashSet<String>, dry_run: bool) -> Result<(usize, u64), String> {
-    let entries = match fs::read_dir(store) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-        Err(err) => return Err(format!("{}: {err}", store.display())),
-    };
-    let (mut count, mut freed) = (0usize, 0u64);
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("{}: {err}", store.display()))?;
-        let path = entry.path();
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("{}: {err}", path.display())),
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if reachable.contains(&name) {
-            continue;
-        }
-        // Temp files a crash left behind are orphans too: they are not named
-        // after a hash, so nothing can ever reference them.
-        if !dry_run {
-            super::journal::remove_file_retry(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        }
-        count += 1;
-        freed = freed.saturating_add(meta.len());
-    }
-    Ok((count, freed))
-}
-
-/// Reclaim every blob no surviving record names: the workspace store plus each
-/// unlocked session store. `--gc-blobs` covers both.
-fn gc_orphan_blobs(root: &Path, excluded_sessions: &HashSet<&str>, dry_run: bool) -> Result<GcReport, String> {
-    let sh_dir = resolved_root(root).join(".sourceharness");
-    if !sh_dir.is_dir() {
-        return Ok(GcReport::default());
-    }
-    // Sweeping deletes content other records still point at, so it runs against
-    // a set computed while nothing can write. `Session::open` holds the
-    // workspace lock for its whole lifetime and the merge paths take it too; a
-    // dry run deletes nothing and may report advisably when the lock is busy.
-    let _guard = match super::lock::acquire(&sh_dir.join("workspace.lock"), super::lock::GC_WAIT) {
-        Ok(guard) => Some(guard),
-        Err(err) if dry_run => {
-            eprintln!(
-                "source_harness: GC ran without the workspace lock ({}); the report is advisory",
-                err.describe()
-            );
-            None
-        }
-        Err(err) => {
-            return Err(format!(
-                "Reclaiming blobs needs exclusive access to the workspace: {}. Close the running session first.",
-                err.describe()
-            ))
-        }
-    };
-    let names = session_names(&sh_dir)?;
-    // The lock is what proves no session can be writing; this probe is a second
-    // opinion for the case where a journal lock outlives it. Only a pass that
-    // actually holds the lock may refuse over it: a dry run deletes nothing and
-    // reports advisably, which is exactly when a user wants to look inside a
-    // workspace that is in use.
-    if _guard.is_some() {
-        for name in &names {
-            if excluded_sessions.contains(name.as_str()) {
-                continue;
-            }
-            if probe_session_locked(&sh_dir.join("sessions").join(name)) {
-                return Err(format!("Session `{name}` is open; close it before reclaiming blobs."));
-            }
-        }
-    }
-
-    let reachable = mark_reachability(root, excluded_sessions)?;
-    let mut report = GcReport::default();
-    let (shared_blobs, shared_bytes) = sweep_store(&sh_dir.join("blobs"), &reachable.hashes, dry_run)?;
-    report.shared_blobs = shared_blobs;
-    report.shared_bytes = shared_bytes;
-    for name in &names {
-        if excluded_sessions.contains(name.as_str()) {
-            continue;
-        }
-        let store = sh_dir.join("sessions").join(name).join("blobs");
-        let (blobs, bytes) = sweep_store(&store, &reachable.hashes, dry_run)?;
-        report.local_blobs += blobs;
-        report.local_bytes = report.local_bytes.saturating_add(bytes);
-    }
-    Ok(report)
-}
-
 pub fn export_session(root: &Path, name: &str, format: ExportFormat) -> Result<String, String> {
     let dir = session_dir_checked(root, name)?;
     if !dir.is_dir() {
         return Err(format!("Session `{name}` does not exist."));
     }
     let detail = show_session(root, name)?;
-    let events = if dir.join("events.jsonl").is_file() {
+    let events = if has_db(&dir) {
         read_events(&dir)?.0
     } else {
         Vec::new()
@@ -1798,10 +1420,9 @@ mod tests {
     use super::*;
     use super::super::journal::Journal;
     use crate::session::{branch_session, Options, Session};
-    use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 
     #[test]
-    fn meta_cache_hits_when_events_bytes_match_and_invalidates_on_append() {
+    fn meta_cache_hits_when_event_count_matches_and_invalidates_on_append() {
         let dir = tempfile::tempdir().unwrap();
         {
             let mut s = Session::open(dir.path(), "alpha", Options::default()).unwrap();
@@ -1830,8 +1451,8 @@ mod tests {
         let sdir = dir.path().join(".sourceharness/sessions/alpha");
         let meta = read_meta_file(&sdir);
         assert!(meta.cache.is_some());
-        let first_len = meta.cache.unwrap().events_bytes;
-        assert!(first_len > 0);
+        let first_count = meta.cache.unwrap().event_count;
+        assert_eq!(first_count, 2);
 
         // Append an unfinished run -> cache invalidates and status becomes Interrupted.
         {
@@ -1844,7 +1465,7 @@ mod tests {
         assert_eq!(listed2[0].status, SessionStatus::Interrupted);
         assert_eq!(listed2[0].run_count, 2);
         let meta2 = read_meta_file(&sdir);
-        assert!(meta2.cache.unwrap().events_bytes > first_len);
+        assert!(meta2.cache.unwrap().event_count > first_count);
     }
 
     #[test]
@@ -1899,7 +1520,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_empty_and_gc_shared_blobs() {
+    fn prune_empty_sessions_respects_pin_and_dry_run() {
         let dir = tempfile::tempdir().unwrap();
         create_session(dir.path(), Some("empty-one"), None, None, false).unwrap();
         create_session(dir.path(), Some("pinned-empty"), None, None, false).unwrap();
@@ -1910,248 +1531,30 @@ mod tests {
         )
         .unwrap();
 
-        // Seed an unreferenced blob in .sourceharness/blobs/
-        let shared = dir.path().join(".sourceharness/blobs");
-        let orphan_hash = crate::session::journal::put_blob(&shared, b"orphan data").unwrap();
-        assert!(shared.join(&orphan_hash).is_file());
-
         let dry = prune_sessions(
             dir.path(),
             PruneOptions {
                 empty_only: true,
-                gc_shared_blobs: true,
                 dry_run: true,
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(dry.deleted_sessions, vec!["empty-one".to_owned()]);
-        assert_eq!(dry.pruned_shared_blobs, 1);
-        assert!(shared.join(&orphan_hash).is_file());
+        assert!(dir.path().join(".sourceharness/sessions/empty-one").is_dir());
 
         let live = prune_sessions(
             dir.path(),
             PruneOptions {
                 empty_only: true,
-                gc_shared_blobs: true,
                 dry_run: false,
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(live.deleted_sessions, vec!["empty-one".to_owned()]);
-        assert_eq!(live.pruned_shared_blobs, 1);
-        assert!(!shared.join(&orphan_hash).is_file());
+        assert!(!dir.path().join(".sourceharness/sessions/empty-one").exists());
         assert!(dir.path().join(".sourceharness/sessions/pinned-empty").is_dir());
-    }
-    /// Session dir with a journal that nothing has written to yet.
-    fn empty_session_dirs(root: &Path) -> PathBuf {
-        let dir = root.join(".sourceharness/sessions/quiet");
-        fs::create_dir_all(dir.join("blobs")).unwrap();
-        dir
-    }
-
-    fn seed_blob(store: &Path, bytes: &[u8]) -> String {
-        crate::session::journal::put_blob(store, bytes).unwrap()
-    }
-
-    #[test]
-    fn gc_reclaims_orphans_in_unlocked_session_stores() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = empty_session_dirs(root.path());
-        let orphan = seed_blob(&dir.join("blobs"), b"orphan from an aborted checkpoint");
-        let report = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(report.pruned_local_blobs, 1);
-        assert!(report.freed_local_blob_bytes > 0);
-        assert!(!dir.join("blobs").join(&orphan).is_file());
-    }
-
-    #[test]
-    fn gc_keeps_file_content_a_reachable_manifest_names() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("a.txt"), "kept\n").unwrap();
-        let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-        let dir = root.path().join(".sourceharness/sessions/quiet");
-        let mut journal = Journal::open(&dir).unwrap();
-        let revision = crate::session::validation::save_workspace(&ctx, &journal).unwrap();
-        journal
-            .append(1, "user", json!({"text": "go", "workspace_revision_at_start": revision}))
-            .unwrap();
-        let content_hash = crate::session::journal::revision(b"kept\n");
-        let blob = dir.join("blobs").join(&content_hash);
-        assert!(blob.is_file());
-        drop(journal);
-
-        let report = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(report.pruned_local_blobs, 0, "a checkpointed file must stay reclaimable");
-        assert!(blob.is_file());
-        assert!(dir.join("blobs").join(&revision).is_file(), "the manifest itself must stay");
-    }
-
-    #[test]
-    fn gc_aborts_without_deleting_when_a_journal_is_corrupt() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = empty_session_dirs(root.path());
-        let orphan = seed_blob(&dir.join("blobs"), b"orphan");
-        fs::write(dir.join("events.jsonl"), b"{ this is not a journal event }\n").unwrap();
-
-        let err = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap_err();
-        assert!(err.contains("events.jsonl"), "{err}");
-        assert!(dir.join("blobs").join(&orphan).is_file(), "fail-closed must not delete anything");
-    }
-
-    #[test]
-    fn gc_aborts_without_deleting_when_a_reachable_manifest_is_missing() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = empty_session_dirs(root.path());
-        let orphan = seed_blob(&dir.join("blobs"), b"orphan");
-        let missing = "0".repeat(64);
-        let mut journal = Journal::open(&dir).unwrap();
-        journal
-            .append(1, "user", json!({"text": "go", "workspace_revision_at_start": missing}))
-            .unwrap();
-        drop(journal);
-
-        let err = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap_err();
-        assert!(err.contains(&missing), "{err}");
-        assert!(dir.join("blobs").join(&orphan).is_file(), "fail-closed must not delete anything");
-    }
-
-    #[test]
-    fn gc_refuses_while_a_session_is_open() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = empty_session_dirs(root.path());
-        let orphan = seed_blob(&dir.join("blobs"), b"orphan");
-        let open = Session::open(root.path(), "quiet", Options::default()).unwrap();
-        let err = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap_err();
-        assert!(err.contains("exclusive access"), "{err}");
-        drop(open);
-        assert!(dir.join("blobs").join(&orphan).is_file());
-
-        // Belt and braces: a journal lock without the workspace lock still refuses.
-        let _held = crate::session::lock::acquire(&dir.join("session.lock"), std::time::Duration::from_millis(50)).unwrap();
-        let err = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap_err();
-        assert!(err.contains("is open; close it"), "{err}");
-        assert!(dir.join("blobs").join(&orphan).is_file());
-    }
-
-    #[test]
-    fn gc_marks_orch_worker_manifests_without_sweeping_worker_stores() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("a.txt"), "worker base\n").unwrap();
-        let worker = root.path().join(".sourceharness/orch-1/w1");
-        crate::session::spawn_worker(root.path(), "w1", &worker).unwrap();
-        let worker_sh = worker.join(".sourceharness");
-        let base: super::super::merge::WorkerInfo =
-            serde_json::from_slice(&fs::read(worker_sh.join("worker.json")).unwrap()).unwrap();
-        let main_store = root.path().join(".sourceharness/blobs");
-        assert!(main_store.join(&base.base_revision).is_file());
-        let content = crate::session::journal::revision(b"worker base\n");
-        assert!(main_store.join(&content).is_file());
-        // Mark-only: a worker-local orphan must survive the main pass.
-        let worker_orphan = seed_blob(&worker_sh.join("blobs"), b"worker local orphan");
-        assert!(worker_sh.join("blobs").join(&worker_orphan).is_file());
-
-        let report = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(report.pruned_shared_blobs, 0, "a worker's base manifest is reachable");
-        assert!(main_store.join(&base.base_revision).is_file());
-        assert!(main_store.join(&content).is_file());
-        assert!(
-            worker_sh.join("blobs").join(&worker_orphan).is_file(),
-            "the main pass must never delete inside a worker workspace"
-        );
-    }
-
-    /// A dry run deletes nothing, so a workspace that is in use can still be
-    /// inspected: only the deleting pass has to refuse.
-    #[test]
-    fn gc_dry_run_still_reports_while_a_session_is_open() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = empty_session_dirs(root.path());
-        let orphan = seed_blob(&dir.join("blobs"), b"orphan");
-        let open = Session::open(root.path(), "quiet", Options::default()).unwrap();
-
-        let dry = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: true, ..Default::default() },
-        )
-        .expect("a dry run must report while a session is open");
-        assert_eq!(dry.pruned_local_blobs, 1);
-        assert!(dir.join("blobs").join(&orphan).is_file());
-        drop(open);
-    }
-
-    #[test]
-    fn gc_dry_run_reports_the_same_count_without_deleting() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = empty_session_dirs(root.path());
-        let orphan = seed_blob(&dir.join("blobs"), b"orphan");
-        let dry = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: true, ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(dry.pruned_local_blobs, 1);
-        assert!(dir.join("blobs").join(&orphan).is_file());
-
-        let live = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(live.pruned_local_blobs, dry.pruned_local_blobs);
-        assert_eq!(live.freed_local_blob_bytes, dry.freed_local_blob_bytes);
-        assert!(!dir.join("blobs").join(&orphan).is_file());
-    }
-
-    #[test]
-    fn gc_reclaims_the_workspace_store_and_session_stores_together() {
-        let root = tempfile::tempdir().unwrap();
-        let shared = root.path().join(".sourceharness/blobs");
-        let shared_orphan = seed_blob(&shared, b"shared orphan");
-        let dir = empty_session_dirs(root.path());
-        let local_orphan = seed_blob(&dir.join("blobs"), b"session orphan");
-        let report = prune_sessions(
-            root.path(),
-            PruneOptions { gc_shared_blobs: true, dry_run: false, ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(report.pruned_shared_blobs, 1);
-        assert_eq!(report.pruned_local_blobs, 1);
-        assert_eq!(
-            report.freed_shared_blob_bytes + report.freed_local_blob_bytes,
-            (b"shared orphan".len() + b"session orphan".len()) as u64
-        );
-        assert!(!shared.join(&shared_orphan).is_file());
-        assert!(!dir.join("blobs").join(&local_orphan).is_file());
     }
 
     #[test]
@@ -2177,11 +1580,11 @@ mod tests {
             let hash = journal.put(format!("request-{round}").as_bytes()).unwrap();
             journal.append(1, "model_request", json!({"round": round, "input": hash})).unwrap();
         }
-        assert_eq!(prune_request_blobs_for_session(dir.path(), 2).unwrap(), 4);
+        assert_eq!(prune_request_blobs_for_journal(&mut journal, 2).unwrap(), 4);
         assert_eq!(journal.events.iter().filter(|event| event.kind == "model_request").count(), 6, "events are never rewritten");
-        let blobs = dir.path().join("blobs");
-        assert!(!blobs.join(journal.events[1].data["input"].as_str().unwrap()).exists());
-        assert!(blobs.join(journal.events[6].data["input"].as_str().unwrap()).exists());
+        assert!(!journal.retains(journal.events[1].data["input"].as_str().unwrap()));
+        assert!(journal.retains(journal.events[6].data["input"].as_str().unwrap()));
+        assert_eq!(prune_request_blobs_for_session(dir.path(), 1).unwrap(), 1);
     }
 
     #[test]
@@ -2202,7 +1605,6 @@ mod tests {
     fn prune_request_blobs_reclaims_prefix_snapshots_without_breaking_replay() {
         let dir = tempfile::tempdir().unwrap();
         let sess_dir = dir.path().join(".sourceharness/sessions/heavy");
-        fs::create_dir_all(sess_dir.join("blobs")).unwrap();
         let mut journal = crate::session::journal::Journal::open(&sess_dir).unwrap();
         let req_blob = journal.store_json(&json!({"model": "m", "input": vec!["x"; 500]})).unwrap();
         let art = journal.artifact(1, json!({"kind": "workspace", "path": "a.txt"}), b"hello").unwrap();
@@ -2213,7 +1615,7 @@ mod tests {
         journal.append(1, "model_response", json!({"request": 2, "round": 1, "output": out_blob, "raw_response": raw_blob, "final_text": "done"})).unwrap();
         drop(journal);
 
-        assert!(sess_dir.join("blobs").join(&req_blob).is_file());
+        assert!(crate::session::journal::get_blob(&sess_dir, &req_blob).is_ok());
         let dry = prune_sessions(
             dir.path(),
             PruneOptions {
@@ -2225,14 +1627,14 @@ mod tests {
         .unwrap();
         assert_eq!(dry.pruned_request_blobs, 1);
         assert!(dry.freed_request_blob_bytes > 0);
-        assert!(sess_dir.join("blobs").join(&req_blob).is_file());
+        assert!(crate::session::journal::get_blob(&sess_dir, &req_blob).is_ok());
 
         let live = prune_sessions(dir.path(), PruneOptions::default_policy(false)).unwrap();
         assert_eq!(live.pruned_request_blobs, 1);
-        assert!(!sess_dir.join("blobs").join(&req_blob).is_file());
+        assert!(crate::session::journal::get_blob(&sess_dir, &req_blob).is_err());
         // Artifact & response blobs must remain intact and Session must still open/replay cleanly.
-        assert!(sess_dir.join("blobs").join(&art.revision).is_file());
-        assert!(sess_dir.join("blobs").join(&out_blob).is_file());
+        assert!(crate::session::journal::get_blob(&sess_dir, &art.revision).is_ok());
+        assert!(crate::session::journal::get_blob(&sess_dir, &out_blob).is_ok());
         let reopened = crate::session::Session::open(dir.path(), "heavy", crate::session::Options::default()).unwrap();
         assert!(!reopened.is_pending().unwrap());
     }

@@ -1,6 +1,6 @@
 """Export SourceHarness tool-call records from session journals.
 
-Reads `<root>/.sourceharness/sessions/<name>/events.jsonl`, joins each
+Reads `<root>/.sourceharness/sessions/<name>/session.db` (SQLite WAL), joins each
 `tool_attempt` with its `tool_result` (by `call_id`) and the matching
 `exec_receipt` / `edit_receipt` / `validation_receipt` (by `operation`), then
 writes per-session JSONL, a combined JSONL/CSV, and a Markdown summary.
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,33 +27,38 @@ MAX_ARG_BYTES = 4_000
 MAX_PREVIEW_BYTES = 1_000
 
 
-def read_jsonl(path: Path) -> list[dict]:
+def open_session_db(session_dir: Path) -> sqlite3.Connection | None:
+    db_path = session_dir / "session.db"
+    if not db_path.is_file():
+        return None
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    return conn
+
+
+def read_events(conn: sqlite3.Connection) -> list[dict]:
     rows = []
-    if not path.exists():
-        return rows
-    with path.open(encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                # A live session can be mid-append; skip the torn last line.
-                continue
+    for seq, run, kind, ts_ms, data_str in conn.execute(
+        "SELECT seq, run, kind, ts_ms, data FROM events ORDER BY seq ASC"
+    ):
+        try:
+            data = json.loads(data_str)
+        except json.JSONDecodeError:
+            data = {}
+        rows.append({"seq": seq, "run": run, "kind": kind, "ms": ts_ms, "data": data})
     return rows
 
 
-def read_blob(blobs: Path, ref) -> str | None:
-    if not isinstance(ref, str) or not ref:
+def read_blob(conn: sqlite3.Connection | None, ref) -> str | None:
+    if conn is None or not isinstance(ref, str) or not ref:
         return None
-    path = blobs / ref
-    if not path.is_file():
+    row = conn.execute("SELECT bytes FROM blobs WHERE hash = ?", (ref,)).fetchone()
+    if row is None or row[0] is None:
         return None
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+    raw = row[0]
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw).decode("utf-8", errors="replace")
+    return str(raw)
 
 
 def clip(text: str, limit: int) -> tuple[str, bool]:
@@ -61,8 +67,8 @@ def clip(text: str, limit: int) -> tuple[str, bool]:
     return text[:limit], True
 
 
-def parse_args(blobs: Path, ref) -> tuple[object, bool]:
-    raw = read_blob(blobs, ref)
+def parse_args(conn: sqlite3.Connection | None, ref) -> tuple[object, bool]:
+    raw = read_blob(conn, ref)
     if raw is None:
         return {"_unavailable_blob": ref}, False
     try:
@@ -92,7 +98,8 @@ def session_title(meta: dict, events: list[dict]) -> str:
 
 
 def collect_session(session_dir: Path) -> tuple[list[dict], dict]:
-    events = read_jsonl(session_dir / "events.jsonl")
+    conn = open_session_db(session_dir)
+    events = read_events(conn) if conn is not None else []
     meta_path = session_dir / "meta.json"
     meta = {}
     if meta_path.is_file():
@@ -100,7 +107,6 @@ def collect_session(session_dir: Path) -> tuple[list[dict], dict]:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             meta = {}
-    blobs = session_dir / "blobs"
 
     results: dict[str, dict] = {}
     receipts: dict[str, dict] = {}
@@ -122,8 +128,8 @@ def collect_session(session_dir: Path) -> tuple[list[dict], dict]:
         result = results.get(call_id, {})
         operation = data.get("operation")
         receipt = receipts.get(operation, {})
-        args, args_raw = parse_args(blobs, data.get("arguments"))
-        model_output = read_blob(blobs, result.get("model_output")) or ""
+        args, args_raw = parse_args(conn, data.get("arguments"))
+        model_output = read_blob(conn, result.get("model_output")) or ""
         preview, preview_clipped = clip(model_output, MAX_PREVIEW_BYTES)
         args_text, args_clipped = clip(
             args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":")),
@@ -191,6 +197,8 @@ def collect_session(session_dir: Path) -> tuple[list[dict], dict]:
     for row in rows:
         tool = row.get("tool") or "?"
         summary["tools"][tool] = summary["tools"].get(tool, 0) + 1
+    if conn is not None:
+        conn.close()
     return rows, summary
 
 
@@ -264,7 +272,7 @@ def main() -> int:
             print("Unknown session(s): " + ", ".join(missing), file=sys.stderr)
             return 2
     else:
-        session_dirs = sorted(path for path in sessions_root.iterdir() if path.is_dir() and (path / "events.jsonl").is_file())
+        session_dirs = sorted(path for path in sessions_root.iterdir() if path.is_dir() and (path / "session.db").is_file())
 
     since_ms = 0
     if args.since:

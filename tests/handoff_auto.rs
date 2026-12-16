@@ -127,6 +127,7 @@ fn client(url: &str, context_window: usize) -> ResponsesClient {
         handoff_hard_pct: 82,
         max_handoffs_per_run: 12,
         rot_gc_pct: 40,
+        vision: true,
     })
 }
 
@@ -135,8 +136,9 @@ fn session(base: &Path) -> Session {
 }
 
 fn events(base: &Path) -> Vec<Value> {
-    let path = base.join("ws/.sourceharness/sessions").join(SESSION).join("events.jsonl");
-    fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    let dir = base.join("ws/.sourceharness/sessions").join(SESSION);
+    let (evs, _) = source_harness::session::read_events(&dir).unwrap();
+    evs.into_iter().map(|e| serde_json::to_value(e).unwrap()).collect()
 }
 
 fn handoff(base: &Path) -> Value {
@@ -144,8 +146,9 @@ fn handoff(base: &Path) -> Value {
 }
 
 fn blob(base: &Path, hash: &str) -> Value {
-    let path = base.join("ws/.sourceharness/sessions").join(SESSION).join("blobs").join(hash);
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    let dir = base.join("ws/.sourceharness/sessions").join(SESSION);
+    let bytes = source_harness::session::get_blob(&dir, hash).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 fn seed(base: &Path) -> String {

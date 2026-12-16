@@ -391,10 +391,13 @@ fn emit_initial_session_state(
             observer.emit_history_replay(Value::Array(replay));
         }
     }
+    for warning in session.startup_warnings() {
+        observer.emit_notice("warn", &warning);
+    }
 }
 
 /// Opens a session on the calling thread (so lock/config errors surface immediately),
-/// replays durable disk history from `events.jsonl`, and spawns the session worker thread.
+/// replays durable disk history from `session.db`, and spawns the session worker thread.
 pub fn spawn_in_process(
     root: PathBuf,
     name: String,
@@ -635,7 +638,7 @@ pub fn serve_stdio(
 }
 
 /// Drops the active session and its `ActiveSlot::inbox` clone so every OS file handle
-/// (`events.jsonl`, `inbox.jsonl`, `session.lock`, `workspace.lock`) is released
+/// (`session.db`, `inbox.jsonl`, `session.lock`, `workspace.lock`) is released
 /// before opening a different session or mutating the session directory on disk.
 fn release_active_session(session: &mut Option<Session>, slot: &Arc<Mutex<ActiveSlot>>) {
     if let Ok(mut guard) = slot.lock() {

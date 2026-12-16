@@ -39,17 +39,19 @@ pub use manage::{
 pub use orchestrate::{orchestrate, OrchestratePlan, OrchestrateReport, WorkerOutcome, WorkerTask};
 pub use serve::{project_timeline_on_disk, serve_stdio, spawn_in_process, InProcessHandle};
 pub use inbox::InputInbox;
+pub use journal::{get_blob, read_events};
 pub use merge::{merge_worker, rebase_worker, spawn_worker, FailedCheck, MergeReport, RebaseReport, WorkerInfo};
 pub use validation::Commands;
 
+use crate::agents_md::AgentsMdBundle;
 use crate::budget::{json_byte_len, truncate_utf8_bytes};
 use crate::config::RuntimeLimits;
 use crate::mcp::{McpConfigFile, McpManager};
-use crate::skills::SkillRegistry;
+use crate::skills::{SkillFilter, SkillRegistry};
 use crate::transport::sse::ParsedResponse;
 use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
-use journal::{get_blob, read_events, revision, Journal};
+use journal::{revision, Journal};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -67,11 +69,13 @@ pub struct Session {
     inbox: InputInbox,
     options: Options,
     limits: RuntimeLimits,
+    agents_md: AgentsMdBundle,
     skills: SkillRegistry,
     mcp: McpManager,
     cancel: Arc<AtomicBool>,
     jobs: HashMap<String, JobEntry>,
     next_job: usize,
+    vision_enabled: bool,
     _workspace_lock: File,
 }
 
@@ -246,17 +250,23 @@ impl Session {
         if validation::journal_snapshots_disabled(&journal) {
             ctx.disable_snapshots();
         }
-        let skills = SkillRegistry::load_for_workspace(ctx.root());
+        let agents_md = AgentsMdBundle::load_for_workspace(
+            ctx.root(),
+            limits.agents_md_inherit_global.unwrap_or(true),
+        );
+        let skill_filter = SkillFilter::from_limits(&limits);
+        let skills = SkillRegistry::load_for_workspace_with_filter(ctx.root(), &skill_filter);
         let mcp = if extra_mcp.mcp_servers.is_empty() {
             McpManager::connect_for_workspace(ctx.root())?
         } else {
             let mut cfg = McpConfigFile::load_for_workspace(ctx.root())?;
-            cfg.mcp_servers.extend(extra_mcp.mcp_servers);
+            cfg.apply_extra(extra_mcp);
             McpManager::connect_from_config(&cfg, ctx.root())
         };
         let mut session = Self {
-            ctx, journal, inbox, options, limits, skills, mcp,
+            ctx, journal, inbox, options, limits, agents_md, skills, mcp,
             cancel: Arc::new(AtomicBool::new(false)), jobs: HashMap::new(), next_job: 0,
+            vision_enabled: true,
             _workspace_lock: lock,
         };
         tools::resume_changesets(&session.ctx, &mut session.journal)?;
@@ -271,9 +281,23 @@ impl Session {
         Ok(session)
     }
 
+    pub fn agents_md(&self) -> &AgentsMdBundle { &self.agents_md }
+
     pub fn skills(&self) -> &SkillRegistry { &self.skills }
 
     pub fn mcp(&self) -> &McpManager { &self.mcp }
+
+    /// Unified non-blocking startup warnings from AGENTS.md, Skill, and MCP resolution.
+    /// Surfaced on CLI/TUI/ACP startup rather than injected into system instructions.
+    pub fn startup_warnings(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(
+            self.agents_md.warnings().len() + self.skills.warnings().len() + self.mcp.warnings().len(),
+        );
+        out.extend(self.agents_md.warnings().iter().cloned());
+        out.extend(self.skills.warnings().iter().cloned());
+        out.extend(self.mcp.warnings().iter().cloned());
+        out
+    }
 
     pub(super) fn tool_definitions(&self) -> Vec<Value> {
         let mut defs = compact::definitions(!self.options.commands.0.is_empty(), &self.limits);
@@ -290,7 +314,8 @@ impl Session {
             compact::INSTRUCTIONS,
             self.ctx.root().display()
         );
-        self.skills.format_instructions(&base)
+        let with_agents = self.agents_md.format_instructions(&base);
+        self.skills.format_instructions(&with_agents)
     }
 
     pub fn is_pending(&self) -> Result<bool, String> {
@@ -346,6 +371,7 @@ impl Session {
         poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
     ) -> Result<String, String> {
         self.cancel.store(false, Ordering::Relaxed);
+        self.vision_enabled = client.config().vision;
         let definitions = self.tool_definitions();
         let instructions = self.instructions();
         let mut profile = json!({
@@ -358,6 +384,7 @@ impl Session {
         });
         let validation_inputs = self.options.commands.input_revision_profile();
         if !validation_inputs.is_empty() { profile["validation_inputs"] = json!(validation_inputs); }
+        if let Some(rev) = self.agents_md.revision() { profile["agents_md_revision"] = json!(rev); }
         if !self.skills.is_empty() { profile["skills_revision"] = json!(self.skills.revision()); }
 
         let mut cp = self.checkpoint()?;
@@ -545,7 +572,7 @@ impl Session {
             if round % 8 == 0 {
                 // Bound the O(n²) full-input snapshots without touching the
                 // responses, artifacts or manifests that replay needs.
-                let _ = manage::prune_request_blobs_for_events(self.journal.dir(), &self.journal.events, 4);
+                let _ = manage::prune_request_blobs_for_journal(&mut self.journal, 4);
             }
             if final_text.is_some() && self.jobs.is_empty() { gate.active_run = None; }
             drop(gate);
@@ -1356,10 +1383,16 @@ impl Session {
     fn execute_skill(&mut self, run: usize, operation: &str, args: &Value) -> Result<Value, String> {
         match self.skills.read_skill(args, self.limits.max_file_bytes) {
             Ok(read) => {
-                let text = format!(
-                    "# Skill: {} ({})\nSkill dir: {}\n\n{}",
-                    read.skill, read.relative_path, read.skill_dir, read.content
-                );
+                let text = match read.warning {
+                    Some(warn) => format!(
+                        "# Skill: {} ({})\nSkill dir: {}\n\n{warn}\n\n{}",
+                        read.skill, read.relative_path, read.skill_dir, read.content
+                    ),
+                    None => format!(
+                        "# Skill: {} ({})\nSkill dir: {}\n\n{}",
+                        read.skill, read.relative_path, read.skill_dir, read.content
+                    ),
+                };
                 let source = json!({
                     "kind": "skill",
                     "skill": read.skill,
@@ -1406,10 +1439,11 @@ impl Session {
             })
             .flatten();
         let compact::Presented { text: delivered, shown_ranges } =
-            compact::present_with_ranges(&call.name, &result, signal.as_ref().filter(|s| s["state"] != "observe"));
+            compact::present_with_vision(&call.name, &result, signal.as_ref().filter(|s| s["state"] != "observe"), self.vision_enabled);
         let output = self.journal.store_json(&result)?;
         let live_read = action_args.filter(|a| call.name == "read" && a["result_ref"].is_null()).and_then(|a| a["path"].as_str());
         let observed = result["status"] == "ok" && result["source"]["kind"] == "workspace"
+            && result["revision"].is_string()
             && (matches!(call.name.as_str(), "edit" | "write") || (call.name == "read" && live_read.is_some()));
         let mut data = json!({
             "operation": call.operation, "attempt": attempt, "round": round, "call_id": call.call_id,
@@ -1449,7 +1483,7 @@ impl Session {
             .unwrap_or((None, false));
         let seq = self.journal.append(run, "tool_result", data)?;
         let mut trace = tool_trace(call, round, &result, elapsed, seq, checkpoint_seq, workspace_changed);
-        if let Some(text) = delivered.as_str() { trace.response_bytes = text.len(); }
+        trace.response_bytes = delivered.as_str().map_or_else(|| json_byte_len(&delivered), str::len);
         observer.on_tool_call(&trace);
         Ok((function_output(call, &delivered), signal.filter(|s| s["state"] == "pause")))
     }
@@ -1522,8 +1556,12 @@ fn calls_from(items: &[Value], run: usize, round: usize) -> Result<VecDeque<Call
 }
 
 fn function_output(call: &Call, value: &Value) -> Value {
-    let text = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
-    json!({"type": "function_call_output", "call_id": call.call_id, "output": text})
+    let output = match value {
+        Value::String(s) => Value::String(s.clone()),
+        Value::Array(_) => value.clone(),
+        other => Value::String(other.to_string()),
+    };
+    json!({"type": "function_call_output", "call_id": call.call_id, "output": output})
 }
 
 fn tool_trace(
@@ -1602,6 +1640,16 @@ pub fn inspect(root: &Path, name: &str, reference: Option<&str>, event: Option<u
     Ok(lines.join("\n"))
 }
 
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path.parent().ok_or("Missing parent directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    temp.write_all(bytes).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
 pub fn fork_snapshot(root: &Path, name: &str, manifest: &str, destination: &Path) -> Result<(), String> {
     let dir = session_path(root, name)?;
     let (events, _) = read_events(&dir)?;
@@ -1618,7 +1666,7 @@ pub fn fork_snapshot(root: &Path, name: &str, manifest: &str, destination: &Path
     for (path, hash) in entries {
         let target = destination.join(path);
         fs::create_dir_all(target.parent().ok_or("Missing fork parent")?).map_err(|e| e.to_string())?;
-        journal::atomic_write_durable(&target, &get_blob(&dir, &hash)?)?;
+        write_atomic(&target, &get_blob(&dir, &hash)?)?;
     }
     Ok(())
 }

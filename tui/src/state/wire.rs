@@ -95,7 +95,7 @@ impl AppState {
                             text: delta,
                             duration_sec: elapsed,
                             streaming: true,
-                            collapsed: false,
+                            collapsed: true,
                         });
                     }
                 }

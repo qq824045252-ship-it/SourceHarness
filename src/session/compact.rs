@@ -11,13 +11,14 @@ use std::fmt::Write;
 macro_rules! instructions_with_host {
     ($host:literal) => {
         concat!(
-            "You are a capable coding agent working in the user's workspace. Understand the problem thoroughly, inspect relevant code and context before editing, implement clean solutions, and verify your changes with builds or tests when appropriate. ",
-            "Batch independent read-only inspections in parallel in a single turn (multiple read/search calls or combined shell checks) instead of one call per turn. ",
-            "Prefer read over shell grep/cat/sed: read(path=\".\") lists workspace files, read(paths=[...]) batches up to 32 files, and read(path=\"...\", pattern=\"...\", regex=true, ignore_case=true, context_lines=3, glob=\"*.rs\") searches with context; read headers report line count, bytes, and line endings (lf/crlf). ",
-            "Prefer edit for targeted updates to existing files (including atomic multi-file changesets via files=[...]), and write for creating new files or full rewrites; clean up any temporary files you create. ",
-            "Workspace files (including binary documents such as .xlsx/.docx) are checkpointed automatically; use rollback(paths=[...]) to undo bad edits instead of creating manual _bak copies in the workspace. ",
-            "Use exec with command (already cwd at workspace root—no need to prepend cd <root>; built-in cross-platform POSIX shell with chains, pipes, redirections, ~, and globs) or argv=[\"program\", ...] for direct execution without shell quoting (never wrap bash/sh in argv); pass stdin (e.g. command=\"python -\", stdin=\"...\") for inline scripts. ",
-            "If the user explicitly requests a strict output format (such as raw JSON), match it exactly; otherwise respond clearly and concisely with what you changed and verified.",
+            "You are an autonomous agent working directly in the user's workspace (already cwd at workspace root). ",
+            "Inspect relevant context before changing anything, and verify changes with builds, tests, or concrete checks when applicable. ",
+            "Batch independent read-only inspections in parallel in a single turn. ",
+            "Use exec for search, exploration, builds, tests, and scripts (prefer stdin over heredocs or temp files); ",
+            "use read when you need exact line numbers/line endings before edit, batch-reading known files, or inspecting result_ref/history. ",
+            "Use edit for targeted changes to existing files and write for new files or full rewrites; clean up any temporary files you create. ",
+            "Workspace files (including binary documents such as .xlsx/.docx) are checkpointed automatically—use rollback(paths=[...]) to undo bad edits instead of creating manual _bak copies. ",
+            "If the user requests a strict output format, match it exactly; otherwise respond concisely with what changed and what was verified.",
             $host
         )
     };
@@ -47,7 +48,7 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
     let mut definitions = vec![
         // `read` leads: inspection is the first step of nearly every task, and
         // the order the tools are offered in nudges that choice.
-        definition("read", "Read numbered text from a live file (a workspace path or an absolute external path; non-UTF-8 bytes are decoded lossily and reported), list a directory (e.g. path=\".\", respecting .gitignore), search text with pattern (optional regex=true, ignore_case=true, context_lines=0..5, glob=\"*.rs\") in a file, directory, or result_ref, batch up to 32 files via paths (optionally sharing start_line/end_line/line_count/force), read a saved result_ref, or pass history=true to view workspace checkpoints, snapshots, edits, and exec/validate/rollback receipts (plus a file's historical snapshots incl. run-start). history=true does not replay per-call tool arguments; read those from result_ref instead. Unchanged live reads already in context return a compact pointer unless force=true.",
+        definition("read", "Read a live file with exact line numbers and line endings (lf/crlf) before edit (workspace path or absolute external path), batch up to 32 known files via paths (optionally sharing start_line/end_line/line_count/force), inspect a local image (.png/.jpg/.webp) visually, read a saved result_ref, or pass history=true to view checkpoints, snapshots, edits, and exec/validate/rollback receipts. Unchanged live reads already in context return a compact pointer unless force=true. Also supports directory listing (path=\".\") and text search (pattern, regex, ignore_case, context_lines, glob).",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
                 "context_lines":{"type":"integer","minimum":0,"maximum":5},"glob":text,"force":{"type":"boolean"},
@@ -144,7 +145,7 @@ fn read_one(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
 /// later read never claims more of a file than the model really saw.
 pub(super) fn batch_observations(files: &[Value], shown_ranges: &[Option<(usize, usize)>]) -> Vec<Value> {
     files.iter().enumerate().filter_map(|(index, file)| {
-        if file["status"] == "ok" && file["source"]["kind"] == "workspace" {
+        if file["status"] == "ok" && file["source"]["kind"] == "workspace" && file["revision"].is_string() {
             let mut obs = json!({"path":file["source"]["path"],"revision":file["revision"],"result_ref":file["result_ref"]});
             if let Some((a, b)) = shown_ranges.get(index).copied().flatten().filter(|(a, b)| b > a) {
                 obs["read_range"] = json!([a, b]);
@@ -278,6 +279,10 @@ pub(super) fn present(tool: &str, result: &Value, warning: Option<&Value>) -> Va
 }
 
 pub(super) fn present_with_ranges(tool: &str, result: &Value, warning: Option<&Value>) -> Presented {
+    present_with_vision(tool, result, warning, true)
+}
+
+pub(super) fn present_with_vision(tool: &str, result: &Value, warning: Option<&Value>, vision_enabled: bool) -> Presented {
     let mut footer = String::new();
     if let Some(w) = warning {
         let kind = w["kind"].as_str().unwrap_or("LOOP_WARNING");
@@ -296,6 +301,7 @@ pub(super) fn present_with_ranges(tool: &str, result: &Value, warning: Option<&V
     }
     let budget = MAX_RESPONSE_BYTES.saturating_sub(footer.len());
     let mut shown_ranges = Vec::new();
+    let mut image_blocks: Vec<Value> = Vec::new();
     let text = if let Some(files) = result["files"].as_array().filter(|_| tool == "read") {
         let batch_budget = budget.min(32_768);
         let mut text = String::new();
@@ -303,13 +309,26 @@ pub(super) fn present_with_ranges(tool: &str, result: &Value, warning: Option<&V
         for (i, file) in files.iter().enumerate() {
             if i > 0 { text.push_str("\n\n"); }
             let bytes = batch_budget.saturating_sub(text.len() + 2 * (files.len() - 1 - i)) / (files.len() - i);
-            let (part, delivered) = result_text(tool, file, bytes);
-            let eligible = file["status"] == "ok" && file["source"]["kind"] == "workspace";
+            let (part, delivered) = if file["status"] == "ok" && file["kind"] == "image" {
+                present_image_entry(file, vision_enabled, &mut image_blocks)
+            } else {
+                result_text(tool, file, bytes)
+            };
+            let eligible = file["status"] == "ok" && file["source"]["kind"] == "workspace" && file["deduped"] != true;
             let start = file["range"]["byte_start"].as_u64().unwrap_or(0) as usize;
             shown_ranges.push(delivered.filter(|&n| n > 0).filter(|_| eligible).map(|n| (start, start + n)));
             text.push_str(&part);
         }
         text
+    } else if tool == "read" && result["status"] == "ok" && result["kind"] == "image" {
+        let (part, delivered) = present_image_entry(result, vision_enabled, &mut image_blocks);
+        if let Some(shown) = delivered.filter(|&n| n > 0) {
+            let start = result["range"]["byte_start"].as_u64().unwrap_or(0) as usize;
+            if result["source"]["kind"] == "workspace" && result["deduped"] != true {
+                shown_ranges.push(Some((start, start + shown)));
+            }
+        }
+        part
     } else {
         let (text, delivered) = result_text(tool, result, budget);
         if let Some(shown) = delivered.filter(|&n| n > 0) {
@@ -320,7 +339,32 @@ pub(super) fn present_with_ranges(tool: &str, result: &Value, warning: Option<&V
         }
         text
     };
-    Presented { text: json!(format!("{text}{footer}")), shown_ranges }
+    let full_text = format!("{text}{footer}");
+    let output = if image_blocks.is_empty() {
+        json!(full_text)
+    } else {
+        let mut parts = Vec::with_capacity(1 + image_blocks.len());
+        parts.push(json!({"type": "input_text", "text": full_text}));
+        parts.extend(image_blocks);
+        Value::Array(parts)
+    };
+    Presented { text: output, shown_ranges }
+}
+
+fn present_image_entry(result: &Value, vision_enabled: bool, image_blocks: &mut Vec<Value>) -> (String, Option<usize>) {
+    let summary = result["content"].as_str().unwrap_or("").to_owned();
+    if result["deduped"] == true || result["image_omitted"] == true {
+        return (summary, None);
+    }
+    if !vision_enabled {
+        return (format!("{summary} [image content omitted: vision disabled for current model]"), None);
+    }
+    if let Some(data_url) = result["image"]["data_url"].as_str() {
+        image_blocks.push(json!({"type": "input_image", "image_url": data_url}));
+        let bytes = result["image"]["bytes"].as_u64().map(|n| n as usize);
+        return (summary, bytes);
+    }
+    (summary, None)
 }
 
 /// A `result_ref` (`r1023`) passed as `path` cannot exist on disk; the output
@@ -801,5 +845,101 @@ mod tests {
         let text = history["content"].as_str().unwrap();
         assert!(text.contains("exec exit=0 result_ref=\"r1\""), "{text}");
         assert!(!text.contains("changed="), "an empty revision pair cannot have changed paths: {text}");
+    }
+
+    #[test]
+    fn read_multimodal_images_and_graceful_degradation() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+        let jpg_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01";
+        let webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00";
+        fs::write(dir.path().join("chart.png"), png_bytes).unwrap();
+        fs::write(dir.path().join("photo.jpg"), jpg_bytes).unwrap();
+        fs::write(dir.path().join("slide.webp"), webp_bytes).unwrap();
+        fs::write(dir.path().join("corrupt.png"), b"not really a png").unwrap();
+        fs::write(dir.path().join("notes.txt"), "hello text\n").unwrap();
+
+        for (file, mime) in [
+            ("chart.png", "image/png"),
+            ("photo.jpg", "image/jpeg"),
+            ("slide.webp", "image/webp"),
+        ] {
+            let res = read(&ctx, &mut journal, 1, &json!({"path": file})).unwrap();
+            assert_eq!(res["status"], "ok", "{res}");
+            assert_eq!(res["kind"], "image", "{res}");
+            assert_eq!(res["media_type"], mime, "{res}");
+
+            let presented = present_with_vision("read", &res, None, true);
+            let parts = presented.text.as_array().expect("vision-enabled image read must return array blocks");
+            assert_eq!(parts.len(), 2, "{parts:?}");
+            assert_eq!(parts[0]["type"], "input_text");
+            assert_eq!(parts[1]["type"], "input_image");
+            let url = parts[1]["image_url"].as_str().unwrap();
+            assert!(url.starts_with(&format!("data:{mime};base64,")), "{url}");
+
+            let degraded = present_with_vision("read", &res, None, false);
+            let text = degraded.text.as_str().expect("non-vision model must receive plain string");
+            assert!(text.contains("vision disabled"), "{text}");
+            assert!(!text.contains("data:image/"), "{text}");
+        }
+
+        let invalid = read(&ctx, &mut journal, 1, &json!({"path": "corrupt.png"})).unwrap();
+        assert_eq!(invalid["status"], "error", "{invalid}");
+        assert_eq!(invalid["code"], "INVALID_IMAGE", "{invalid}");
+
+        let huge = vec![0u8; super::tools::MAX_IMAGE_BYTES + 16];
+        fs::write(dir.path().join("huge.png"), &huge).unwrap();
+        let over = read(&ctx, &mut journal, 1, &json!({"path": "huge.png"})).unwrap();
+        assert_eq!(over["status"], "ok", "{over}");
+        assert_eq!(over["image_omitted"], true, "{over}");
+        assert_eq!(over["omitted_reason"], "IMAGE_TOO_LARGE", "{over}");
+        let presented_over = present_with_vision("read", &over, None, true);
+        assert!(presented_over.text.is_string(), "oversized image must degrade to text: {}", presented_over.text);
+
+        let txt = read(&ctx, &mut journal, 1, &json!({"path": "notes.txt"})).unwrap();
+        assert_eq!(txt["status"], "ok", "{txt}");
+        let presented_txt = present_with_vision("read", &txt, None, true);
+        assert!(presented_txt.text.as_str().unwrap().contains("1\thello text"));
+
+        let mut gw = crate::transport::GatewayConfig::from_env();
+        gw.vision = false;
+        let client = crate::transport::ResponsesClient::new(gw);
+        let img_res = read(&ctx, &mut journal, 1, &json!({"path": "chart.png", "force": true})).unwrap();
+        let img_ref = img_res["result_ref"].as_str().unwrap().to_owned();
+        let img_presented = present_with_vision("read", &img_res, None, true);
+        let call = super::super::Call {
+            operation: "1.1.1".to_owned(),
+            call_id: "call_img".to_owned(),
+            name: "read".to_owned(),
+            raw_args: r#"{"path":"chart.png"}"#.to_owned(),
+        };
+        let fn_out = super::super::function_output(&call, &img_presented.text);
+        assert!(fn_out["output"].is_array());
+        let body = client.request_body(&[fn_out], None, &[]);
+        let out_str = body["input"][0]["output"].as_str().expect("non-vision request_body must downgrade array output to string");
+        assert!(out_str.contains("image content omitted"), "{out_str}");
+
+        // Re-reading an image by result_ref returns the image cleanly instead of failing UTF-8 decoding.
+        let by_ref = read(&ctx, &mut journal, 1, &json!({"result_ref": img_ref})).unwrap();
+        assert_eq!(by_ref["status"], "ok", "{by_ref}");
+        assert_eq!(by_ref["kind"], "image", "{by_ref}");
+        assert_eq!(by_ref["media_type"], "image/png", "{by_ref}");
+
+        // Text-slicing or searching an image (live path or stored result_ref) returns a structured error.
+        for bad_args in [
+            json!({"path": "chart.png", "start_line": 1}),
+            json!({"path": "chart.png", "pattern": "PNG"}),
+            json!({"result_ref": img_ref, "start_line": 1}),
+            json!({"result_ref": img_ref, "pattern": "PNG"}),
+        ] {
+            let err = read(&ctx, &mut journal, 1, &bad_args).unwrap();
+            assert_eq!(err["status"], "error", "{bad_args} -> {err}");
+            assert_eq!(err["code"], "UNSUPPORTED_CONTENT", "{bad_args} -> {err}");
+        }
+
+        // Omitted oversized image (revision: null) must not emit a live observation pretending the file is absent.
+        let obs = batch_observations(&[over.clone(), txt.clone()], &[None, Some((0, 11))]);
+        assert_eq!(obs.len(), 1, "oversized omitted image must be skipped in batch_observations: {obs:?}");
+        assert_eq!(obs[0]["path"], "notes.txt");
     }
 }

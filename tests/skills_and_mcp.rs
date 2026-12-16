@@ -181,3 +181,101 @@ for line in sys.stdin:
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "verified");
 }
+
+#[test]
+fn skills_check_rejects_corrupt_workspace_config() {
+    let ws = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join(".sourceharness")).unwrap();
+    fs::write(ws.path().join(".sourceharness/config.json"), "{ invalid json").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["skills", "check", "--root", ws.path().to_str().unwrap()])
+        .env("SOURCE_HARNESS_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "skills check must fail on invalid config.json");
+    assert_eq!(out.status.code(), Some(3), "expected runtime error exit code 3");
+}
+
+#[test]
+fn agent_injects_global_and_workspace_agents_md_and_respects_isolation() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+
+    fs::write(
+        home.path().join("model.json"),
+        serde_json::to_string(&json!({
+            "base_url": format!("http://{addr}/v1"),
+            "api_key": "test-key",
+            "model": "mock-agents-md"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(home.path().join("AGENTS.md"), "GLOBAL_AGENT_RULE=alpha\n").unwrap();
+    fs::write(ws.path().join("AGENTS.md"), "WORKSPACE_AGENT_RULE=beta\n").unwrap();
+
+    let server = thread::spawn(move || {
+        // Request 1: both global and workspace AGENTS.md are injected in order.
+        let (mut s1, _) = listener.accept().unwrap();
+        let req1 = read_request(&mut s1);
+        let inst1 = req1["instructions"].as_str().unwrap_or("");
+        let pos_g = inst1
+            .find("GLOBAL_AGENT_RULE=alpha")
+            .expect("missing global AGENTS.md");
+        let pos_w = inst1
+            .find("WORKSPACE_AGENT_RULE=beta")
+            .expect("missing workspace AGENTS.md");
+        assert!(pos_g < pos_w, "workspace AGENTS.md must follow global: {inst1}");
+        send_response(
+            s1,
+            vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok-both"}]})],
+        );
+
+        // Request 2: with agents_md_inherit_global=false, only workspace AGENTS.md is injected.
+        let (mut s2, _) = listener.accept().unwrap();
+        let req2 = read_request(&mut s2);
+        let inst2 = req2["instructions"].as_str().unwrap_or("");
+        assert!(!inst2.contains("GLOBAL_AGENT_RULE=alpha"), "global AGENTS.md leaked: {inst2}");
+        assert!(inst2.contains("WORKSPACE_AGENT_RULE=beta"), "missing workspace AGENTS.md: {inst2}");
+        send_response(
+            s2,
+            vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok-ws-only"}]})],
+        );
+    });
+
+    let out1 = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", ws.path().to_str().unwrap(), "--session", "s-both", "--prompt", "hi"])
+        .env("SOURCE_HARNESS_HOME", home.path())
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_MODEL")
+        .env_remove("OPENAI_REASONING_EFFORT")
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "stderr: {}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "ok-both");
+
+    fs::create_dir_all(ws.path().join(".sourceharness")).unwrap();
+    fs::write(
+        ws.path().join(".sourceharness/config.json"),
+        r#"{"agents_md_inherit_global": false}"#,
+    )
+    .unwrap();
+    let out2 = Command::new(env!("CARGO_BIN_EXE_source_harness"))
+        .args(["agent", "--root", ws.path().to_str().unwrap(), "--session", "s-ws", "--prompt", "hi"])
+        .env("SOURCE_HARNESS_HOME", home.path())
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_MODEL")
+        .env_remove("OPENAI_REASONING_EFFORT")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    assert!(out2.status.success(), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "ok-ws-only");
+}

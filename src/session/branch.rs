@@ -1,12 +1,11 @@
-use super::journal::{atomic_write_durable, get_blob, put_blob, read_events, revision, Journal};
+use super::journal::{clone_prefix, get_blob, has_db, read_events, revision, Journal};
 use super::rollback::reconstruct_manifest_at;
-use super::{session_path, tools};
+use super::{session_path, tools, write_atomic};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,7 +65,7 @@ fn branch_session_locked(
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root))?;
     let from_dir = session_path(ctx.root(), from_session)?;
     let to_dir = session_path(ctx.root(), to_session)?;
-    if !from_dir.join("events.jsonl").is_file() {
+    if !has_db(&from_dir) {
         return Err(format!("Source session `{from_session}` has no recorded events."));
     }
     if to_dir.exists() {
@@ -86,32 +85,9 @@ fn branch_session_locked(
         return Err(format!("Branch event {to_event} is out of range (1..={}).", events.len()));
     }
     let (_, target_manifest) = reconstruct_manifest_at(&events, &from_dir, to_event, false)?;
-    let to_blobs = to_dir.join("blobs");
-    fs::create_dir_all(&to_blobs).map_err(|e| e.to_string())?;
-    let from_blobs = from_dir.join("blobs");
-    if from_blobs.is_dir() {
-        for entry in fs::read_dir(&from_blobs).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if entry.path().is_file() {
-                let dst = to_blobs.join(entry.file_name());
-                if !dst.exists() && fs::hard_link(entry.path(), &dst).is_err() {
-                    fs::copy(entry.path(), &dst).map_err(|e| e.to_string())?;
-                }
-            }
-        }
-    }
-    let ws_rev = put_blob(&to_blobs, &serde_json::to_vec(&target_manifest).map_err(|e| e.to_string())?)?;
-
-    fs::create_dir_all(&to_dir).map_err(|e| e.to_string())?;
-    {
-        let mut out = fs::File::create(to_dir.join("events.jsonl")).map_err(|e| e.to_string())?;
-        for event in &events[..to_event] {
-            let mut line = serde_json::to_vec(event).map_err(|e| e.to_string())?;
-            line.push(b'\n');
-            out.write_all(&line).map_err(|e| e.to_string())?;
-        }
-        out.sync_all().map_err(|e| e.to_string())?;
-    }
+    let manifest_bytes = serde_json::to_vec(&target_manifest).map_err(|e| e.to_string())?;
+    let ws_rev = revision(&manifest_bytes);
+    clone_prefix(&from_dir, &to_dir, to_event, &[(&ws_rev, &manifest_bytes)])?;
 
     if restore_workspace {
         let ignore = super::ignore::Ignore::read(ctx.root());
@@ -145,7 +121,7 @@ fn branch_session_locked(
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 let bytes = get_blob(&to_dir, hash)?;
-                atomic_write_durable(&target, &bytes)?;
+                write_atomic(&target, &bytes)?;
             }
         }
     }
@@ -178,6 +154,6 @@ fn branch_session_locked(
         created_ms: now_ms,
     };
     let meta = serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?;
-    atomic_write_durable(&to_dir.join("branch.json"), &meta)?;
+    write_atomic(&to_dir.join("branch.json"), &meta)?;
     Ok(info)
 }

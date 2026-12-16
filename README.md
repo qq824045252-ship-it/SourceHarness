@@ -5,7 +5,7 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
 ## Architecture
 
 - **Compact Tool Kernel (`src/session/`)**:
-  - `read`: Read numbered UTF-8 text (16 KiB browse pages, 14 KiB when an outline is attached, 48 KiB for explicit ranges; headers report line/byte/EOL/`rN` refs), list directories (`path="."`, respecting root `.gitignore`), search text/regex (`pattern`, `regex=true`, optional `glob="*.rs"`) across files/directories/`result_ref`, batch up to 32 live files (`paths`, with shared `start_line`/`end_line`/`line_count`/`force`), page stored outputs (`result_ref`), or inspect the causal session timeline (`history=true`, or `history=true` + `path` incl. run-start snapshots). Absolute directories outside the workspace are listed one level deep (max 500 entries) instead of being rejected. A single tool response is capped at 128 KiB (`MAX_RESPONSE_BYTES`), with `result_ref` pointers for oversized payloads.
+  - `read`: Read numbered UTF-8 text (16 KiB browse pages, 14 KiB when an outline is attached, 48 KiB for explicit ranges; headers report line/byte/EOL/`rN` refs), visually inspect local images (`.png`/`.jpg`/`.webp`, up to 4 MiB, returning multimodal `input_image` blocks for vision-capable models and gracefully degrading otherwise), batch up to 32 live files (`paths`, with shared `start_line`/`end_line`/`line_count`/`force`), page stored outputs (`result_ref`), inspect the causal session timeline (`history=true`, or `history=true` + `path` incl. run-start snapshots), or list directories (`path="."`, respecting root `.gitignore`) and search text/regex (`pattern`, `regex=true`, optional `glob="*.rs"`). Absolute directories outside the workspace are listed one level deep (max 500 entries) instead of being rejected. A single tool response is capped at 128 KiB (`MAX_RESPONSE_BYTES`), with `result_ref` pointers for oversized payloads.
   - `edit` & `write`: Workspace-contained mutations supporting single-file edits and atomic multi-file changesets (`files=[{path, changes|content}]` with all-or-nothing preflight), implicit optimistic revision locking (`observed_revision`, synchronized across `exec` workspace mutations), auto-CRLF preservation, trailing-newline drop warnings, `REVISION_CONFLICT` unified diffs (`diffy`), `TEXT_NOT_FOUND` anchor diagnostics, and `NO_OP_EDIT` protection.
   - `exec`: Cross-platform shell execution anchored with `cwd` at the workspace root (`/bin/sh -c` on Unix, built-in `mini_shell` delegating to Git Bash or `cmd.exe` on Windows) with a 128 KiB command limit, optional `stdin` up to 1 MiB (avoiding temporary helper scripts), configurable timeout (built-in default 300s, max 1800s; see `RuntimeLimits`) with full process-tree cleanup on timeout, 4 MiB per-stream capture, tiered output previews (8 KiB success / 16 KiB failure), and `before_workspace_revision`/`workspace_revision` tracking. Suite output piped through `head`/`tail` (`cargo`/`pytest`/`unittest`) is rejected before any disk work (`EXEC_SUITE_PIPE`, escape with `allow_suite_pipe=true`) because the kernel distills suite summaries automatically; receipts expose `pipeline_stage_failures` when a pipeline stage failed behind a final exit 0 (synchronous mini_shell backend only — not background jobs or shell fallbacks; informational, status and guard semantics unchanged). Suite rejection covers `cargo test`/`nextest`, pytest, and unittest — other cargo subcommands piped into `head` stay allowed. Background `job` starts carry non-blocking hints for stream-buffering pipes and `target/` build-artifact contention (Windows os error 32).
   - **Workspace Containment & `exec` Boundary**: `read`, `edit`, and `write` strictly enforce relative workspace paths via `permitted()` + canonicalized boundary checks (blocking reserved paths and escaping symlinks). By design, **`exec` is NOT OS-sandboxed**: it runs native toolchain commands under the current user's permissions with `cwd` set to the workspace root (OS-specific sandboxes like `bwrap`/`seccomp`/`landlock` are explicitly disallowed by `scripts/check_repo_invariants.py` so Windows, Linux, and macOS stay uniform). Do not run untrusted prompts on sensitive hosts without external isolation.
@@ -14,8 +14,8 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
 - **Timeline Branching & Multi-Worker Merge Gate (`branch.rs`, `merge.rs`)**:
   - `branch`: Forks a new session from any event `seq=K` with byte-identical `0..=K` prompt prefix preservation (100% KV-cache reuse), optional workspace rewind, and distilled lesson steering without dead-end history noise.
   - `worker spawn` / `worker merge`: Runs concurrent agents in isolated workspace copies sharing immutable SHA-256 blobs, then merges back through a serial three-way merge (`diffy::merge`) + mandatory `validate` semantic gate (blocking Write Skew / cross-file semantic conflicts before touching mainline).
-- **Durable WAL & Guard (`journal.rs`, `inbox.rs`, `guard.rs`)**:
-  - Append-only JSONL journal (`events.jsonl`) and SHA-256 content-addressed `blobs/` store supporting crash recovery (`--resume`, `--continue`) and interactive chat steering (`:steer`). The formal event contract (envelope, inline text vs blob references, prune/replay boundaries) is documented in `docs/journal-schema.md`.
+- **Durable SQLite WAL & Guard (`journal.rs`, `inbox.rs`, `guard.rs`)**:
+  - Single-session SQLite database (`sessions/<name>/session.db` in WAL mode with atomic `events` + SHA-256 content-addressed `blobs` tables) supporting concurrent read-only inspection, crash recovery (`--resume`, `--continue`), and interactive chat steering (`:steer`). The formal event contract (schema, inline text vs blob references, prune/replay boundaries) is documented in `docs/journal-schema.md`.
   - Loop guard detecting `REPEATED_FAILURE`, `EDIT_ERROR_STREAK`, `EXEC_WITHOUT_PROGRESS`, and `VALIDATION_OSCILLATION` while preserving static `instructions`, `tools`, and append-only `input` prefixes for prompt caching.
 - **Responses Transport (`src/transport/`)**:
   - Stateless SSE client over the OpenAI Responses API with `reasoning`, `function_call`, and `function_call_output` replay and incremental terminal streaming.
@@ -26,11 +26,16 @@ Run `source_harness init` once to create `~/.sourceharness/` (overridable via `S
 
 ```text
 ~/.sourceharness/
-├── config.json   # Global runtime limits (overridden field-by-field by <workspace>/.sourceharness/config.json)
-├── model.json    # Global model profiles & gateway config (overridden by <workspace>/.sourceharness/model.json)
-├── mcp.json      # Global MCP servers (stdio or Streamable HTTP; merged with <workspace>/.sourceharness/mcp.json)
-└── skills/       # Auto-discovered Agent Skills (<skill-name>/SKILL.md; workspace skills override global)
+├── AGENTS.md     # Optional global agent instructions (layered with ~/.agents/AGENTS.md, <workspace>/AGENTS.md, and <workspace>/.sourceharness/AGENTS.md)
+├── config.json   # Global runtime limits & skill/AGENTS.md isolation defaults (overridden field-by-field by <workspace>/.sourceharness/config.json)
+├── model.json    # Global model profiles, gateway config, and optional `vision` flag (overridden by <workspace>/.sourceharness/model.json)
+├── mcp.json      # Global MCP servers (stdio or Streamable HTTP; workspace supports `inherit_global`, `enable`, `disable`, and partial overrides)
+└── skills/       # Auto-discovered Agent Skills (<skill-name>/SKILL.md)
 ```
+
+Instruction files (`AGENTS.md`, up to 32 KiB per file, deduplicated across symlinks) are loaded once at session start in ascending precedence: `~/.agents/AGENTS.md` (skipped when `SOURCE_HARNESS_HOME` is set) -> `~/.sourceharness/AGENTS.md` -> `<workspace>/AGENTS.md` -> `<workspace>/.sourceharness/AGENTS.md` (disable global inheritance with `"agents_md_inherit_global": false` in `config.json`).
+
+Skill discovery follows ascending precedence: `~/.sourceharness/skills/` < `~/.agents/skills/` < `<workspace>/.sourceharness/skills/` < `<workspace>/.agents/skills/`, with optional workspace isolation via `skills_inherit_global`, `skills_enable`, and `skills_disable` in `config.json`. Run `source_harness skills check [--root <dir>]` to audit skills against the Agent Skills specification.
 
 Environment variables and CLI flags still override both workspace and global files:
 
@@ -56,11 +61,12 @@ source_harness handoff --root <dir> [--session <name>] [--note <text>]
 source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>
 source_harness worker rebase --root <main-dir> --worker <worker-dir>
 source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]
+source_harness skills check [--root <dir>]
 ```
 
 - Unknown flags are rejected (exit code `2`), and nested subcommands accept flags in any order (e.g. `session --root <dir> list`).
 - Exit codes: `0` ok, `1` runtime error, `2` CLI usage/argument error, `3` configuration/check error, `4` upstream transport/HTTP error, `5` paused (turn limit, loop guard, or user cancel).
-- Disk retention: `source_harness session prune [--dry-run]` defaults to `--days 14 --keep 10 --gc-blobs --prune-requests` (reclaiming redundant full-prefix `model_request` blobs while preserving checkpoints, artifacts, and replayability).
+- Disk retention: `source_harness session prune [--dry-run]` defaults to `--days 14 --keep 10 --prune-requests` (reclaiming redundant full-prefix `model_request` blobs inside `session.db` while preserving checkpoints, artifacts, and replayability).
 - Interactive `chat` accepts `:steer <instruction>` to redirect an active run, `:resume` to resume a paused run, and `:quit`/`:exit` to leave.
 - Pass `--checks <file>` (placed outside the workspace) mapping check names to `{ "program", "args", "description", "artifacts", "inputs", "timeout_seconds" }`.
 
@@ -73,9 +79,11 @@ tray host, no console-handle inheritance: `Esc` cancels into the same 20 ms proc
 kill.
 
 Closing the window stops the worker; reopening the same workspace restores the
-conversation and the timeline from the durable journal (`events.jsonl` + `blobs/`), so
-a cold start after a reboot resumes byte-identically. Upstream KV-cache reuse depends on
-that byte-identical prefix plus gateway cache TTL, not on a resident process.
+conversation and the timeline from the durable SQLite journal (`session.db`), so
+a cold start after a reboot resumes byte-identically. Reasoning (`Thinking`) blocks
+start collapsed as a single-line summary (`click` or `Ctrl+K` to expand/collapse).
+Upstream KV-cache reuse depends on that byte-identical prefix plus gateway cache TTL,
+not on a resident process.
 
 ```powershell
 source_harness-tui  --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>]

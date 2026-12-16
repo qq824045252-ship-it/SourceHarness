@@ -1,15 +1,68 @@
 # Changelog
 
-## Unreleased
+## v3.0.0 — 2026-12-16
+
+### Added
+
+- Automatic global and workspace `AGENTS.md` loading (`src/agents_md.rs`):
+  layers `~/.agents/AGENTS.md` (when `SOURCE_HARNESS_HOME` is unset),
+  `~/.sourceharness/AGENTS.md`, `<workspace>/AGENTS.md`, and
+  `<workspace>/.sourceharness/AGENTS.md` once at session start (symlink
+  deduplicated, 32 KiB cap per file with UTF-8 truncation warnings,
+  `agents_md_inherit_global` opt-out in `config.json`, and `agents_md_revision`
+  tracking for deterministic `--resume`).
+- Multimodal image reading in `read`: local `.png`, `.jpg`/`.jpeg`, and `.webp`
+  images (up to 4 MiB, validated by magic bytes) return structured
+  `input_image` blocks for vision-capable models (`model.json` `"vision": true`,
+  defaulting to `true`) and degrade cleanly to text metadata when vision is
+  disabled or an image exceeds the size cap.
+- Agent Skills standard support (`skills.rs`): zero-dependency YAML frontmatter
+  parser, multi-directory discovery precedence (`~/.sourceharness/skills` <
+  `~/.agents/skills` < `<workspace>/.sourceharness/skills` <
+  `<workspace>/.agents/skills`), lenient spec-validation warnings, workspace
+  isolation controls (`skills_inherit_global`, `skills_enable`,
+  `skills_disable` in `config.json`), activation-time `x-cli-bin` PATH checks,
+  and `source_harness skills check [--root <dir>]`.
+- Three-layer MCP configuration governance (`mcp.rs`): global
+  `~/.sourceharness/mcp.json`, workspace `<workspace>/.sourceharness/mcp.json`
+  with `inherit_global`/`enable`/`disable` and partial `mcpServers` overrides,
+  and runtime ACP `extra_mcp` overlays, with startup diagnostics routed through
+  a unified non-blocking warning channel (CLI stderr, TUI `⚠` notice, ACP
+  stderr).
+- Single-session SQLite WAL storage (`sessions/<name>/session.db` via bundled
+  `rusqlite`): atomic `events` + SHA-256 content-addressed `blobs` tables in
+  one file per session with concurrent read-only WAL access, single-transaction
+  branch prefix cloning, and in-connection live request-blob pruning.
+
+### Changed
+
+- Simplified kernel `INSTRUCTIONS` to a minimal four-line invariant core,
+  moving operational guidance into tool schemas and error hints while
+  calibrating `read` browse/range wording.
+- TUI Thinking panels now start collapsed by default with a single-line
+  summary (`Ctrl+T` toggles expansion).
+- `scripts/export_tool_calls.py` now reads `session.db` directly via Python's
+  standard-library `sqlite3`.
+
+### Removed
+
+- Replaced legacy `events.jsonl` + per-session `blobs/` storage, file-system
+  durability shims (`sync_dir`, `atomic_write_durable`, `persist_temp_file`,
+  `remove_file_retry`), and cross-session `--gc-blobs` reachability sweeps with
+  self-contained `session.db` files.
 
 ### Fixed
 
-- `session prune --gc-blobs --dry-run` reports again while a workspace is in
-  use. The pass made the workspace lock advisory for a dry run but still
-  refused on a locked `session.lock`, so it printed the advisory line and then
-  failed with "Session `…` is open" - the exact moment someone wants to look at
-  the store. Only a pass that holds the lock refuses over a live session now;
-  the deleting pass is unchanged.
+- Disabled `officecli` auto-resident (`OFFICECLI_NO_AUTO_RESIDENT=1`) in
+  `NON_INTERACTIVE_ENV` and ignored Excel/WPS (`~$*`) and LibreOffice
+  (`.~lock.*#`) lock files during workspace capture.
+- Hardened `read` against binary/image `result_ref` UTF-8 errors, range-sliced
+  or pattern-searched image files, and `revision: null` observations from
+  oversized omitted images.
+- Ensured workspace MCP `disable` lists win over partial `mcpServers`
+  overrides, excluded explicitly disabled skills from missing-`enable`
+  warnings, and made `skills check` fail fast on invalid workspace
+  `config.json`.
 
 ## v2.9.0 — 2026-12-14
 

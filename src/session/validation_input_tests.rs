@@ -160,5 +160,5 @@ fn large_binaries_are_hashed_for_change_detection_without_retaining_a_blob() {
     let manifest_ref = save_workspace(&ctx, &journal).unwrap();
     let manifest: BTreeMap<String, String> = serde_json::from_slice(&journal.get(&manifest_ref).unwrap()).unwrap();
     let hash = manifest.get("large.bin").expect("the large file is still part of the manifest");
-    assert!(journal.get(hash).is_err(), "the 8 MiB+ binary must not be copied into blobs/");
+    assert!(journal.get(hash).is_err(), "the 8 MiB+ binary must not be retained in session.db blobs");
 }

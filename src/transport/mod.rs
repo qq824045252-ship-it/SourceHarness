@@ -117,6 +117,7 @@ pub struct GatewayConfig {
     pub handoff_hard_pct: usize,
     pub max_handoffs_per_run: usize,
     pub rot_gc_pct: usize,
+    pub vision: bool,
 }
 
 impl Default for GatewayConfig {
@@ -153,6 +154,10 @@ impl GatewayConfig {
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .filter(|&v| v <= 100)
                 .unwrap_or(0),
+            vision: std::env::var("OPENAI_VISION").ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no")),
         }
     }
 }
@@ -252,11 +257,72 @@ fn strip_plaintext_reasoning(body: &mut Value) -> bool {
     items.len() != before
 }
 
+fn has_image_tool_output(items: &[Value]) -> bool {
+    items.iter().any(|item| {
+        item.get("type").and_then(Value::as_str) == Some("function_call_output")
+            && item.get("output").and_then(Value::as_array).is_some_and(|parts| {
+                parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("input_image"))
+            })
+    })
+}
+
+fn downgrade_image_item(item: &Value) -> Value {
+    if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+        return item.clone();
+    }
+    let Some(parts) = item.get("output").and_then(Value::as_array) else {
+        return item.clone();
+    };
+    if !parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("input_image")) {
+        return item.clone();
+    }
+    let mut lines = Vec::new();
+    let mut omitted = 0usize;
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("input_text") => {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    lines.push(t.to_owned());
+                }
+            }
+            Some("input_image") => {
+                omitted += 1;
+            }
+            _ => {}
+        }
+    }
+    if omitted > 0 {
+        let suffix = if omitted == 1 {
+            "[image content omitted: current model does not support vision input]".to_owned()
+        } else {
+            format!("[{omitted} images omitted: current model does not support vision input]")
+        };
+        lines.push(suffix);
+    }
+    let mut downgraded = item.clone();
+    downgraded["output"] = json!(lines.join("\n"));
+    downgraded
+}
+
+fn downgrade_image_outputs(body: &mut Value) -> bool {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if !has_image_tool_output(items) {
+        return false;
+    }
+    for item in items.iter_mut() {
+        *item = downgrade_image_item(item);
+    }
+    true
+}
+
 pub struct ResponsesClient {
     config: GatewayConfig,
     agent: ureq::Agent,
     include_rejected: AtomicBool,
     plaintext_reasoning_rejected: AtomicBool,
+    vision_rejected: AtomicBool,
 }
 
 impl ResponsesClient {
@@ -274,14 +340,21 @@ impl ResponsesClient {
             agent,
             include_rejected: AtomicBool::new(false),
             plaintext_reasoning_rejected: AtomicBool::new(false),
+            vision_rejected: AtomicBool::new(false),
         }
     }
     pub fn config(&self) -> &GatewayConfig { &self.config }
 
     pub(crate) fn request_body(&self, input: &[Value], instructions: Option<&str>, tools: &[Value]) -> Value {
+        let strip_reasoning = self.plaintext_reasoning_rejected.load(Ordering::Relaxed);
+        let strip_vision = !self.config.vision || self.vision_rejected.load(Ordering::Relaxed);
         let filtered_input: Vec<Value>;
-        let input_slice = if self.plaintext_reasoning_rejected.load(Ordering::Relaxed) {
-            filtered_input = input.iter().filter(|item| !is_plaintext_reasoning_item(item)).cloned().collect();
+        let input_slice = if strip_reasoning || (strip_vision && has_image_tool_output(input)) {
+            filtered_input = input
+                .iter()
+                .filter(|item| !(strip_reasoning && is_plaintext_reasoning_item(item)))
+                .map(|item| if strip_vision { downgrade_image_item(item) } else { item.clone() })
+                .collect();
             filtered_input.as_slice()
         } else {
             input
@@ -330,6 +403,19 @@ impl ResponsesClient {
                         if let Some(object) = current.as_object_mut() {
                             object.remove("include");
                         }
+                        continue;
+                    }
+                    let has_images = current
+                        .get("input")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| has_image_tool_output(items));
+                    let is_vision_error = has_images
+                        && (lower.contains("image")
+                            || lower.contains("vision")
+                            || lower.contains("multimodal")
+                            || lower.contains("expected a string"));
+                    if is_vision_error && downgrade_image_outputs(&mut current) {
+                        self.vision_rejected.store(true, Ordering::Relaxed);
                         continue;
                     }
                     return Err(TransportError::Http(detail));

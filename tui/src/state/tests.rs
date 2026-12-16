@@ -506,3 +506,37 @@ fn a_notice_lands_in_the_transcript_as_a_system_line() {
     assert!(text.starts_with("⚠ "), "{text}");
     assert!(text.contains("no rollback checkpoints"), "{text}");
 }
+
+#[test]
+fn reasoning_delta_starts_collapsed_and_toggles() {
+    let mut state = AppState::new();
+    state.apply_wire(WireEvent::TurnStart { turn: 1 });
+    state.apply_wire(WireEvent::ReasoningDelta {
+        delta: "first line\nsecond line".to_owned(),
+    });
+    assert_eq!(state.entries.len(), 1);
+    let ConversationEntry::Thinking {
+        collapsed,
+        streaming,
+        text,
+        ..
+    } = &state.entries[0]
+    else {
+        panic!("expected Thinking entry");
+    };
+    assert!(*collapsed, "streaming reasoning must start collapsed");
+    assert!(*streaming);
+    assert_eq!(text, "first line\nsecond line");
+
+    state.toggle_latest_thinking();
+    let ConversationEntry::Thinking { collapsed, .. } = &state.entries[0] else {
+        panic!("expected Thinking entry");
+    };
+    assert!(!*collapsed, "toggle_latest_thinking must expand");
+
+    state.toggle_latest_thinking();
+    let ConversationEntry::Thinking { collapsed, .. } = &state.entries[0] else {
+        panic!("expected Thinking entry");
+    };
+    assert!(*collapsed, "second toggle_latest_thinking must collapse again");
+}

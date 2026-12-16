@@ -88,16 +88,36 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
             } => {
                 tagged.push((Line::raw(""), None));
                 let arrow = if *collapsed { "▸" } else { "▾" };
+                let line_count = text.lines().count().max(1);
+                let lines_label = if line_count == 1 {
+                    "1 line".to_owned()
+                } else {
+                    format!("{line_count} lines")
+                };
+                let (label, label_color) = if *streaming {
+                    (format!("{} Thinking", state.spinner()), AMBER)
+                } else {
+                    ("Thought".to_owned(), FG_MUTED)
+                };
+                let hint = if *collapsed {
+                    "click/Ctrl+K expand"
+                } else {
+                    "click/Ctrl+K collapse"
+                };
                 tagged.push((
                     Line::from(vec![
                         Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
-                        Span::styled("Thinking ", Style::default().fg(FG_MUTED)),
-                        Span::styled(format!("{duration_sec:.1}s"), Style::default().fg(FG_FAINT)),
+                        Span::styled(label, Style::default().fg(label_color)),
+                        Span::styled(" · ", Style::default().fg(FG_FAINT)),
+                        Span::styled(lines_label, Style::default().fg(FG_DIM)),
+                        Span::styled(
+                            format!("   {hint}  {duration_sec:.1}s"),
+                            Style::default().fg(FG_FAINT),
+                        ),
                     ]),
                     Some(HitTarget::ThinkingHeader(entry_idx)),
                 ));
                 if !collapsed {
-                    let line_count = text.lines().count().max(1);
                     for (idx, part) in text.lines().enumerate() {
                         let mut spans = vec![Span::styled(
                             format!("   {part}"),

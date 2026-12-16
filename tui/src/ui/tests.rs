@@ -917,3 +917,38 @@ fn the_command_popup_shows_above_the_input_box() {
         "each row carries its one-line explanation"
     );
 }
+
+#[test]
+fn thinking_is_collapsed_by_default_and_expands_on_toggle() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+
+    let collapsed_view = render_at(120, 36, &mut state);
+    assert!(
+        !collapsed_view.contains("weighing the options"),
+        "thinking body must be hidden while collapsed:\n{collapsed_view}"
+    );
+    assert!(
+        collapsed_view.contains("▸ Thought · 1 line"),
+        "collapsed header missing summary:\n{collapsed_view}"
+    );
+    assert!(
+        collapsed_view.contains("click/Ctrl+K expand"),
+        "collapsed header missing expand hint:\n{collapsed_view}"
+    );
+
+    state.toggle_latest_thinking();
+    let expanded_view = render_at(120, 36, &mut state);
+    assert!(
+        expanded_view.contains("weighing the options"),
+        "expanded view must show thinking body:\n{expanded_view}"
+    );
+    assert!(
+        expanded_view.contains("▾ Thought · 1 line"),
+        "expanded header missing summary:\n{expanded_view}"
+    );
+    assert!(
+        expanded_view.contains("click/Ctrl+K collapse"),
+        "expanded header missing collapse hint:\n{expanded_view}"
+    );
+}

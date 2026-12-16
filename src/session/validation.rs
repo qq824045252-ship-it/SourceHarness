@@ -1,4 +1,5 @@
-use super::journal::{atomic_write_durable, persist_temp_file, remove_file_retry, revision, Journal};
+use super::journal::{revision, Journal};
+use super::write_atomic;
 use super::output;
 use crate::budget::{json_byte_len, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
@@ -41,7 +42,7 @@ fn copy_large_file_durable(src: &Path, dest: &Path, perms: fs::Permissions) -> R
     std::io::copy(&mut reader, temp.as_file_mut()).map_err(|e| e.to_string())?;
     temp.as_file().set_permissions(perms).map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    persist_temp_file(temp, dest, false).map_err(|e| e.error.to_string())?;
+    temp.persist(dest).map_err(|e| e.error.to_string())?;
     Ok(())
 }
 
@@ -240,7 +241,7 @@ impl StatCache {
             // Best effort: a cache that cannot be written only costs re-reads.
             let _ = fs::create_dir_all(parent);
         }
-        if atomic_write_durable(&self.path, &bytes).is_ok() {
+        if write_atomic(&self.path, &bytes).is_ok() {
             self.previous = std::mem::take(&mut self.current);
         }
     }
@@ -391,7 +392,7 @@ fn manifest_strict(
             } else {
                 let bytes = fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
                 fs::create_dir_all(dest.parent().ok_or("Missing snapshot parent")?).map_err(|e| format!("{name}: {e}"))?;
-                atomic_write_durable(&dest, &bytes).map_err(|e| format!("{name}: {e}"))?;
+                write_atomic(&dest, &bytes).map_err(|e| format!("{name}: {e}"))?;
                 fs::set_permissions(dest, meta.permissions()).map_err(|e| format!("{name}: {e}"))?;
                 if retain { journal.put(&bytes).map_err(|e| format!("{name}: {e}"))? } else { revision(&bytes) }
             }
@@ -657,7 +658,7 @@ fn write_snapshot_record(record: &Path, entries: &BTreeMap<String, SnapshotFile>
     use std::io::Write;
     temp.write_all(&serde_json::to_vec(entries).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    persist_temp_file(temp, record, false).map_err(|e| e.error.to_string())?;
+    temp.persist(record).map_err(|e| e.error.to_string())?;
     Ok(())
 }
 
@@ -673,7 +674,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for name in previous.keys().filter(|name| !entries.contains_key(*name)) {
         let path = dir.join(name);
-        if path.is_file() { remove_file_retry(&path).map_err(|e| e.to_string())?; }
+        if path.is_file() { fs::remove_file(&path).map_err(|e| e.to_string())?; }
     }
     // A previous check may have left files behind: build caches are allowed only
     // under ignored paths, anything else must not leak into the next run.
@@ -683,7 +684,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
     for path in existing {
         let rel = path.strip_prefix(dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
         if entries.contains_key(&rel) { continue; }
-        remove_file_retry(&path).map_err(|e| e.to_string())?;
+        fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
     let mut written = BTreeMap::new();
     for (name, hash) in &entries {
@@ -700,7 +701,7 @@ fn sync_snapshot(ctx: &WorkspaceContext, journal: &Journal, dir: &Path, record: 
             } else {
                 let bytes = journal.get(hash)?;
                 if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-                atomic_write_durable(&dest, &bytes)?;
+                write_atomic(&dest, &bytes)?;
             }
         }
         let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;

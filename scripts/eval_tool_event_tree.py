@@ -111,7 +111,7 @@ def read_timeline(exe, root, session, env):
     """Read the projected timeline straight from the finished journal.
 
     No daemon, no TCP, no ``server.json``: ``history --timeline`` re-projects the
-    same epoch tree the TUI hydrates from ``events.jsonl`` on a cold start.
+    same epoch tree the TUI hydrates from ``session.db`` on a cold start.
     """
     proc = subprocess.run([exe, "history", "--root", str(root), "--session", session,
                            "--timeline"], env=env, capture_output=True, timeout=120)

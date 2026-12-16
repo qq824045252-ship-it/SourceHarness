@@ -181,6 +181,10 @@ impl JsonlObserver {
             }),
         );
     }
+
+    pub fn emit_notice(&self, level: &str, text: &str) {
+        self.emit_event("notice", json!({ "level": level, "text": text }));
+    }
 }
 
 impl RunObserver for JsonlObserver {

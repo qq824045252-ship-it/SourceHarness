@@ -1193,7 +1193,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(out.backend, "mini_shell", "the shell probe must exercise mini_shell, not the cmd fallback");
 
-        let overridden = "OFFICECLI_NO_AUTO_RESIDENT=0 echo OFFICECLI_NO_AUTO_RESIDENT=$OFFICECLI_NO_AUTO_RESIDENT";
+        let overridden = "export OFFICECLI_NO_AUTO_RESIDENT=0; echo OFFICECLI_NO_AUTO_RESIDENT=$OFFICECLI_NO_AUTO_RESIDENT";
         let out = run(&mut probe(dir.path(), Launch::Shell(overridden))).unwrap();
         assert_eq!(out.exit_code, Some(0), "{:?}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(

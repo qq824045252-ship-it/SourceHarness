@@ -184,6 +184,9 @@ fn open_session(args: &[String]) -> Result<(PathBuf, String, Session), CliError>
         None => Commands::default(),
     };
     let session = Session::open(&root, &name, Options { commands })?;
+    for warning in session.startup_warnings() {
+        eprintln!("[warn] {warning}");
+    }
     let _ = session::write_last_session(&root, &name);
     Ok((root, name, session))
 }
@@ -416,6 +419,36 @@ fn run_cli() -> Result<(), CliError> {
             };
             println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
             Ok(())
+        }
+        "skills" => {
+            let Some((sub, rest)) = extract_subcommand(&args[1..], &["--root"]) else {
+                return Err(CliError::usage("Use `source_harness skills check [--root <dir>]`."));
+            };
+            match sub.as_str() {
+                "check" => {
+                    validate_flags(&rest, &["--root"], &[], &[], false)?;
+                    let root = PathBuf::from(parse_flag(&rest, "--root")?.unwrap_or_else(|| ".".to_owned()));
+                    let limits = source_harness::config::RuntimeLimits::load_for_workspace(&root)?;
+                    let filter = source_harness::skills::SkillFilter::from_limits(&limits);
+                    let registry = source_harness::skills::SkillRegistry::load_for_workspace_with_filter(&root, &filter);
+                    if registry.warnings().is_empty() {
+                        println!("skills check: ok ({} skill(s))", registry.len());
+                        Ok(())
+                    } else {
+                        for warning in registry.warnings() {
+                            eprintln!("warn: {warning}");
+                        }
+                        Err(CliError::from(format!(
+                            "skills check found {} warning(s) across {} skill(s).",
+                            registry.warnings().len(),
+                            registry.len()
+                        )))
+                    }
+                }
+                other => Err(CliError::usage(format!(
+                    "Unknown skills subcommand: `{other}`. Use `check`."
+                ))),
+            }
         }
         "-h" | "--help" | "help" => {
             print_usage();
@@ -943,7 +976,7 @@ fn run_session_subcommand(args: &[String]) -> Result<(), CliError> {
             validate_flags(
                 rest,
                 &["--root", "--days", "--keep"],
-                &["--json", "--empty", "--archived-only", "--gc-blobs", "--prune-requests", "--dry-run"],
+                &["--json", "--empty", "--archived-only", "--prune-requests", "--dry-run"],
                 &[],
                 false,
             )?;
@@ -955,14 +988,12 @@ fn run_session_subcommand(args: &[String]) -> Result<(), CliError> {
                 .transpose()?;
             let empty_only = rest.iter().any(|a| a == "--empty");
             let archived_only = rest.iter().any(|a| a == "--archived-only");
-            let gc_shared_blobs = rest.iter().any(|a| a == "--gc-blobs");
             let prune_request_blobs = rest.iter().any(|a| a == "--prune-requests");
             let dry_run = rest.iter().any(|a| a == "--dry-run");
             let has_explicit = older_than_days.is_some()
                 || keep_recent.is_some()
                 || empty_only
                 || archived_only
-                || gc_shared_blobs
                 || prune_request_blobs;
             let opts = if has_explicit {
                 PruneOptions {
@@ -970,13 +1001,12 @@ fn run_session_subcommand(args: &[String]) -> Result<(), CliError> {
                     keep_recent,
                     empty_only,
                     archived_only,
-                    gc_shared_blobs,
                     prune_request_blobs,
                     dry_run,
                 }
             } else {
                 if !json_out {
-                    eprintln!("Using default prune policy: --days 14 --keep 10 --gc-blobs --prune-requests");
+                    eprintln!("Using default prune policy: --days 14 --keep 10 --prune-requests");
                 }
                 PruneOptions::default_policy(dry_run)
             };
@@ -989,15 +1019,11 @@ fn run_session_subcommand(args: &[String]) -> Result<(), CliError> {
             } else {
                 let verb = if report.dry_run { "Would prune" } else { "Pruned" };
                 println!(
-                    "{verb} {} session(s) ({}), {} request blob(s) ({}), {} shared blob(s) ({}), and {} session blob(s) ({}).",
+                    "{verb} {} session(s) ({}), and {} request blob(s) ({}).",
                     report.deleted_sessions.len(),
                     format_bytes(report.freed_session_bytes),
                     report.pruned_request_blobs,
                     format_bytes(report.freed_request_blob_bytes),
-                    report.pruned_shared_blobs,
-                    format_bytes(report.freed_shared_blob_bytes),
-                    report.pruned_local_blobs,
-                    format_bytes(report.freed_local_blob_bytes),
                 );
             }
             Ok(())
@@ -1047,6 +1073,7 @@ fn print_usage() {
          source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>\n  \
          source_harness worker rebase --root <main-dir> --worker <worker-dir>\n  \
          source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]\n  \
+         source_harness skills check [--root <dir>]\n  \
          source_harness init [--root <dir>]",
         env!("CARGO_PKG_VERSION")
     );

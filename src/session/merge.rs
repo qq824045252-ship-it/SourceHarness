@@ -1,7 +1,7 @@
-use super::journal::{atomic_write_durable, put_blob, revision, sync_dir, Journal};
+use super::journal::{revision, Journal};
 use super::rollback::Manifest;
 use super::validation::{run_check_in_dir, Commands};
-use super::{session_path, tools};
+use super::{session_path, tools, write_atomic};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -82,6 +82,22 @@ struct ThreeWayOutcome {
     worker_changed_paths: Vec<String>,
     merged_manifest: Manifest,
     conflicts: Vec<String>,
+}
+
+fn put_blob(folder: &Path, bytes: &[u8]) -> Result<String, String> {
+    let hash = revision(bytes);
+    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let path = folder.join(&hash);
+    if !path.exists() {
+        let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
+        temp.write_all(bytes).map_err(|e| e.to_string())?;
+        match temp.persist_noclobber(&path) {
+            Ok(_) => {}
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.error.to_string()),
+        }
+    }
+    Ok(hash)
 }
 
 fn capture_manifest(ctx: &WorkspaceContext, blobs_dir: &Path) -> Result<(Manifest, String), String> {
@@ -181,7 +197,7 @@ pub fn spawn_worker(main_root: &Path, worker_name: &str, worker_dir: &Path) -> R
         base_revision,
         created_ms: now_ms,
     };
-    atomic_write_durable(
+    write_atomic(
         &worker_canonical.join(".sourceharness/worker.json"),
         &serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?,
     )?;
@@ -369,11 +385,22 @@ pub fn merge_worker(
         Some(&worker_blobs),
     )?;
 
-    let merged_revision = put_blob(&main_blobs, &serde_json::to_vec(&merged_manifest).map_err(|e| e.to_string())?)?;
+    let merged_manifest_bytes = serde_json::to_vec(&merged_manifest).map_err(|e| e.to_string())?;
+    let merged_revision = put_blob(&main_blobs, &merged_manifest_bytes)?;
     if let Some(sess_name) = main_session {
         let sdir = session_path(main_ctx.root(), sess_name)?;
         if sdir.exists() {
             let mut journal = Journal::open(&sdir)?;
+            // Persist merged manifest and referenced file blobs into session.db so the
+            // session stays self-contained for rollback and branching.
+            for hash in merged_manifest.values() {
+                if !journal.retains(hash) {
+                    if let Ok(bytes) = read_blob_from(&main_blobs, Some(&worker_blobs), hash) {
+                        journal.put(&bytes)?;
+                    }
+                }
+            }
+            journal.put(&merged_manifest_bytes)?;
             let run = journal.events.last().map(|e| e.run).unwrap_or(0);
             journal.append(run, "merge_receipt", json!({
                 "status": "ok",
@@ -517,14 +544,12 @@ fn replace_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     temp.write_all(bytes).map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
     temp.persist(target).map_err(|e| e.error.to_string())?;
-    let _ = sync_dir(parent);
     Ok(())
 }
 
 fn remove_file(target: &Path) -> Result<(), String> {
     if !target.is_file() { return Ok(()); }
     fs::remove_file(target).map_err(|e| e.to_string())?;
-    if let Some(parent) = target.parent() { let _ = sync_dir(parent); }
     Ok(())
 }
 

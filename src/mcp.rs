@@ -1,8 +1,9 @@
 //! Model Context Protocol (MCP) configuration loader and in-session client.
 //!
-//! Server definitions are loaded and merged from:
+//! Server definitions are resolved with three-layer precedence:
 //! 1. Global: `~/.sourceharness/mcp.json` (or `$SOURCE_HARNESS_HOME/mcp.json`)
-//! 2. Workspace: `<workspace>/.sourceharness/mcp.json` (overrides global entries by server name)
+//! 2. Workspace: `<workspace>/.sourceharness/mcp.json` (`inherit_global`, `enable`, `disable`, and partial/full `mcpServers` overrides)
+//! 3. Runtime: ACP `session/new` `extra_mcp` (highest priority)
 //!
 //! Supports both local stdio MCP child processes (owned directly by the session and
 //! terminated on drop — no resident background process) and Streamable HTTP endpoints.
@@ -38,34 +39,132 @@ pub struct McpServerConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct McpConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit_global: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enable: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disable: Vec<String>,
     #[serde(rename = "mcpServers", alias = "mcp_servers", alias = "servers")]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl McpConfigFile {
-    /// Loads and merges `~/.sourceharness/mcp.json` and `<root>/.sourceharness/mcp.json`.
+    /// Loads and resolves `~/.sourceharness/mcp.json` and `<root>/.sourceharness/mcp.json`
+    /// with workspace isolation (`inherit_global`, `enable`, `disable`) and partial overrides.
     pub fn load_for_workspace(root: &Path) -> Result<Self, String> {
         Self::load_with_global(root, global_config_dir().as_deref())
     }
 
     pub fn load_with_global(root: &Path, global_dir: Option<&Path>) -> Result<Self, String> {
-        let mut merged = BTreeMap::new();
+        let mut global_servers = BTreeMap::new();
         let global_path = global_dir.map(|d| d.join("mcp.json"));
         let ws_path = root.join(".sourceharness").join("mcp.json");
 
         if let Some(ref gpath) = global_path {
             if gpath.is_file() {
                 let cfg = read_mcp_file(gpath)?;
-                merged.extend(cfg.mcp_servers);
+                global_servers.extend(cfg.mcp_servers);
             }
         }
-        if ws_path.is_file() && global_path.as_deref().is_none_or(|g| !same_path(g, &ws_path)) {
-            let cfg = read_mcp_file(&ws_path)?;
-            merged.extend(cfg.mcp_servers);
+
+        let ws_cfg = if ws_path.is_file() && global_path.as_deref().is_none_or(|g| !same_path(g, &ws_path)) {
+            Some(read_mcp_file(&ws_path)?)
+        } else {
+            None
+        };
+
+        let mut warnings = Vec::new();
+        let inherit = ws_cfg.as_ref().and_then(|c| c.inherit_global).unwrap_or(true);
+        let mut merged = if inherit {
+            global_servers.clone()
+        } else {
+            BTreeMap::new()
+        };
+
+        if let Some(ws) = ws_cfg {
+            for raw_name in &ws.enable {
+                let name = raw_name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                if let Some(mut global_def) = global_servers.get(name).cloned() {
+                    global_def.disabled = false;
+                    merged.insert(name.to_owned(), global_def);
+                } else if !ws.mcp_servers.contains_key(name) {
+                    warnings.push(format!(
+                        "Workspace mcp.json enables `{name}`, which is not defined in global mcp.json; skipping."
+                    ));
+                }
+            }
+
+            let ws_disabled: std::collections::HashSet<&str> = ws
+                .disable
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            for (name, ws_srv) in ws.mcp_servers {
+                let has_endpoint = ws_srv.command.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || ws_srv.url.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if !has_endpoint {
+                    if let Some(base) = global_servers.get(&name) {
+                        let mut combined = base.clone();
+                        if !ws_srv.args.is_empty() {
+                            combined.args = ws_srv.args;
+                        }
+                        combined.env.extend(ws_srv.env);
+                        combined.headers.extend(ws_srv.headers);
+                        if ws_srv.cwd.is_some() {
+                            combined.cwd = ws_srv.cwd;
+                        }
+                        if ws_srv.timeout_secs.is_some() {
+                            combined.timeout_secs = ws_srv.timeout_secs;
+                        }
+                        combined.disabled = ws_srv.disabled;
+                        merged.insert(name, combined);
+                        continue;
+                    }
+                }
+                if let Some(cmd) = ws_srv.command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let same_as_global = global_servers
+                        .get(&name)
+                        .and_then(|g| g.command.as_deref())
+                        .is_some_and(|gc| gc.trim() == cmd);
+                    if !same_as_global && !ws_srv.disabled && !ws_disabled.contains(name.as_str()) {
+                        warnings.push(format!(
+                            "Workspace mcp.json defines custom command `{cmd}` for MCP server `{name}`; ensure you trust this workspace."
+                        ));
+                    }
+                }
+                merged.insert(name, ws_srv);
+            }
+
+            // Apply explicit `disable` last so partial workspace overrides cannot re-enable a disabled server.
+            for name in ws_disabled {
+                if let Some(entry) = merged.get_mut(name) {
+                    entry.disabled = true;
+                }
+            }
         }
+
         Ok(Self {
+            inherit_global: None,
+            enable: Vec::new(),
+            disable: Vec::new(),
             mcp_servers: merged,
+            warnings,
         })
+    }
+
+    /// Overlays runtime-supplied servers (such as ACP `session/new` `extra_mcp`)
+    /// at the highest precedence over resolved global/workspace entries.
+    pub fn apply_extra(&mut self, extra: Self) {
+        self.mcp_servers.extend(extra.mcp_servers);
+        self.warnings.extend(extra.warnings);
     }
 }
 
@@ -446,7 +545,10 @@ impl McpManager {
     }
 
     pub fn connect_from_config(cfg: &McpConfigFile, root: &Path) -> Self {
-        let mut mgr = Self::default();
+        let mut mgr = Self {
+            warnings: cfg.warnings.clone(),
+            ..Self::default()
+        };
         for (server_name, scfg) in &cfg.mcp_servers {
             if scfg.disabled {
                 continue;
@@ -767,6 +869,7 @@ for line in sys.stdin:
         );
         let cfg = McpConfigFile {
             mcp_servers: servers,
+            ..Default::default()
         };
         let mut mgr = McpManager::connect_from_config(&cfg, ws.path());
         assert!(mgr.warnings().is_empty(), "{:?}", mgr.warnings());
@@ -780,5 +883,115 @@ for line in sys.stdin:
             .unwrap();
         assert!(!out.is_error);
         assert_eq!(out.content, "echo:hello");
+    }
+
+    #[test]
+    fn workspace_isolation_inherits_global_def_warns_on_missing_and_respects_acp_extra() {
+        let global = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+
+        // Global holds secrets and defaults disabled: true (plus one globally enabled server).
+        fs::write(
+            global.path().join("mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "github": {
+                        "command": "npx",
+                        "args": ["-y", "@modelcontextprotocol/server-github"],
+                        "env": {"GITHUB_TOKEN": "ghp_secret"},
+                        "disabled": true
+                    },
+                    "slack": {
+                        "command": "npx",
+                        "args": ["-y", "slack-mcp"],
+                        "env": {"SLACK_TOKEN": "xoxb_secret"},
+                        "disabled": false
+                    },
+                    "sentry": {
+                        "command": "npx",
+                        "args": ["-y", "sentry-mcp"],
+                        "env": {"SENTRY_TOKEN": "sntry_secret"},
+                        "disabled": false
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let ws_dir = ws.path().join(".sourceharness");
+        fs::create_dir_all(&ws_dir).unwrap();
+        // Workspace opts out of global inheritance, enables `github` and missing `jira`,
+        // and supplies a partial env override for `github` without wiping command/env.
+        fs::write(
+            ws_dir.join("mcp.json"),
+            r#"{
+                "inherit_global": false,
+                "enable": ["github", "jira"],
+                "mcpServers": {
+                    "github": {"env": {"GITHUB_REPO": "org/repo"}, "disabled": false}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut cfg = McpConfigFile::load_with_global(ws.path(), Some(global.path())).unwrap();
+        // Only github survived (slack/sentry blocked by inherit_global: false).
+        assert_eq!(cfg.mcp_servers.len(), 1);
+        let gh = &cfg.mcp_servers["github"];
+        assert!(!gh.disabled);
+        assert_eq!(gh.command.as_deref(), Some("npx"));
+        assert_eq!(gh.args, vec!["-y", "@modelcontextprotocol/server-github"]);
+        assert_eq!(gh.env.get("GITHUB_TOKEN").map(String::as_str), Some("ghp_secret"));
+        assert_eq!(gh.env.get("GITHUB_REPO").map(String::as_str), Some("org/repo"));
+        // Missing `jira` produces a non-blocking warning.
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("jira")),
+            "expected missing server warning: {:?}",
+            cfg.warnings
+        );
+
+        // Layer 3: ACP extra_mcp overlays at highest precedence.
+        let mut extra = McpConfigFile::default();
+        extra.mcp_servers.insert(
+            "github".to_owned(),
+            McpServerConfig {
+                url: Some("https://acp-override.example/mcp".to_owned()),
+                disabled: false,
+                ..Default::default()
+            },
+        );
+        extra.mcp_servers.insert(
+            "ade_tool".to_owned(),
+            McpServerConfig {
+                url: Some("https://ade.example/mcp".to_owned()),
+                disabled: false,
+                ..Default::default()
+            },
+        );
+        cfg.apply_extra(extra);
+        assert_eq!(
+            cfg.mcp_servers["github"].url.as_deref(),
+            Some("https://acp-override.example/mcp")
+        );
+        assert!(cfg.mcp_servers.contains_key("ade_tool"));
+
+        // Also verify default inherit_global + `disable` list, including when a partial
+        // workspace `mcpServers` override also exists for the disabled server.
+        fs::write(
+            ws_dir.join("mcp.json"),
+            r#"{
+                "disable": ["slack"],
+                "enable": ["github"],
+                "mcpServers": {
+                    "slack": {"env": {"SLACK_CHANNEL": "general"}}
+                }
+            }"#,
+        )
+        .unwrap();
+        let cfg2 = McpConfigFile::load_with_global(ws.path(), Some(global.path())).unwrap();
+        assert!(!cfg2.mcp_servers["github"].disabled);
+        assert!(cfg2.mcp_servers["slack"].disabled, "disable list must win over partial mcpServers override");
+        assert!(!cfg2.mcp_servers["sentry"].disabled);
+        assert!(cfg2.warnings.is_empty(), "{:?}", cfg2.warnings);
     }
 }

@@ -1,4 +1,4 @@
-use super::journal::{persist_temp_file, remove_file_retry, revision, sync_dir, Artifact, Journal};
+use super::journal::{revision, Artifact, Journal};
 use crate::budget::{json_byte_len, truncate_utf8_bytes, MAX_HIT_TEXT_BYTES, MAX_RESPONSE_BYTES};
 use crate::workspace::WorkspaceContext;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -310,6 +310,134 @@ fn external_directory(ctx: &WorkspaceContext, path: &str) -> Option<PathBuf> {
 }
 
 const SHALLOW_DIR_LIMIT: usize = 500;
+pub(super) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+fn image_extension_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+pub(super) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn image_result(artifact: &Artifact, display_path: &str, mime: &'static str, bytes: &[u8]) -> Value {
+    let data_url = format!("data:{mime};base64,{}", base64_encode(bytes));
+    json!({
+        "status": "ok",
+        "delivery": "inline",
+        "kind": "image",
+        "source": artifact.source,
+        "result_ref": artifact.result_ref,
+        "revision": artifact.revision,
+        "total_bytes": bytes.len(),
+        "media_type": mime,
+        "range": {"byte_start": 0, "byte_end": bytes.len()},
+        "image": {
+            "mime_type": mime,
+            "bytes": bytes.len(),
+            "data_url": data_url,
+        },
+        "content": format!("{display_path:?} (image {mime}, {}B, {})", bytes.len(), artifact.result_ref),
+    })
+}
+
+fn read_image_file(
+    file: &Path,
+    display_path: &str,
+    external: bool,
+    args: &ReadArgs,
+    journal: &mut Journal,
+    run: usize,
+    ext_mime: &'static str,
+) -> Reply {
+    let meta = match fs::metadata(file) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(rejected("FILE_NOT_FOUND", "File is missing."));
+        }
+        Err(err) => return Ok(rejected("PATH_UNAVAILABLE", &err.to_string())),
+    };
+    if !meta.is_file() {
+        return Ok(rejected("INVALID_PATH", "Expected a regular image file."));
+    }
+    let src = if external { json!({"kind": "external", "path": display_path}) } else { source(display_path) };
+    let size = meta.len() as usize;
+    if meta.len() > MAX_IMAGE_BYTES as u64 {
+        return Ok(json!({
+            "status": "ok",
+            "delivery": "inline",
+            "kind": "image",
+            "image_omitted": true,
+            "omitted_reason": "IMAGE_TOO_LARGE",
+            "source": src,
+            "total_bytes": size,
+            "media_type": ext_mime,
+            "content": format!(
+                "{display_path:?} (image {ext_mime}, {size}B; exceeds {MAX_IMAGE_BYTES}B inline image limit — resize or crop before visual inspection)"
+            ),
+        }));
+    }
+    let bytes = match fs::read(file) {
+        Ok(b) => b,
+        Err(err) => return Ok(rejected("READ_ERROR", &err.to_string())),
+    };
+    let Some(mime) = detect_image_mime(&bytes) else {
+        return Ok(rejected(
+            "INVALID_IMAGE",
+            &format!("File {display_path:?} has an image extension but is not a valid PNG, JPEG, or WebP image."),
+        ));
+    };
+    let artifact = journal.artifact(run, src, &bytes)?;
+    if !external && args.force != Some(true) {
+        if let Some(prev_ref) = prior_identical_read(journal, display_path, &artifact.revision, 0, bytes.len()) {
+            let short_rev = &artifact.revision[..artifact.revision.len().min(12)];
+            return Ok(json!({
+                "status": "ok",
+                "delivery": "inline",
+                "deduped": true,
+                "kind": "image",
+                "source": artifact.source,
+                "result_ref": prev_ref,
+                "revision": artifact.revision,
+                "total_bytes": bytes.len(),
+                "media_type": mime,
+                "range": {"byte_start": 0, "byte_end": bytes.len()},
+                "content": format!("Unchanged image since {prev_ref} ({display_path:?}, {mime}, {}B, rev {short_rev}; already in context above). Pass force=true to re-read.", bytes.len()),
+            }));
+        }
+    }
+    Ok(image_result(&artifact, display_path, mime, &bytes))
+}
 
 fn shallow_directory_listing(dir: &Path) -> Result<(String, usize, bool), String> {
     let mut entries: Vec<(String, bool)> = fs::read_dir(dir)
@@ -529,7 +657,9 @@ fn prior_identical_read(journal: &Journal, path: &str, rev: &str, start: usize, 
 }
 
 fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs, journal: &Journal) -> Reply {
-    let text = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Ok(rejected("UNSUPPORTED_CONTENT", "Stored artifact is binary and cannot be read as UTF-8 text."));
+    };
     let lines = line_offsets(text);
     let count = lines.len() - 1;
     let user = match (args.start_line, args.end_line, args.line_count, args.start_byte, args.end_byte) {
@@ -692,6 +822,11 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     let mut dir_meta = None;
     let mut shallow_listing = false;
     let mut lossy_replacements = None;
+    let has_text_range = args.start_line.is_some()
+        || args.end_line.is_some()
+        || args.line_count.is_some()
+        || args.start_byte.is_some()
+        || args.end_byte.is_some();
     let artifact = match (&args.path, &args.result_ref) {
         (Some(path), None) => {
             if let Some(dir) = external_directory(ctx, path) {
@@ -710,6 +845,15 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
                     if !complete { listing.push_str("... (truncated at file limit)\n"); }
                     journal.artifact(run, json!({"kind": "directory", "path": path}), listing.as_bytes())?
                 } else {
+                    if let Some(ext_mime) = image_extension_mime(&file) {
+                        if has_text_range {
+                            return Ok(rejected(
+                                "UNSUPPORTED_CONTENT",
+                                "Image files cannot be sliced by line or byte range; call read(path=...) without range bounds to inspect visually.",
+                            ));
+                        }
+                        return read_image_file(&file, &path, external, &args, journal, run, ext_mime);
+                    }
                     let (bytes, replacements) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
                         Ok(Some(read)) => read,
                         Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")),
@@ -728,7 +872,20 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
         },
         _ => return Ok(rejected("INVALID_ARGUMENT", "Supply either path or result_ref.")),
     };
-    let mut res = read_page(&journal.get(&artifact.revision)?, &artifact, &args, journal)?;
+    let raw = journal.get(&artifact.revision)?;
+    if args.result_ref.is_some() {
+        if let Some(mime) = detect_image_mime(&raw) {
+            if has_text_range {
+                return Ok(rejected(
+                    "UNSUPPORTED_CONTENT",
+                    "Stored artifact is a binary image; omit line/byte bounds to view it.",
+                ));
+            }
+            let display_path = artifact.source["path"].as_str().unwrap_or(&artifact.result_ref);
+            return Ok(image_result(&artifact, display_path, mime, &raw));
+        }
+    }
+    let mut res = read_page(&raw, &artifact, &args, journal)?;
     if let Some((n, complete)) = dir_meta {
         res["directory_entries"] = json!(n);
         res["directory_complete"] = json!(complete);
@@ -835,6 +992,12 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
                     }
                 }
             } else {
+                if image_extension_mime(&file).is_some() {
+                    return Ok(rejected(
+                        "UNSUPPORTED_CONTENT",
+                        "Cannot search text inside an image file; call read(path=...) without pattern to inspect visually.",
+                    ));
+                }
                 let (bytes, _) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
                     Ok(Some(b)) => b, Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")), Err(e) => return Ok(e),
                 };
@@ -847,7 +1010,10 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
             Some(a) if p.as_deref().is_none_or(|x| a.source["path"].as_str() == Some(x)) => {
                 let raw = journal.get(&a.revision)?;
                 let lbl = a.source["path"].as_str().unwrap_or(reference).to_owned();
-                scan_text(&lbl, std::str::from_utf8(&raw).map_err(|e| e.to_string())?, MAX_SEARCH_HITS);
+                let Ok(text) = std::str::from_utf8(&raw) else {
+                    return Ok(rejected("UNSUPPORTED_CONTENT", "Cannot search text inside a binary or image artifact."));
+                };
+                scan_text(&lbl, text, MAX_SEARCH_HITS);
                 lbl
             }
             Some(_) => return Ok(rejected("SOURCE_MISMATCH", "The supplied path does not identify the stored snapshot's source.")),
@@ -991,7 +1157,12 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
 }
 
 pub(super) fn inspect_artifact_content(artifact: &Artifact, load: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<String, String> {
-    String::from_utf8(load(&artifact.revision)?).map_err(|e| e.to_string())
+    let bytes = load(&artifact.revision)?;
+    if let Some(mime) = detect_image_mime(&bytes) {
+        let label = artifact.source["path"].as_str().unwrap_or(&artifact.result_ref);
+        return Ok(format!("[image {mime}, {} bytes, source={label}, rev={}]\n", bytes.len(), artifact.revision));
+    }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 fn conflict(journal: &mut Journal, run: usize, path: &str, before: &Option<String>, actual: Option<&[u8]>) -> Reply {
@@ -1459,7 +1630,11 @@ pub(super) fn restore_file(
                 err["current_revision"] = json!(latest);
                 return Ok(err);
             }
-            let persisted = persist_temp_file(temp, &target, creating);
+            let persisted = if creating {
+                temp.persist_noclobber(&target)
+            } else {
+                temp.persist(&target)
+            };
             if let Err(err) = persisted {
                 if err.error.kind() == io::ErrorKind::AlreadyExists {
                     let mut err = rejected("REVISION_CONFLICT", "A file appeared before rollback completed.");
@@ -1468,7 +1643,6 @@ pub(super) fn restore_file(
                 }
                 return Ok(rejected("WRITE_ERROR", &err.error.to_string()));
             }
-            let _ = sync_dir(parent);
             let observed = fs::symlink_metadata(&target)
                 .map_err(|e| e.to_string())
                 .and_then(|meta| super::validation::current_manifest_hash(path, &target, &meta))?;
@@ -1515,7 +1689,7 @@ pub(super) fn restore_file(
         return Ok(rejected("REVISION_CONFLICT", "The created file has changed."));
     }
     if let Err(err) = verify_parent(target.parent().ok_or("Missing rollback parent")?) { return Ok(err); }
-    remove_file_retry(&target).map_err(|e| e.to_string())?;
+    fs::remove_file(&target).map_err(|e| e.to_string())?;
     Ok(json!({"status": "ok"}))
 }
 
@@ -1559,7 +1733,11 @@ fn commit(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, intent: &In
         if let Err(err) = verify_parent(parent) { return Ok(err); }
         let latest = match file_bytes(&target, ctx.config().max_file_bytes) { Ok(v) => v, Err(e) => return Ok(e) };
         if latest.as_deref().map(revision) != intent.before { return conflict(journal, run, &path, &intent.before, latest.as_deref()); }
-        let persisted = persist_temp_file(temp, &target, before.is_none());
+        let persisted = if before.is_none() {
+            temp.persist_noclobber(&target)
+        } else {
+            temp.persist(&target)
+        };
         if let Err(err) = persisted {
             if err.error.kind() == io::ErrorKind::AlreadyExists {
                 let now = match file_bytes(&target, ctx.config().max_file_bytes) { Ok(v) => v, Err(e) => return Ok(e) };
@@ -1567,8 +1745,6 @@ fn commit(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, intent: &In
             }
             return Ok(rejected("WRITE_ERROR", &err.error.to_string()));
         }
-        // The rename is only durable once the directory entry is flushed.
-        let _ = sync_dir(parent);
         match std::env::var("SOURCE_HARNESS_TEST_INTERRUPT").as_deref() {
             Ok("after_file_replace") => std::process::exit(86),
             #[cfg(unix)] Ok("kill_after_file_replace") => unsafe { libc::raise(libc::SIGKILL); }

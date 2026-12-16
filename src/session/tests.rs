@@ -490,10 +490,9 @@ fn a_failed_append_rolls_back_the_journal_tail() {
     let root = dir.path().join("sessions/acceptance");
     let mut journal = Journal::open(&root).unwrap();
     journal.append(1, "user", json!({"text": "one"})).unwrap();
-    let before = fs::read(root.join("events.jsonl")).unwrap();
-    super::journal::FAIL_NEXT_APPEND.lock().unwrap().replace(root.join("events.jsonl"));
+    super::journal::FAIL_NEXT_APPEND.lock().unwrap().replace(super::journal::db_path(&root));
     assert!(journal.append(1, "user", json!({"text": "two"})).is_err());
-    assert_eq!(fs::read(root.join("events.jsonl")).unwrap(), before);
+    assert_eq!(journal.events.len(), 1);
     journal.append(1, "user", json!({"text": "three"})).unwrap();
     drop(journal);
     let (events, _) = super::journal::read_events(&root).unwrap();
@@ -505,8 +504,8 @@ fn a_failed_append_rolls_back_the_journal_tail() {
 fn atomic_writes_replace_content_without_leaving_temporary_files() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.txt");
-    super::journal::atomic_write_durable(&path, b"one\n").unwrap();
-    super::journal::atomic_write_durable(&path, b"two\n").unwrap();
+    super::write_atomic(&path, b"one\n").unwrap();
+    super::write_atomic(&path, b"two\n").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"two\n");
     let names: Vec<String> = fs::read_dir(dir.path()).unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -1869,7 +1868,7 @@ fn a_stat_cache_hit_replaces_the_file_read() {
     assert_eq!(cache["a.txt"]["hash"], json!(real));
     cache["a.txt"]["hash"] = json!(poisoned);
     fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
-    fs::write(journal.dir().join("blobs").join(poisoned), b"poisoned").unwrap();
+    journal.put_raw_blob_for_test(poisoned, b"poisoned");
 
     let warm = super::validation::save_workspace(&ctx, &journal).unwrap();
     assert_eq!(manifest(&warm)["a.txt"], poisoned, "a stat match must skip the read");
@@ -1909,13 +1908,13 @@ fn a_cached_hash_is_not_trusted_when_its_bytes_are_gone() {
     let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
     let cold = super::validation::save_workspace(&ctx, &journal).unwrap();
     let hash = serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&journal.get(&cold).unwrap()).unwrap()["a.txt"].clone();
-    let blob = journal.dir().join("blobs").join(&hash);
-    assert!(blob.is_file());
+    assert!(journal.retains(&hash));
 
-    fs::remove_file(&blob).unwrap();
+    journal.delete_blob_for_test(&hash);
+    assert!(!journal.retains(&hash));
     let warm = super::validation::save_workspace(&ctx, &journal).unwrap();
     assert_eq!(warm, cold, "unchanged content must keep the same revision");
-    assert!(blob.is_file(), "the bytes the hash names must be stored again");
+    assert!(journal.retains(&hash), "the bytes the hash names must be stored again");
 }
 
 /// The user has to learn that this session has no rollback checkpoints, and

@@ -87,10 +87,22 @@ pub struct RuntimeLimits {
     pub max_file_bytes: usize,
     /// Maximum entries returned when walking the workspace.
     pub max_list_entries: usize,
-    /// Maximum conversation entries replayed from `events.jsonl` on TUI cold start (`0` = all).
+    /// Maximum conversation entries replayed from `session.db` on TUI cold start (`0` = all).
     pub max_replay_turns: usize,
     /// Consecutive repeated-failure pause threshold for loop guard (`0` = disabled; `exec` stall uses `2x`).
     pub loop_guard_threshold: usize,
+    /// Whether workspace inherits globally discovered skills (`None` / `Some(true)` = inherit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_inherit_global: Option<bool>,
+    /// Global skill whitelist (enabled even when `skills_inherit_global` is `false`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_enable: Vec<String>,
+    /// Global skill blacklist (excluded from global skill inheritance).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_disable: Vec<String>,
+    /// Whether workspace inherits global `AGENTS.md` instructions (`None` / `Some(true)` = inherit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_md_inherit_global: Option<bool>,
 }
 
 impl Default for RuntimeLimits {
@@ -110,6 +122,10 @@ impl Default for RuntimeLimits {
             max_list_entries: 100_000,
             max_replay_turns: 0,
             loop_guard_threshold: 10,
+            skills_inherit_global: None,
+            skills_enable: Vec::new(),
+            skills_disable: Vec::new(),
+            agents_md_inherit_global: None,
         }
     }
 }
@@ -125,6 +141,8 @@ pub struct ModelEntry {
     pub reasoning_effort: Option<String>,
     pub context_window: Option<usize>,
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
 }
 
 /// Schema for `.sourceharness/model.json` and `~/.sourceharness/model.json`.
@@ -346,6 +364,7 @@ fn load_gateway_config_inner(
         handoff_hard_pct: limits.handoff_hard_pct,
         max_handoffs_per_run: limits.max_handoffs_per_run,
         rot_gc_pct: limits.rot_gc_pct,
+        vision: true,
     };
 
     let ws_model_path = root.join(".sourceharness").join("model.json");
@@ -387,6 +406,10 @@ fn load_gateway_config_inner(
         if let Some(v) = non_empty_env("OPENAI_REASONING_EFFORT") {
             cfg.reasoning_effort = normalize_reasoning_effort(&v);
         }
+        if let Some(v) = non_empty_env("OPENAI_VISION") {
+            let low = v.to_ascii_lowercase();
+            cfg.vision = !matches!(low.as_str(), "0" | "false" | "off" | "no");
+        }
     }
 
     limits.normalize();
@@ -426,6 +449,9 @@ fn apply_model_entry(
     }
     if let Some(t) = entry.timeout_secs.filter(|&v| v > 0) {
         limits.timeout_secs = t;
+    }
+    if let Some(vision) = entry.vision {
+        cfg.vision = vision;
     }
     Ok(())
 }
@@ -508,6 +534,7 @@ pub fn init_config_dir(dir: &Path) -> Result<InitReport, String> {
             reasoning_effort: None,
             context_window: Some(160_000),
             timeout_secs: Some(600),
+            vision: None,
         },
     );
     let default_model = ModelFile {
@@ -548,7 +575,7 @@ fn write_if_missing(
     Ok(())
 }
 
-fn user_home_dir() -> Option<PathBuf> {
+pub fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())

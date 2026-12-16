@@ -107,7 +107,7 @@
     <span class="chip">内核 <b>src/session</b></span>
     <span class="chip">模型工具 <b>6 个</b></span>
     <span class="chip">许可证 <b>MIT</b></span>
-    <span class="chip">依赖 <b>diffy · regex · serde · sha2 · ureq</b></span>
+    <span class="chip">依赖 <b>diffy · regex · rusqlite · serde · sha2 · ureq</b></span>
   </div>
 </header>
 
@@ -172,7 +172,7 @@
       <span class="box strong">transport/mod.rs · ResponsesClient</span>
       <span class="box">transport/sse.rs · SSE 解析</span>
       <span class="box">子进程 (exec / validate)</span>
-      <span class="box">磁盘 events.jsonl + blobs/</span>
+      <span class="box">磁盘 session.db (SQLite WAL)</span>
     </div>
   </div>
 
@@ -190,7 +190,7 @@
   <thead><tr><th>文件</th><th>职责</th></tr></thead>
   <tbody>
     <tr><td class="file">main.rs</td>
-        <td>CLI 解析与分发：<code>agent</code> <code>chat</code> <code>serve</code> <code>history</code> <code>fork</code> <code>branch</code> <code>handoff</code> <code>orchestrate</code> <code>worker spawn|merge|rebase</code></td></tr>
+        <td>CLI 解析与分发：<code>agent</code> <code>chat</code> <code>serve</code> <code>acp</code> <code>session</code> <code>history</code> <code>fork</code> <code>branch</code> <code>handoff</code> <code>orchestrate</code> <code>worker spawn|merge|rebase</code> <code>skills check</code> <code>init</code></td></tr>
     <tr><td class="file">lib.rs</td><td>库入口（供测试与 TUI 复用）</td></tr>
     <tr><td class="file">tui/src/main.rs</td><td>单进程终端界面主循环：直接内嵌会话工作线程、键盘/鼠标交互与 Windows VT 输入</td></tr>
     <tr><td class="file">tui/src/protocol.rs</td><td>内存 <code>mpsc</code> 通道桥接（<code>InProcessHandle</code>）与 <code>sh.event.v1</code> 事件解码</td></tr>
@@ -218,7 +218,7 @@
         <td>事件出口：stderr / stdout / file / 任意 writer 四种 sink + <code>JsonlObserver</code>；
             发出 <code>run_start</code>、<code>session_ready</code>、<code>inspect_result</code>、<code>worker_merge</code> 等</td></tr>
     <tr><td class="file">session/serve.rs</td>
-        <td>会话宿主：提供给 TUI 的进程内 <code>spawn_in_process</code> / <code>InProcessHandle</code>、磁盘 <code>events.jsonl</code> 对话与时间线恢复，以及面向外部 GUI 的 <code>serve --stdio</code> JSONL 管道</td></tr>
+        <td>会话宿主：提供给 TUI 的进程内 <code>spawn_in_process</code> / <code>InProcessHandle</code>、磁盘 <code>session.db</code> 对话与时间线恢复，以及面向外部 GUI 的 <code>serve --stdio</code> JSONL 管道</td></tr>
     <tr><td class="file">session/guard.rs</td>
         <td>循环护栏：<code>REPEATED_FAILURE</code>、<code>EDIT_ERROR_STREAK</code>、
             <code>EXEC_WITHOUT_PROGRESS</code>、<code>VALIDATION_OSCILLATION</code></td></tr>
@@ -263,8 +263,8 @@
         <td>子进程执行底座。每个子进程被 <code>ChildGuard</code> 拥有，drop 时清理整棵进程树：
             Windows 用 Job Object <code>KILL_ON_JOB_CLOSE</code>，Unix 用独立进程组。</td></tr>
     <tr><td class="file">session/journal.rs</td>
-        <td>追加式 JSONL 事件日志 + SHA-256 内容寻址 <code>blobs/</code>：<code>revision</code>、<code>put/get</code>、
-            <code>store_json/load_json</code>、<code>artifact</code>、<code>resolve</code>、原子写入与崩溃恢复读取</td></tr>
+        <td>单会话 SQLite（<code>session.db</code> + WAL）事件与 SHA-256 内容寻址 <code>blobs</code> 表：<code>revision</code>、<code>put/get</code>、
+            <code>store_json/load_json</code>、<code>artifact</code>、<code>resolve</code>、单事务原子提交与并发只读</td></tr>
     <tr><td class="file">session/ignore.rs</td>
         <td>只读工作区根 <code>.gitignore</code>；<b>仅</b>影响快照 / worker / merge 的捕获，不影响模型读取</td></tr>
     <tr><td class="file">workspace/mod.rs</td>
@@ -279,9 +279,9 @@
         <td>SSE 流解析：<code>reasoning</code> / <code>function_call</code> / <code>function_call_output</code>
             的增量与回放；<code>SseObserver</code> 支持边收边显示</td></tr>
     <tr><td class="file">skills.rs</td>
-        <td>Agent Skills 发现与加载：全局/工作区目录、SKILL.md 解析、目录摘要与指令注入</td></tr>
+        <td>Agent Skills 发现与加载：<code>~/.sourceharness/skills</code> &lt; <code>~/.agents/skills</code> &lt; 工作区目录、0 依赖 frontmatter 解析、<code>x-cli-bin</code> 激活期探活、工作区白黑名单隔离与 <code>warnings</code> 通道</td></tr>
     <tr><td class="file">mcp.rs</td>
-        <td>MCP 配置合并、stdio 子进程与 Streamable HTTP 客户端、工具定义注入</td></tr>
+        <td>MCP 三层配置结算（全局 &lt; 工作区 <code>inherit_global</code>/<code>enable</code>/<code>disable</code> &lt; ACP <code>extra_mcp</code>）、stdio 子进程与 Streamable HTTP 客户端</td></tr>
   </tbody>
 </table>
 
@@ -292,11 +292,11 @@
 
 <h2>3. 一次 turn 的完整时序</h2>
 <ol class="steps">
-  <li><b>装载</b> — <code>Session::open</code> 打开 <code>.sourceharness/sessions/&lt;name&gt;/</code>，重放 <code>events.jsonl</code> 恢复上文与 <code>workspace_revision</code>；<code>--resume</code>/<code>--continue</code> 走同一路径。</li>
+  <li><b>装载</b> — <code>Session::open</code> 打开 <code>.sourceharness/sessions/&lt;name&gt;/session.db</code>，重放 <code>events</code> 表恢复上文与 <code>workspace_revision</code>；<code>--resume</code>/<code>--continue</code> 走同一路径。</li>
   <li><b>组装请求</b> — 静态 <code>instructions</code> + 静态 <code>tools</code> + append-only <code>input</code>；handoff 后在此处插入新的 L0/L1 seed。</li>
   <li><b>调用模型</b> — <code>ResponsesClient</code> 发无状态请求，<code>sse.rs</code> 增量解析 <code>reasoning</code> / <code>function_call</code>，经 <code>events_out</code> 实时外发。</li>
   <li><b>执行工具</b> — <code>tools.rs</code> 解析参数并执行；所有路径先过 <code>workspace</code> 围栏，所有超限输出过 <code>budget</code> 折叠；变更写前先做乐观修订校验（冲突返回 <code>REVISION_CONFLICT</code> 统一 diff）。</li>
-  <li><b>落盘记账</b> — 每次调用产生一条 receipt 事件，改动内容以 blob 形式进 <code>blobs/</code>，形成可回滚的因果链。</li>
+  <li><b>落盘记账</b> — 每次调用在单次 SQLite 事务内原子提交 receipt 事件与关联内容 blob，形成可回滚且无孤儿残留的因果链。</li>
   <li><b>护栏检查</b> — <code>guard.rs</code> 扫描事件序列；命中重复失败 / 编辑连错 / 空转执行 / 验证震荡则暂停并给出结构化理由。</li>
   <li><b>上下文交接判定</b> — <code>handoff/</code> 依据 token 利用率、epoch 工具输出字节、单次回滚量决定是否 <code>ContextRotGc</code>；软交接需间隔 ≥3 轮，硬交接立即执行。</li>
   <li><b>收尾</b> — 发 <code>run_end</code>（状态 / 原因 / 墙钟时间 / 修订号），落盘后供 <code>history</code>、<code>fork</code>、<code>branch</code>、<code>rollback</code> 复用。</li>
@@ -306,14 +306,13 @@
 <pre><span class="c">&lt;root&gt;/                          # 工作区（模型可见，受路径围栏约束）</span>
 └── .sourceharness/
     └── sessions/&lt;name&gt;/
-        ├── <span class="k">events.jsonl</span>        <span class="c"># 唯一事实来源，append-only，可重放</span>
+        ├── <span class="k">session.db</span>          <span class="c"># 单会话 SQLite WAL 数据库（events + blobs 表）</span>
+        ├── <span class="k">meta.json</span>           <span class="c"># 标题、置顶、归档与事件计数摘要缓存</span>
         ├── <span class="k">inbox.jsonl</span>         <span class="c"># 运行中注入的消息（:steer / 排队）</span>
-        ├── <span class="k">branch.json</span>          <span class="c"># 分叉来源：父会话 + seq + lesson</span>
-        ├── <span class="k">session.lock</span>         <span class="c"># 单写者互斥，防并发写坏日志</span>
-        ├── <span class="k">blobs/</span>              <span class="c"># SHA-256 内容寻址，跨会话/worker 共享</span>
-        └── <span class="k">artifacts/</span>          <span class="c"># validate 产物、截断后的超长列表</span></pre>
-<p>冗余存储 + 内容寻址带来三个直接好处：<b>崩溃恢复</b>只需重放日志；<b>回滚</b>只需按事件读旧 blob；
-<b>并发 worker</b> 因为共享同一个 blob store，隔离副本几乎不额外占空间。</p>
+        ├── <span class="k">branch.json</span>         <span class="c"># 分叉来源：父会话 + seq + lesson</span>
+        └── <span class="k">session.lock</span>        <span class="c"># 单写者互斥，防多会话写冲突</span></pre>
+<p>单会话 SQLite + WAL 带来三个直接好处：<b>崩溃恢复</b>靠事务原子性保证零孤儿残留；<b>回滚</b>按事件直查 <code>blobs</code> 表；
+<b>无锁并发读</b>让 TUI / <code>history</code> / 导出脚本在会话运行时安全读取。</p>
 
 <h2>5. 时间线拓扑：分支 / Worker / 编排</h2>
 <table>
@@ -355,7 +354,7 @@
 <table>
   <thead><tr><th>工具</th><th>关键约束</th></tr></thead>
   <tbody>
-    <tr><td class="file">read</td><td>16 KiB 盲读页（带 outline 14 KiB）/ 48 KiB 指定范围 + 行/字节/行尾/<code>rN</code> 头部；支持目录列举、文本与正则搜索、批量最多 32 文件（可共享行范围）、按 <code>result_ref</code> 翻页、<code>history</code> 查看因果时间线</td></tr>
+    <tr><td class="file">read</td><td>16 KiB 盲读页（带 outline 14 KiB）/ 48 KiB 指定范围 + 行/字节/行尾/<code>rN</code> 头部；支持 `.png`/`.jpg`/`.webp` 视觉读取（≤4 MiB，非视觉优雅降级）、批量最多 32 文件（可共享行范围）、按 <code>result_ref</code> 翻页、<code>history</code> 查看因果时间线，以及目录列举与文本/正则搜索</td></tr>
     <tr><td class="file">edit / write</td><td>单文件编辑与多文件原子变更集（全成功或全不生效）；必填锚点唯一匹配；自动保留 CRLF；冲突给统一 diff；空操作显式拒绝</td></tr>
     <tr><td class="file">exec</td><td>128 KiB 命令上限、可选 stdin ≤1 MiB、默认 300 s / 上限 1800 s 超时并清理整棵进程树、双流各 4 MiB 捕获</td></tr>
     <tr><td class="file">validate</td><td>只跑工作区外的 checker 配置；进程组超时清理；同 turn 内并行但日志按调用顺序记录</td></tr>
