@@ -1261,4 +1261,55 @@ mod tests {
         assert!(seed.contains("b1: cargo test --workspace (timeout 600s)"), "{seed}");
         assert!(seed.contains("huge.bin (added), 8392704 bytes"), "{seed}");
     }
+
+    #[test]
+    fn should_handoff_handles_multi_run_round_zero_and_hard_input_byte_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let session = open(root.path());
+        let cfg = gateway_config(10_000);
+
+        // Brand-new single-prompt run (round == 0, input.len() <= 1) never hands off before turn 1.
+        let single_prompt = Checkpoint {
+            run: 1,
+            round: 0,
+            last_input_tokens: 9_500,
+            input: vec![json!({"role": "user", "content": "x".repeat(1_700_000)})],
+            ..Checkpoint::default()
+        };
+        assert_eq!(should_handoff(&cfg, &single_prompt, &session.journal), None);
+
+        // Multi-run carried transcript (round == 0, input.len() > 1) evaluates HardBudget via carried tokens.
+        let carried_tokens = Checkpoint {
+            run: 2,
+            round: 0,
+            last_input_tokens: 8_200,
+            input: vec![
+                json!({"role": "user", "content": "run 1"}),
+                json!({"role": "user", "content": "run 2"}),
+            ],
+            ..Checkpoint::default()
+        };
+        assert_eq!(should_handoff(&cfg, &carried_tokens, &session.journal), Some(HandoffTrigger::HardBudget));
+
+        // Low vision token count still triggers HardBudget once cp.input hits 1.5 MiB (1_572_864 bytes).
+        let huge_payload = "A".repeat(1_572_864);
+        let under_payload = "A".repeat(1_000_000);
+        let mut big_round = Checkpoint {
+            run: 1,
+            round: 2,
+            last_input_tokens: 1_000,
+            input: vec![
+                json!({"role": "user", "content": "inspect"}),
+                json!({"role": "user", "content": under_payload}),
+            ],
+            ..Checkpoint::default()
+        };
+        assert_eq!(should_handoff(&cfg, &big_round, &session.journal), None);
+        big_round.input[1]["content"] = json!(huge_payload);
+        assert_eq!(should_handoff(&cfg, &big_round, &session.journal), Some(HandoffTrigger::HardBudget));
+
+        // Same 1.5 MiB byte budget also triggers on multi-run round == 0.
+        big_round.round = 0;
+        assert_eq!(should_handoff(&cfg, &big_round, &session.journal), Some(HandoffTrigger::HardBudget));
+    }
 }

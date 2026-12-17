@@ -921,6 +921,99 @@ impl RunObserver for AcpObserver {
     }
 }
 
+fn skip_leading_shell_assignment(s: &str) -> Option<&str> {
+    let eq_pos = s.find('=')?;
+    let name = &s[..eq_pos];
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let val = &s[eq_pos + 1..];
+    let (mut in_single, mut in_double, mut in_backtick, mut escaped) = (false, false, false, false);
+    let mut paren_depth = 0usize;
+    for (idx, ch) in val.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' { in_single = false; }
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_double {
+            if ch == '"' { in_double = false; }
+            continue;
+        }
+        if in_backtick {
+            if ch == '`' { in_backtick = false; }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '`' => in_backtick = true,
+            '(' => paren_depth += 1,
+            ')' => {
+                if paren_depth == 0 { return None; }
+                paren_depth -= 1;
+            }
+            c if paren_depth == 0 && matches!(c, ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|') => {
+                return Some(&val[idx..]);
+            }
+            _ => {}
+        }
+    }
+    if escaped || in_single || in_double || in_backtick || paren_depth > 0 {
+        None
+    } else {
+        Some("")
+    }
+}
+
+fn skip_assignment_separators(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start_matches([' ', '\t', '\n', '\r', ';']);
+        if let Some(rest) = trimmed.strip_prefix("&&").or_else(|| trimmed.strip_prefix("||")) {
+            s = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn summarize_exec_command(command: &str) -> &str {
+    let mut rest = command.trim_start();
+    let mut stripped_any = false;
+    loop {
+        let candidate = match rest.strip_prefix("export") {
+            Some(after) if after.starts_with([' ', '\t']) => after.trim_start_matches([' ', '\t']),
+            _ => rest,
+        };
+        let Some(after_assignment) = skip_leading_shell_assignment(candidate) else {
+            break;
+        };
+        let valid_sep = after_assignment.is_empty()
+            || after_assignment.starts_with([' ', '\t', '\n', '\r', ';'])
+            || after_assignment.starts_with("&&")
+            || after_assignment.starts_with("||");
+        if !valid_sep {
+            break;
+        }
+        stripped_any = true;
+        rest = skip_assignment_separators(after_assignment);
+    }
+    if stripped_any && !rest.is_empty() {
+        rest
+    } else {
+        command
+    }
+}
+
 fn tool_title(name: &str, args: Option<&Value>) -> String {
     let detail = args.and_then(|args| {
         args.get("path")
@@ -931,7 +1024,10 @@ fn tool_title(name: &str, args: Option<&Value>) -> String {
     match (name, detail) {
         ("read", Some(path)) => format!("Read {path}"),
         ("edit" | "write", Some(path)) => format!("Edit {path}"),
-        ("exec", Some(command)) => format!("Run: {}", truncate_utf8_bytes(command, 80).0),
+        ("exec", Some(command)) => {
+            let summary = summarize_exec_command(command);
+            format!("Run: {}", truncate_utf8_bytes(summary, 80).0)
+        }
         ("validate", Some(check)) => format!("Validate {check}"),
         ("rollback", Some(path)) => format!("Rollback {path}"),
         (_, Some(detail)) => format!("{name}: {}", truncate_utf8_bytes(detail, 80).0),
@@ -1235,5 +1331,29 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0]["params"]["update"]["content"]["text"], "hel");
         assert_eq!(frames[1]["params"]["update"]["content"]["text"], "lo");
+    }
+
+    #[test]
+    fn tool_title_strips_leading_shell_assignments_and_falls_back_when_empty() {
+        let title = |cmd: &str| tool_title("exec", Some(&json!({"command": cmd})));
+        assert_eq!(
+            title("R=/very/long/path/inside/cargo/registry/src/crate-0.1.0; grep -rn foo $R"),
+            "Run: grep -rn foo $R"
+        );
+        assert_eq!(
+            title("A=$(hyprctl clients -j | jq -r '.[0].address'); hyprctl dispatch focuswindow $A"),
+            "Run: hyprctl dispatch focuswindow $A"
+        );
+        assert_eq!(
+            title("LIBCLANG_PATH=/opt/clang BINDGEN_EXTRA_CLANG_ARGS=\"-I/a -I/b\" nsh package --target linux"),
+            "Run: nsh package --target linux"
+        );
+        assert_eq!(
+            title("export FOO=/tmp/one; export_logs=/tmp/two && cargo test"),
+            "Run: cargo test"
+        );
+        assert_eq!(title("R=/only/assignment"), "Run: R=/only/assignment");
+        assert_eq!(title("A=1; B=2; "), "Run: A=1; B=2; ");
+        assert_eq!(title("python3 -c \"x=1; y=2\""), "Run: python3 -c \"x=1; y=2\"");
     }
 }

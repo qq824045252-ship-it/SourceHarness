@@ -1,0 +1,157 @@
+use super::{Call, Options, Session};
+use serde_json::{json, Value};
+use std::fs;
+
+#[test]
+fn progress_nudge_escalates_to_stop_directive_on_second_nudge() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    session.journal.append(1, "user", json!({"text": "Fix bug.", "profile": {}})).unwrap();
+    let mut cp = session.checkpoint().unwrap();
+
+    cp.round = 20;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    let first = cp.input.last().unwrap()["content"].as_str().unwrap().to_owned();
+    assert!(first.starts_with("Progress check: 20 rounds"), "{first}");
+    assert!(!first.contains("STOP calling"), "{first}");
+
+    cp.round = 40;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    let second = cp.input.last().unwrap()["content"].as_str().unwrap().to_owned();
+    assert!(second.starts_with("Progress check: 40 rounds"), "{second}");
+    assert!(second.contains("STOP calling exploratory or read-only tools immediately"), "{second}");
+    assert!(second.contains("summarize your confirmed findings"), "{second}");
+
+    cp.round = 60;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    let third = cp.input.last().unwrap()["content"].as_str().unwrap().to_owned();
+    assert!(third.starts_with("Progress check: 60 rounds"), "{third}");
+    assert!(third.contains("STOP calling exploratory or read-only tools immediately"), "{third}");
+}
+
+#[test]
+fn continuation_uses_neutral_prompt_after_user_cancelled_with_message() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    session.journal.append(1, "user", json!({"text": "Fix bug.", "profile": {}})).unwrap();
+    let calls = session.journal.store_json(&json!([])).unwrap();
+    session.journal.append(1, "model_response", json!({"request": 1, "round": 1, "output": calls, "raw_response": calls, "final_text": null})).unwrap();
+    session.journal.append(1, "paused", json!({"reason": "USER_CANCELLED", "round": 1})).unwrap();
+    let cp = session.checkpoint().unwrap();
+
+    // Cancelled + user correction/question -> neutral prompt without commanding continuation.
+    let cancelled_msg = session.continuation(&cp, &json!({}), Some("不是早就解决了吗?")).unwrap();
+    let cancelled_text = cancelled_msg["text"].as_str().unwrap();
+    assert!(cancelled_text.contains("Run 1 was cancelled by the user"), "{cancelled_text}");
+    assert!(cancelled_text.contains("without resuming the cancelled task"), "{cancelled_text}");
+    assert!(cancelled_text.contains("不是早就解决了吗?"), "{cancelled_text}");
+    assert!(!cancelled_text.contains("Continue the unfinished task"), "{cancelled_text}");
+
+    // Cancelled + no message -> retains standard continuation prompt.
+    let cancelled_blank = session.continuation(&cp, &json!({}), None).unwrap();
+    let blank_text = cancelled_blank["text"].as_str().unwrap();
+    assert!(blank_text.starts_with("Continue the unfinished task from run 1"), "{blank_text}");
+
+    // Latest pause reason non-cancelled -> retains standard continuation prompt even with correction.
+    session.journal.append(1, "paused", json!({"reason": "MODEL_TURN_LIMIT", "round": 2})).unwrap();
+    let turn_limit_msg = session.continuation(&cp, &json!({}), Some("Keep going")).unwrap();
+    let turn_limit_text = turn_limit_msg["text"].as_str().unwrap();
+    assert!(turn_limit_text.starts_with("Continue the unfinished task from run 1"), "{turn_limit_text}");
+    assert!(turn_limit_text.contains("User correction to the original task:\nKeep going"), "{turn_limit_text}");
+}
+
+#[test]
+fn historical_input_image_sliding_window_and_cross_run_downgrade_match_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+    for idx in 1..=3 {
+        fs::write(root.path().join(format!("img{idx}.png")), png).unwrap();
+    }
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    let user_seq = session.journal.append(1, "user", json!({"text": "Inspect images.", "profile": {}})).unwrap();
+    let mut cp = session.checkpoint().unwrap();
+    assert_eq!(user_seq, 1);
+
+    let call = |op: &str, idx: usize| Call {
+        operation: op.to_owned(),
+        call_id: format!("call_{idx}"),
+        name: "read".to_owned(),
+        raw_args: json!({"path": format!("img{idx}.png")}).to_string(),
+    };
+    let mut calls_json = Vec::new();
+    for idx in 1..=3 {
+        calls_json.push(json!({
+            "type": "function_call",
+            "call_id": format!("call_{idx}"),
+            "name": "read",
+            "arguments": json!({"path": format!("img{idx}.png")}).to_string(),
+        }));
+    }
+    let resp = session.journal.store_json(&Value::Array(calls_json.clone())).unwrap();
+    session.journal.append(1, "model_response", json!({"request": 1, "round": 1, "output": resp, "raw_response": resp, "final_text": null})).unwrap();
+    cp.round = 1;
+    cp.input.extend(calls_json);
+    for idx in 1..=3 {
+        let c = call(&format!("1.1.{idx}"), idx);
+        let (out, _) = session.execute(1, 1, &c, &mut crate::transport::NoopRunObserver).unwrap();
+        cp.push_tool_output(out);
+    }
+
+    // At most 2 inline input_image tool outputs stay active; img1 was downgraded, img2 & img3 stay inline.
+    let inline_count = cp.input.iter().filter(|item| crate::transport::is_image_tool_output(item)).count();
+    assert_eq!(inline_count, 2, "{:?}", cp.input);
+    fn output_for<'a>(input: &'a [Value], id: &str) -> &'a Value {
+        input.iter().find(|i| i["type"] == "function_call_output" && i["call_id"] == id).unwrap()
+    }
+    let img1_out = output_for(&cp.input, "call_1")["output"].as_str().unwrap();
+    assert!(img1_out.contains("img1.png"), "{img1_out}");
+    assert!(img1_out.contains("historical image omitted from active context"), "{img1_out}");
+    assert!(crate::transport::is_image_tool_output(output_for(&cp.input, "call_2")));
+    assert!(crate::transport::is_image_tool_output(output_for(&cp.input, "call_3")));
+
+    // Cold journal replay must produce the exact same cp.input.
+    let replayed = session.checkpoint().unwrap();
+    assert_eq!(cp.input, replayed.input);
+
+    // Continuation (e.g. after cancellation) keeps the recent inline images intact.
+    let empty_outputs = session.journal.store_json(&json!([])).unwrap();
+    let cont_data = json!({
+        "text": "Continue",
+        "profile": {},
+        "continuation": {"run": 1, "round": 1, "outputs": empty_outputs, "correction": null, "carry_steering": true}
+    });
+    let mut cont_cp = session.checkpoint().unwrap();
+    let cont_seq = session.journal.events.len() + 1;
+    session.apply_user(&mut cont_cp, 2, cont_seq, &cont_data).unwrap();
+    assert_eq!(cont_cp.input.iter().filter(|item| crate::transport::is_image_tool_output(item)).count(), 2);
+
+    // Finish run 1 with usage, then start non-continuation run 2: remaining images are downgraded and last_input_tokens resets.
+    let done = session.journal.store_json(&json!([])).unwrap();
+    session.journal.append(1, "model_response", json!({
+        "request": 2, "round": 2, "output": done, "raw_response": done,
+        "usage": {"input_tokens": 50_000}, "final_text": "Seen."
+    })).unwrap();
+    cp.last_input_tokens = 50_000;
+    cp.final_text = Some("Seen.".to_owned());
+
+    let run2_data = json!({"text": "Follow up without images", "profile": {}});
+    let run2_seq = session.journal.append(2, "user", run2_data.clone()).unwrap();
+    session.apply_user(&mut cp, 2, run2_seq, &run2_data).unwrap();
+    assert_eq!(cp.input.iter().filter(|item| crate::transport::is_image_tool_output(item)).count(), 0);
+    assert_eq!(cp.last_input_tokens, 0);
+    assert_eq!(cp.input, session.checkpoint().unwrap().input);
+
+    // Starting run 3 without stripping any new images preserves last_input_tokens across runs.
+    let done3 = session.journal.store_json(&json!([])).unwrap();
+    session.journal.append(2, "model_response", json!({
+        "request": 3, "round": 1, "output": done3, "raw_response": done3,
+        "usage": {"input_tokens": 42_000}, "final_text": "Done."
+    })).unwrap();
+    cp.last_input_tokens = 42_000;
+    cp.final_text = Some("Done.".to_owned());
+    let run3_data = json!({"text": "Next text turn", "profile": {}});
+    let run3_seq = session.journal.append(3, "user", run3_data.clone()).unwrap();
+    session.apply_user(&mut cp, 3, run3_seq, &run3_data).unwrap();
+    assert_eq!(cp.last_input_tokens, 42_000);
+    assert_eq!(session.checkpoint().unwrap().last_input_tokens, 42_000);
+}

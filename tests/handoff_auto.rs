@@ -262,3 +262,31 @@ fn bad_handoff_json_degrades_gracefully_to_kernel_facts() {
     drop(requests);
     finish(base, session);
 }
+
+#[test]
+fn cross_run_hard_handoff_triggers_before_new_run_first_request() {
+    let (url, requests, server) = gateway(vec![
+        // Run 1 finishes above hard budget threshold (850 / 1000 >= 82%).
+        Reply::new(850, vec![text("run 1 done")]),
+        // Run 2 triggers HardBudget at round == 0 before sending Run 2's first turn.
+        Reply::new(50, vec![text(
+            "{\"completed\":[\"run 1\"],\"in_progress\":\"Starting run 2.\",\"remaining\":[\"answer\"],\"decisions\":[],\"dead_ends\":[],\"next_reads\":[]}",
+        )]),
+        Reply::new(100, vec![text("run 2 done")]),
+    ]);
+    let base = workspace("cross-run-hard");
+    let mut session = session(&base);
+    let c = client(&url, 1000);
+    assert_eq!(session.run(&c, Some("Run 1 prompt.")).unwrap(), "run 1 done");
+    assert_eq!(session.run(&c, Some("Run 2 prompt.")).unwrap(), "run 2 done");
+    server.join().unwrap();
+
+    let event = handoff(&base);
+    assert_eq!(event["data"]["trigger"], "hard_budget");
+    assert_eq!(event["data"]["degraded"], false);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "run 1 turn, semantic note turn at run 2 round 0, then compacted run 2 turn");
+    assert_eq!(requests[2]["input"][0]["content"], seed(&base));
+    drop(requests);
+    finish(base, session);
+}

@@ -11,6 +11,8 @@ const ROT_GC_MIN_INPUT_PCT: usize = 35;
 const ROT_GC_MIN_TOOL_BYTES: u64 = 1024;
 /// Single-rollback byte delta that can trigger ContextRotGc directly.
 const ROT_GC_ROLLBACK_BYTES: u64 = 4096;
+/// Hard byte ceiling (1.5 MiB) for `cp.input` to guard against multimodal/large payloads even when vision token counts stay low.
+const HARD_INPUT_BYTES: usize = 1_572_864;
 
 pub(super) fn rot_pct(cp: &Checkpoint) -> u64 {
     if cp.epoch_tool_output_bytes == 0 {
@@ -34,12 +36,12 @@ pub(super) fn invalidate_path(cp: &mut Checkpoint, path: &str) {
 /// Trigger precedence: HardBudget -> SoftMilestone -> ContextRotGc.
 pub(super) fn should_handoff(config: &GatewayConfig, cp: &Checkpoint, journal: &Journal) -> Option<HandoffTrigger> {
     let window = config.context_window;
-    if window == 0 || cp.round == 0 || !cp.pending.is_empty() {
+    if window == 0 || (cp.round == 0 && cp.input.len() <= 1) || !cp.pending.is_empty() {
         return None;
     }
     let tokens = effective_input_tokens(cp);
     let hard = (window.saturating_mul(config.handoff_hard_pct) / 100) as u64;
-    if tokens >= hard {
+    if tokens >= hard || crate::budget::json_byte_len(&cp.input) >= HARD_INPUT_BYTES {
         return Some(HandoffTrigger::HardBudget);
     }
     let cooldown_met = cp.round.saturating_sub(cp.last_handoff_round) >= MIN_ROUNDS_BETWEEN_HANDOFFS;
@@ -67,7 +69,7 @@ fn effective_input_tokens(cp: &Checkpoint) -> u64 {
     if cp.last_input_tokens > 0 {
         return cp.last_input_tokens;
     }
-    serde_json::to_string(&cp.input).map(|text| text.len() as u64 / 3).unwrap_or(0)
+    (crate::budget::json_byte_len(&cp.input) as u64) / 3
 }
 
 fn is_verification_exec(journal: &Journal, run: usize, operation: &str) -> bool {

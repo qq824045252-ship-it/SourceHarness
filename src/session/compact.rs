@@ -14,8 +14,8 @@ macro_rules! instructions_with_host {
             "You are an autonomous agent working directly in the user's workspace (already cwd at workspace root). ",
             "Inspect relevant context before changing anything, and verify changes with builds, tests, or concrete checks when applicable. ",
             "Batch independent read-only inspections in parallel in a single turn. ",
-            "Use exec for search, exploration, builds, tests, and scripts (prefer stdin over heredocs or temp files); ",
-            "use read when you need exact line numbers/line endings before edit, batch-reading known files, or inspecting result_ref/history. ",
+            "Prefer read for reading live files (workspace or absolute external paths), batch-reading known files (paths=[...]), directory listing, workspace search (pattern/glob), inspecting result_ref/history, and checking exact line numbers, line endings, and revisions before edit. ",
+            "Use exec for builds, tests, git, CLI tools, and scripts (prefer stdin over heredocs or temp files); avoid cat/sed substitutes for read, and avoid unsolicited live-desktop GUI/window/cursor manipulation or full-screen screenshots unless requested by the user. ",
             "Use edit for targeted changes to existing files and write for new files or full rewrites; clean up any temporary files you create. ",
             "Workspace files (including binary documents such as .xlsx/.docx) are checkpointed automatically—use rollback(paths=[...]) to undo bad edits instead of creating manual _bak copies. ",
             "If the user requests a strict output format, match it exactly; otherwise respond concisely with what changed and what was verified.",
@@ -869,6 +869,42 @@ mod tests {
     }
 
     #[test]
+    fn read_history_treats_dot_paths_as_session_wide_and_includes_exec_cmd_preview() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::write(dir.path().join("notes.txt"), "hello\n").unwrap();
+        let start = super::super::validation::save_workspace(&ctx, &journal).unwrap();
+        journal.append(1, "user", json!({"text": "inspect", "workspace_revision_at_start": start})).unwrap();
+        journal.append(1, "exec_intent", json!({
+            "operation": "1.1.1",
+            "command": "echo   one\n  &&   echo   two",
+        })).unwrap();
+        journal.append(1, "exec_receipt", json!({
+            "status": "ok", "operation": "1.1.1", "read_only": true,
+            "before_workspace_revision": "", "workspace_revision": "",
+            "exit_code": 0, "result_ref": "r1", "changed": [],
+        })).unwrap();
+        let long_cmd = format!("cargo test {}", "arg_".repeat(40));
+        journal.append(1, "exec_intent", json!({
+            "operation": "1.1.2",
+            "command": long_cmd,
+        })).unwrap();
+        journal.append(1, "exec_receipt", json!({
+            "status": "ok", "operation": "1.1.2", "read_only": true,
+            "before_workspace_revision": "", "workspace_revision": "",
+            "exit_code": 0, "result_ref": "r2", "changed": [],
+        })).unwrap();
+
+        for path_arg in [json!({"history": true, "path": "."}), json!({"history": true, "path": "./"}), json!({"history": true, "path": ""})] {
+            let hist = read(&ctx, &mut journal, 1, &path_arg).unwrap();
+            assert_eq!(hist["status"], "ok", "{path_arg} -> {hist}");
+            let text = hist["content"].as_str().unwrap();
+            assert!(text.contains("exec exit=0 result_ref=\"r1\" cmd=\"echo one && echo two\""), "{text}");
+            assert!(text.contains("exec exit=0 result_ref=\"r2\" cmd=\"cargo test "), "{text}");
+            assert!(text.contains("...\""), "{text}");
+        }
+    }
+
+    #[test]
     fn read_multimodal_images_and_graceful_degradation() {
         let (dir, ctx, mut journal) = test_ctx_and_journal();
         let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
@@ -997,5 +1033,15 @@ mod tests {
         let both = present_with_vision("read", &two, None, true);
         assert_eq!(both.text.as_array().unwrap().len(), 3, "two 3 MiB images must both stay inline");
         assert!(both.shown_ranges.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn instructions_prefer_read_for_inspection_and_scope_exec() {
+        assert!(INSTRUCTIONS.contains("Prefer read for reading live files"));
+        assert!(INSTRUCTIONS.contains("paths=[...]"));
+        assert!(INSTRUCTIONS.contains("pattern/glob"));
+        assert!(INSTRUCTIONS.contains("result_ref/history"));
+        assert!(INSTRUCTIONS.contains("avoid cat/sed substitutes for read"));
+        assert!(INSTRUCTIONS.contains("GUI/window/cursor manipulation"));
     }
 }

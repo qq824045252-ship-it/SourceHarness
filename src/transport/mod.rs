@@ -257,25 +257,25 @@ fn strip_plaintext_reasoning(body: &mut Value) -> bool {
     items.len() != before
 }
 
-fn has_image_tool_output(items: &[Value]) -> bool {
-    items.iter().any(|item| {
-        item.get("type").and_then(Value::as_str) == Some("function_call_output")
-            && item.get("output").and_then(Value::as_array).is_some_and(|parts| {
-                parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("input_image"))
-            })
-    })
+pub(crate) fn is_image_tool_output(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("function_call_output")
+        && item.get("output").and_then(Value::as_array).is_some_and(|parts| {
+            parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("input_image"))
+        })
 }
 
-fn downgrade_image_item(item: &Value) -> Value {
-    if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+fn has_image_tool_output(items: &[Value]) -> bool {
+    items.iter().any(is_image_tool_output)
+}
+
+pub(crate) fn downgrade_image_item_with_note(
+    item: &Value,
+    suffix_for_count: impl FnOnce(usize) -> String,
+) -> Value {
+    if !is_image_tool_output(item) {
         return item.clone();
     }
-    let Some(parts) = item.get("output").and_then(Value::as_array) else {
-        return item.clone();
-    };
-    if !parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("input_image")) {
-        return item.clone();
-    }
+    let parts = item["output"].as_array().expect("checked by is_image_tool_output");
     let mut lines = Vec::new();
     let mut omitted = 0usize;
     for part in parts {
@@ -292,16 +292,21 @@ fn downgrade_image_item(item: &Value) -> Value {
         }
     }
     if omitted > 0 {
-        let suffix = if omitted == 1 {
-            "[image content omitted: current model does not support vision input]".to_owned()
-        } else {
-            format!("[{omitted} images omitted: current model does not support vision input]")
-        };
-        lines.push(suffix);
+        lines.push(suffix_for_count(omitted));
     }
     let mut downgraded = item.clone();
     downgraded["output"] = json!(lines.join("\n"));
     downgraded
+}
+
+fn downgrade_image_item(item: &Value) -> Value {
+    downgrade_image_item_with_note(item, |omitted| {
+        if omitted == 1 {
+            "[image content omitted: current model does not support vision input]".to_owned()
+        } else {
+            format!("[{omitted} images omitted: current model does not support vision input]")
+        }
+    })
 }
 
 fn downgrade_image_outputs(body: &mut Value) -> bool {
@@ -546,5 +551,24 @@ mod tests {
         let body = client.request_body(&[], None, &[]);
         assert_eq!(body["reasoning"]["effort"], "low");
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    }
+
+    #[test]
+    fn downgrade_image_item_with_note_preserves_headers_and_skips_plain_outputs() {
+        let img = json!({
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": [
+                {"type": "input_text", "text": "\"screen.png\" (image image/png, 100B, r1)"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ]
+        });
+        let downgraded = downgrade_image_item_with_note(&img, |_| "[custom note]".to_owned());
+        assert_eq!(
+            downgraded["output"],
+            json!("\"screen.png\" (image image/png, 100B, r1)\n[custom note]")
+        );
+        let plain = json!({"type": "function_call_output", "call_id": "c2", "output": "plain text"});
+        assert_eq!(downgrade_image_item_with_note(&plain, |_| "[custom note]".to_owned()), plain);
     }
 }

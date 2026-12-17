@@ -19,6 +19,8 @@ mod rollback;
 mod runner;
 mod serve;
 #[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
 mod tests;
 mod tools;
 mod validation;
@@ -179,7 +181,44 @@ struct Checkpoint {
     accounted_events: usize,
 }
 
+/// Maximum number of inline `input_image` tool outputs retained simultaneously in `cp.input`.
+const MAX_ACTIVE_INLINE_IMAGES: usize = 2;
+const HISTORICAL_IMAGE_OMITTED_NOTE: &str =
+    "[historical image omitted from active context; call read(result_ref=...) if visual re-inspection is needed]";
+
+fn downgrade_historical_image_item(item: &Value) -> Value {
+    crate::transport::downgrade_image_item_with_note(item, |_| {
+        HISTORICAL_IMAGE_OMITTED_NOTE.to_owned()
+    })
+}
+
 impl Checkpoint {
+    fn push_tool_output(&mut self, item: Value) {
+        let is_image = crate::transport::is_image_tool_output(&item);
+        self.input.push(item);
+        if !is_image {
+            return;
+        }
+        let mut active = 0usize;
+        for existing in self.input.iter_mut().rev() {
+            if crate::transport::is_image_tool_output(existing) {
+                active += 1;
+                if active > MAX_ACTIVE_INLINE_IMAGES {
+                    *existing = downgrade_historical_image_item(existing);
+                }
+            }
+        }
+    }
+    fn downgrade_historical_images(&mut self) -> bool {
+        let mut stripped = false;
+        for item in &mut self.input {
+            if crate::transport::is_image_tool_output(item) {
+                *item = downgrade_historical_image_item(item);
+                stripped = true;
+            }
+        }
+        stripped
+    }
     fn reset_epoch_accounting(&mut self, event_seq: usize) {
         self.epoch_start_event = event_seq;
         self.epoch_tool_output_bytes = 0;
@@ -476,7 +515,7 @@ impl Session {
                 } else {
                     self.close_pending_call(run, cp.round, &call, observer, guarded)?
                 };
-                cp.input.push(output);
+                cp.push_tool_output(output);
             }
             // A tool can disable checkpoints mid-run (`exec`, `write`, a job
             // poll). One line, and only the first time this session reports it.
@@ -740,9 +779,15 @@ impl Session {
         }
         let no_progress = cp.round.saturating_sub(last_progress);
         if no_progress < threshold || cp.round < last_nudge.saturating_add(threshold) { return Ok(()); }
-        let text = format!(
-            "Progress check: {no_progress} rounds have passed without a workspace change. You already have the evidence gathered above. If the task is an assessment, code review, or inspection, write the final answer now. Otherwise name the exact blocker and the next concrete action instead of gathering more of the same evidence."
-        );
+        let text = if no_progress >= threshold.saturating_mul(2) {
+            format!(
+                "Progress check: {no_progress} rounds have passed without a workspace change. STOP calling exploratory or read-only tools immediately. Do not make another read, search, or probe call—summarize your confirmed findings, hypotheses, and the exact blocker right now, and ask the user how to proceed."
+            )
+        } else {
+            format!(
+                "Progress check: {no_progress} rounds have passed without a workspace change. You already have the evidence gathered above. If the task is an assessment, code review, or inspection, write the final answer now. Otherwise name the exact blocker and the next concrete action instead of gathering more of the same evidence."
+            )
+        };
         self.journal.append(run, "progress_nudge", json!({"round":cp.round,"no_progress_rounds":no_progress,"text":text}))?;
         cp.input.push(json!({"role":"user","content":text}));
         Ok(())
@@ -836,7 +881,7 @@ impl Session {
                     let idx = cp.pending.iter().position(|c| event.data["operation"] == c.operation).ok_or("Receipt has no matching pending operation")?;
                     let call = cp.pending.remove(idx).ok_or("Receipt has no pending tool")?;
                     let value = self.journal.load_json(event.data.get("model_output").unwrap_or(&event.data["output"]))?;
-                    cp.input.push(function_output(&call, &value));
+                    cp.push_tool_output(function_output(&call, &value));
                     if event.data["guard"]["state"] == "pause" { cp.guard_pause = Some(event.data["guard"].clone()); }
                     handoff::account_event(&mut cp, &self.journal, event);
                 }
@@ -852,6 +897,7 @@ impl Session {
     fn apply_user(&self, cp: &mut Checkpoint, run: usize, event_seq: usize, data: &Value) -> Result<(), String> {
         cp.claim_input(data)?;
         if data["continuation"]["carry_steering"] != true { cp.attached_steering.clear(); }
+        let mut stripped_images = false;
         if let Some(link) = data.get("continuation") {
             let output = self.journal.load_json(&link["outputs"])?;
             let outputs = output.as_array().ok_or("Continuation has no output array")?;
@@ -860,15 +906,21 @@ impl Session {
             {
                 return Err("Continuation does not match the prior pending calls.".to_owned());
             }
-            cp.input.extend(outputs.iter().cloned());
+            for item in outputs {
+                cp.push_tool_output(item.clone());
+            }
             cp.attach_steering();
+        } else {
+            stripped_images = cp.downgrade_historical_images();
         }
         cp.run = run;
         cp.round = 0;
         cp.epoch = 0;
         cp.handoff_count = 0;
         cp.last_handoff_round = 0;
-        cp.last_input_tokens = 0;
+        if cp.input.is_empty() || stripped_images {
+            cp.last_input_tokens = 0;
+        }
         cp.reset_epoch_accounting(event_seq);
         cp.profile = data["profile"].clone();
         cp.final_text = None;
@@ -883,14 +935,30 @@ impl Session {
         if cp.run == 0 || cp.final_text.is_some() { return Err("No unfinished run to continue.".to_owned()); }
         let outputs: Vec<Value> = cp.pending.iter().map(|c| function_output(c, &compact::present(&c.name, &self.observe_pending(c), None))).collect();
         let outputs = self.journal.store_json(&json!(outputs))?;
-        let mut text = format!(
-            "Continue the unfinished task from run {} under the current configuration. Pending calls from that run were reconciled from the journal and current workspace. Use the recorded outcomes and inspect the current workspace before deciding what work remains.",
-            cp.run
-        );
-        if let Some(correction) = correction {
-            text.push_str("\n\nUser correction to the original task:\n");
-            text.push_str(correction);
-        }
+        let user_cancelled = self
+            .journal
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.run == cp.run && e.kind == "paused")
+            .is_some_and(|e| e.data["reason"] == "USER_CANCELLED");
+        let text = match (user_cancelled, correction) {
+            (true, Some(correction)) => format!(
+                "Run {} was cancelled by the user (pending calls from that run were reconciled above). Respond directly to the user's message below: if they are asking a question, checking status, or telling you to stop or pivot, answer concisely right now without resuming the cancelled task or running new inspections unless explicitly asked.\n\nUser message:\n{}",
+                cp.run, correction
+            ),
+            (_, correction) => {
+                let mut text = format!(
+                    "Continue the unfinished task from run {} under the current configuration. Pending calls from that run were reconciled from the journal and current workspace. Use the recorded outcomes and inspect the current workspace before deciding what work remains.",
+                    cp.run
+                );
+                if let Some(correction) = correction {
+                    text.push_str("\n\nUser correction to the original task:\n");
+                    text.push_str(correction);
+                }
+                text
+            }
+        };
         Ok(json!({
             "text": text, "profile": profile,
             "continuation": {"run":cp.run,"round":cp.round,"outputs":outputs,"correction":correction,"carry_steering":true}
@@ -1067,7 +1135,7 @@ impl Session {
             let guarded = cp.guard_pause.is_some() || new_pause.is_some();
             if !cp.queued_steering.is_empty() || guarded {
                 let out = self.close_pending_call(run, round, call, observer, guarded)?;
-                cp.input.push(out);
+                cp.push_tool_output(out);
                 continue;
             }
             let (out, pause) = match slot {
@@ -1102,7 +1170,7 @@ impl Session {
                 },
             };
             if pause.is_some() { new_pause = pause; }
-            cp.input.push(out);
+            cp.push_tool_output(out);
         }
         Ok(new_pause)
     }

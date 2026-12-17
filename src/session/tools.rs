@@ -1074,9 +1074,13 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
     if !raw_args["paths"].is_null() { return Ok(rejected("INVALID_ARGUMENT", "Use history with optional path alone.")); }
     let args: ReadArgs = match parse(raw_args) { Ok(v) => v, Err(err) => return Ok(err) };
     if args.result_ref.is_some() { return Ok(rejected("INVALID_ARGUMENT", "Use history with optional path alone.")); }
-    let filter_path = match args.path.as_deref() {
-        Some(p) => match workspace_path(ctx, p, ResolvePath::MissingParents) { Ok((_, rel)) => Some(rel), Err(e) => return Ok(e) },
-        None => None,
+    let filter_path = match args.path.as_deref().map(str::trim) {
+        None | Some("") | Some(".") | Some("./") => None,
+        Some(p) => match workspace_path(ctx, p, ResolvePath::MissingParents) {
+            Ok((_, rel)) if rel.is_empty() || rel == "." => None,
+            Ok((_, rel)) => Some(rel),
+            Err(e) => return Ok(e),
+        },
     };
     let mut entries: Vec<(usize, String)> = Vec::new();
     if let Some(target) = &filter_path {
@@ -1107,6 +1111,30 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
         }
         entries.sort_by_key(|(seq, _)| *seq);
     } else {
+        let mut exec_cmds: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+        for e in &journal.events {
+            if e.kind == "exec_intent" {
+                if let Some(op) = e.data["operation"].as_str() {
+                    let raw = e.data["command"].as_str().map(str::to_owned).or_else(|| {
+                        e.data["argv"].as_array().map(|arr| {
+                            arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
+                        })
+                    });
+                    if let Some(raw) = raw {
+                        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !collapsed.is_empty() {
+                            let (head, clipped) = truncate_utf8_bytes(&collapsed, 100);
+                            let preview = if clipped {
+                                format!("{}...", truncate_utf8_bytes(head, 97).0)
+                            } else {
+                                head.to_owned()
+                            };
+                            exec_cmds.insert(op, preview);
+                        }
+                    }
+                }
+            }
+        }
         for e in &journal.events {
             let line = match e.kind.as_str() {
                 "user" => e.data["workspace_revision_at_start"].as_str().map(|r| format!("run {} event {} user checkpoint={}", e.run, e.seq, &r[..r.len().min(12)])),
@@ -1136,7 +1164,12 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
                         }
                         _ => String::new(),
                     };
-                    Some(format!("run {} event {} exec exit={} result_ref={:?}{ch}", e.run, e.seq, e.data["exit_code"], e.data["result_ref"].as_str().unwrap_or("")))
+                    let cmd = e.data["operation"]
+                        .as_str()
+                        .and_then(|op| exec_cmds.get(op))
+                        .map(|c| format!(" cmd={c:?}"))
+                        .unwrap_or_default();
+                    Some(format!("run {} event {} exec exit={} result_ref={:?}{ch}{cmd}", e.run, e.seq, e.data["exit_code"], e.data["result_ref"].as_str().unwrap_or("")))
                 }
                 "validation_receipt" => Some(format!(
                     "run {} event {} validate check={:?} {} result_ref={:?}",
