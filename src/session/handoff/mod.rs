@@ -1311,5 +1311,31 @@ mod tests {
         // Same 1.5 MiB byte budget also triggers on multi-run round == 0.
         big_round.round = 0;
         assert_eq!(should_handoff(&cfg, &big_round, &session.journal), Some(HandoffTrigger::HardBudget));
+
+        // Multi-megabyte inline `input_image` base64 (up to 4 MiB raw / 8 MiB batch) must NOT
+        // trigger HARD_INPUT_BYTES or inflate effective_input_tokens when last_input_tokens == 0.
+        let large_b64 = format!("data:image/png;base64,{}", "A".repeat(4_500_000));
+        let fresh_image_cp = Checkpoint {
+            run: 1,
+            round: 1,
+            last_input_tokens: 0,
+            input: vec![
+                json!({"role": "user", "content": "Inspect screenshot."}),
+                json!({
+                    "type": "function_call_output",
+                    "call_id": "c_img",
+                    "output": [
+                        {"type": "input_text", "text": "\"screen.png\" (image image/png, 3375000B, r2)"},
+                        {"type": "input_image", "image_url": large_b64}
+                    ]
+                }),
+            ],
+            ..Checkpoint::default()
+        };
+        assert_eq!(
+            should_handoff(&gateway_config(100_000), &fresh_image_cp, &session.journal),
+            None,
+            "freshly read >1.5 MiB image must not be hijacked by HardBudget before the model sees it"
+        );
     }
 }

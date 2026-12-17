@@ -893,6 +893,16 @@ mod tests {
             "before_workspace_revision": "", "workspace_revision": "",
             "exit_code": 0, "result_ref": "r2", "changed": [],
         })).unwrap();
+        // Parallel read-only execs and background jobs record `tool_attempt` + `exec_receipt` without `exec_intent`.
+        let par_args = journal.put(br#"{"command":"echo parallel_batch_check"}"#).unwrap();
+        journal.append(1, "tool_attempt", json!({
+            "operation": "1.1.3", "round": 1, "call_id": "c3", "name": "exec", "arguments": par_args,
+        })).unwrap();
+        journal.append(1, "exec_receipt", json!({
+            "status": "ok", "operation": "1.1.3", "read_only": true,
+            "before_workspace_revision": "", "workspace_revision": "",
+            "exit_code": 0, "result_ref": "r3", "changed": [],
+        })).unwrap();
 
         for path_arg in [json!({"history": true, "path": "."}), json!({"history": true, "path": "./"}), json!({"history": true, "path": ""})] {
             let hist = read(&ctx, &mut journal, 1, &path_arg).unwrap();
@@ -901,7 +911,32 @@ mod tests {
             assert!(text.contains("exec exit=0 result_ref=\"r1\" cmd=\"echo one && echo two\""), "{text}");
             assert!(text.contains("exec exit=0 result_ref=\"r2\" cmd=\"cargo test "), "{text}");
             assert!(text.contains("...\""), "{text}");
+            assert!(text.contains("exec exit=0 result_ref=\"r3\" cmd=\"echo parallel_batch_check\""), "{text}");
         }
+    }
+
+    #[test]
+    fn read_history_missing_prefix_suggests_matching_and_recorded_paths() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::create_dir_all(dir.path().join("src/components")).unwrap();
+        fs::write(dir.path().join("src/App.tsx"), "export function App() {}\n").unwrap();
+        fs::write(dir.path().join("src/components/Stage.tsx"), "export function Stage() {}\n").unwrap();
+        let start = super::super::validation::save_workspace(&ctx, &journal).unwrap();
+        journal.append(1, "user", json!({"text": "check", "workspace_revision_at_start": start})).unwrap();
+        let _ = read(&ctx, &mut journal, 1, &json!({"path": "src/App.tsx"})).unwrap();
+
+        // Missing `src/` prefix suggests the exact recorded workspace path.
+        let miss_prefix = read(&ctx, &mut journal, 1, &json!({"history": true, "path": "App.tsx"})).unwrap();
+        assert_eq!(miss_prefix["status"], "ok", "{miss_prefix}");
+        let miss_text = miss_prefix["content"].as_str().unwrap();
+        assert!(miss_text.contains("No archived workspace timeline entries for \"App.tsx\"."), "{miss_text}");
+        assert!(miss_text.contains("Matching recorded paths: src/App.tsx."), "{miss_text}");
+
+        // Unmatched name lists recorded session paths instead of claiming the whole session is empty.
+        let unknown = read(&ctx, &mut journal, 1, &json!({"history": true, "path": "unknown.rs"})).unwrap();
+        let unknown_text = unknown["content"].as_str().unwrap();
+        assert!(unknown_text.contains("No archived workspace timeline entries for \"unknown.rs\"."), "{unknown_text}");
+        assert!(unknown_text.contains("Recorded paths in this session: src/App.tsx."), "{unknown_text}");
     }
 
     #[test]

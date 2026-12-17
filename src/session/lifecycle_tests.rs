@@ -3,30 +3,61 @@ use serde_json::{json, Value};
 use std::fs;
 
 #[test]
-fn progress_nudge_escalates_to_stop_directive_on_second_nudge() {
+fn progress_nudge_escalates_to_stop_directive_on_shorter_cadence_and_parallel_calls() {
     let root = tempfile::tempdir().unwrap();
     let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
     session.journal.append(1, "user", json!({"text": "Fix bug.", "profile": {}})).unwrap();
     let mut cp = session.checkpoint().unwrap();
 
+    // First soft nudge at round 20 (`threshold = 20`).
     cp.round = 20;
     session.progress_nudge(&mut cp, 1).unwrap();
     let first = cp.input.last().unwrap()["content"].as_str().unwrap().to_owned();
     assert!(first.starts_with("Progress check: 20 rounds"), "{first}");
     assert!(!first.contains("STOP calling"), "{first}");
 
-    cp.round = 40;
+    // Round 25 (+5 rounds < repeat_rounds = 10) does not re-fire yet.
+    cp.round = 25;
+    let len_before = cp.input.len();
+    session.progress_nudge(&mut cp, 1).unwrap();
+    assert_eq!(cp.input.len(), len_before);
+
+    // Second nudge escalates to STOP after `threshold / 2 = 10` rounds (round 30, not round 40).
+    cp.round = 30;
     session.progress_nudge(&mut cp, 1).unwrap();
     let second = cp.input.last().unwrap()["content"].as_str().unwrap().to_owned();
-    assert!(second.starts_with("Progress check: 40 rounds"), "{second}");
+    assert!(second.starts_with("Progress check: 30 rounds"), "{second}");
     assert!(second.contains("STOP calling exploratory or read-only tools immediately"), "{second}");
     assert!(second.contains("summarize your confirmed findings"), "{second}");
 
-    cp.round = 60;
+    // Real workspace progress resets escalation; parallel tool batches (30 calls in 10 rounds) trigger early.
+    let resp = session.journal.store_json(&json!([])).unwrap();
+    session.journal.append(1, "model_response", json!({"request": 1, "round": 31, "output": resp, "raw_response": resp, "final_text": null})).unwrap();
+    session.journal.append(1, "edit_receipt", json!({"status": "ok", "source": {"path": "a.txt"}})).unwrap();
+    for r in 32..=41 {
+        session.journal.append(1, "model_response", json!({"request": r, "round": r, "output": resp, "raw_response": resp, "final_text": null})).unwrap();
+        for c in 0..3 {
+            session.journal.append(1, "tool_attempt", json!({"operation": format!("1.{r}.{c}"), "round": r, "call_id": format!("c_{r}_{c}"), "name": "read", "arguments": ""})).unwrap();
+        }
+    }
+    cp.round = 41;
     session.progress_nudge(&mut cp, 1).unwrap();
-    let third = cp.input.last().unwrap()["content"].as_str().unwrap().to_owned();
-    assert!(third.starts_with("Progress check: 60 rounds"), "{third}");
-    assert!(third.contains("STOP calling exploratory or read-only tools immediately"), "{third}");
+    let parallel_first = cp.input.last().unwrap()["content"].as_str().unwrap().to_owned();
+    assert!(parallel_first.contains("10 rounds (30 tool calls)"), "{parallel_first}");
+    assert!(!parallel_first.contains("STOP calling"), "first nudge after progress must be soft: {parallel_first}");
+
+    // 20 more parallel calls across just 7 rounds immediately escalates to STOP.
+    for r in 42..=48 {
+        session.journal.append(1, "model_response", json!({"request": r, "round": r, "output": resp, "raw_response": resp, "final_text": null})).unwrap();
+        for c in 0..3 {
+            session.journal.append(1, "tool_attempt", json!({"operation": format!("1.{r}.{c}"), "round": r, "call_id": format!("c_{r}_{c}"), "name": "read", "arguments": ""})).unwrap();
+        }
+    }
+    cp.round = 48;
+    session.progress_nudge(&mut cp, 1).unwrap();
+    let parallel_stop = cp.input.last().unwrap()["content"].as_str().unwrap().to_owned();
+    assert!(parallel_stop.contains("17 rounds (51 tool calls)"), "{parallel_stop}");
+    assert!(parallel_stop.contains("STOP calling exploratory or read-only tools immediately"), "{parallel_stop}");
 }
 
 #[test]

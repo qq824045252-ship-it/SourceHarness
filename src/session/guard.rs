@@ -66,9 +66,11 @@ pub(super) fn compact_signal(
     let mut stalled = exact.clone();
     let (mut same_exact, mut same_stall) = (true, stall.is_some());
     for event in journal.events.iter().rev().take_while(|e| e.run == run) {
-        if matches!(event.kind.as_str(), "steer" | "paused" | "edit_receipt" | "handoff")
+        if matches!(event.kind.as_str(), "steer" | "paused" | "handoff")
+            || (matches!(event.kind.as_str(), "edit_receipt" | "changeset_receipt") && event.data["status"] == "ok")
             || (event.kind == "rollback_receipt" && event.data["from"] != event.data["target"])
             || (event.kind == "validation_receipt" && event.data["passed"] == true)
+            || (event.kind == "exec_receipt" && event.data["changed"].as_array().is_some_and(|a| !a.is_empty()))
         {
             break;
         }
@@ -77,12 +79,17 @@ pub(super) fn compact_signal(
         if prior == round as u64 { continue; }
         let prev = &event.data["guard"];
         same_exact &= prev["fingerprint"] == fingerprint;
-        same_stall &= prev["stall"].as_str() == stall && prev["workspace_revision"] == workspace;
+        if tool == "exec" && stall == Some("EXEC_WITHOUT_PROGRESS") && prev.is_null() {
+            // A non-mutating exit-0 exec (`guard: null`, empty `changed`) made no workspace
+            // progress; break exact consecutive-command repetition, not the stall counter.
+        } else {
+            same_stall &= prev["stall"].as_str() == stall && prev["workspace_revision"] == workspace;
+            if same_stall { stalled.insert(prior); }
+        }
         if tool == "job" && prev["fingerprint"] == fingerprint {
             job_rounds.insert(prior);
         }
         if same_exact { exact.insert(prior); }
-        if same_stall { stalled.insert(prior); }
         if !same_exact && !same_stall { break; }
     }
     let (mut kind, mut count, mut state) = ("REPEATED_FAILURE", exact.len(), guard_state(exact.len(), pause_threshold));
@@ -313,5 +320,43 @@ mod tests {
         let stalled = json!({"status":"error","code":"EXEC_FAILED","exit_code":1,"changed":[]});
         let signal = compact_signal(&journal, 1, 2, "exec", &args, &stalled, "ws-2", 5);
         assert_eq!(signal["stall"], "EXEC_WITHOUT_PROGRESS", "{signal}");
+    }
+
+    #[test]
+    fn intervening_exit_zero_non_mutating_exec_does_not_clear_exec_without_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        let stalled_res = json!({"status":"error","code":"EXEC_FAILED","exit_code":1,"changed":[]});
+
+        // Pause threshold = 3 -> exec stall threshold = 6 failed rounds (`observe` 1..=4, `warn` at 5, `pause` at 6).
+        for (idx, (fail_round, probe_round, expected_state, expected_count)) in [
+            (1, 2, "observe", 1usize),
+            (3, 4, "observe", 1usize),
+            (5, 6, "observe", 1usize),
+            (7, 8, "observe", 1usize),
+            (9, 10, "warn", 5usize),
+            (11, 12, "pause", 6usize),
+        ].into_iter().enumerate() {
+            let cmd = json!({"command": format!("cargo test --test case_{idx}")});
+            let sig = compact_signal(&journal, 1, fail_round, "exec", &cmd, &stalled_res, "ws-1", 3);
+            assert_eq!(sig["state"], expected_state, "round {fail_round}: {sig}");
+            assert_eq!(sig["count"], expected_count, "round {fail_round}: {sig}");
+            if expected_state != "observe" {
+                assert_eq!(sig["kind"], "EXEC_WITHOUT_PROGRESS", "{sig}");
+            }
+            journal.append(1, "exec_receipt", json!({"status":"error","operation":format!("1.{fail_round}.1"),"exit_code":1,"changed":[]})).unwrap();
+            journal.append(1, "tool_result", json!({"name":"exec","round":fail_round,"status":"error","code":"EXEC_FAILED","guard":sig})).unwrap();
+
+            // Intervening read-only exit-0 exec (`guard: null`, `changed: []`) must NOT reset stall!
+            journal.append(1, "exec_receipt", json!({"status":"ok","operation":format!("1.{probe_round}.1"),"exit_code":0,"changed":[]})).unwrap();
+            journal.append(1, "tool_result", json!({"name":"exec","round":probe_round,"status":"ok","guard":Value::Null})).unwrap();
+        }
+
+        // An exit-0 exec that DOES change workspace files resets the stall chain immediately.
+        journal.append(1, "exec_receipt", json!({"status":"ok","operation":"1.13.1","exit_code":0,"changed":["src/lib.rs"]})).unwrap();
+        journal.append(1, "tool_result", json!({"name":"exec","round":13,"status":"ok","guard":Value::Null})).unwrap();
+        let after_mut = compact_signal(&journal, 1, 14, "exec", &json!({"command":"cargo test"}), &stalled_res, "ws-2", 3);
+        assert_eq!(after_mut["state"], "observe", "{after_mut}");
+        assert_eq!(after_mut["count"], 1, "{after_mut}");
     }
 }

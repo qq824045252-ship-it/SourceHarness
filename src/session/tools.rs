@@ -1113,25 +1113,38 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
     } else {
         let mut exec_cmds: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
         for e in &journal.events {
-            if e.kind == "exec_intent" {
-                if let Some(op) = e.data["operation"].as_str() {
-                    let raw = e.data["command"].as_str().map(str::to_owned).or_else(|| {
-                        e.data["argv"].as_array().map(|arr| {
-                            arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
+            let Some(op) = e.data["operation"].as_str() else { continue };
+            let raw = if e.kind == "exec_intent" {
+                e.data["command"].as_str().map(str::to_owned).or_else(|| {
+                    e.data["argv"].as_array().map(|arr| {
+                        arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
+                    })
+                })
+            } else if e.kind == "tool_attempt" && e.data["name"] == "exec" && !exec_cmds.contains_key(op) {
+                e.data["arguments"]
+                    .as_str()
+                    .and_then(|h| journal.get(h).ok())
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|args| {
+                        args["command"].as_str().map(str::to_owned).or_else(|| {
+                            args["argv"].as_array().map(|arr| {
+                                arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
+                            })
                         })
-                    });
-                    if let Some(raw) = raw {
-                        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-                        if !collapsed.is_empty() {
-                            let (head, clipped) = truncate_utf8_bytes(&collapsed, 100);
-                            let preview = if clipped {
-                                format!("{}...", truncate_utf8_bytes(head, 97).0)
-                            } else {
-                                head.to_owned()
-                            };
-                            exec_cmds.insert(op, preview);
-                        }
-                    }
+                    })
+            } else {
+                None
+            };
+            if let Some(raw) = raw {
+                let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !collapsed.is_empty() {
+                    let (head, clipped) = truncate_utf8_bytes(&collapsed, 100);
+                    let preview = if clipped {
+                        format!("{}...", truncate_utf8_bytes(head, 97).0)
+                    } else {
+                        head.to_owned()
+                    };
+                    exec_cmds.insert(op, preview);
                 }
             }
         }
@@ -1182,11 +1195,93 @@ pub(super) fn read_history(ctx: &WorkspaceContext, journal: &mut Journal, run: u
         }
     }
     let mut text = entries.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
-    text.push_str(if text.is_empty() { "No archived workspace timeline entries recorded in this session.\n" }
-        else if filter_path.is_some() { "\nUse read(result_ref=\"...\") to inspect a historical snapshot; cite result_ref (e.g. r5) or event number when reporting a snapshot source.\n" }
-        else { "\nUse read(result_ref=\"...\") for snapshots/outputs (cite result_ref or event number as source), or rollback(to_event=..., paths=[...], dry_run=true).\n" });
+    if text.is_empty() {
+        if let Some(target) = &filter_path {
+            text.push_str(&missing_history_path_message(journal, target));
+        } else {
+            text.push_str("No archived workspace timeline entries recorded in this session.\n");
+        }
+    } else if filter_path.is_some() {
+        text.push_str("\nUse read(result_ref=\"...\") to inspect a historical snapshot; cite result_ref (e.g. r5) or event number when reporting a snapshot source.\n");
+    } else {
+        text.push_str("\nUse read(result_ref=\"...\") for snapshots/outputs (cite result_ref or event number as source), or rollback(to_event=..., paths=[...], dry_run=true).\n");
+    }
     let artifact = journal.artifact(run, json!({"kind": "history_index", "path": filter_path}), text.as_bytes())?;
     read_page(text.as_bytes(), &artifact, &args, journal)
+}
+
+fn missing_history_path_message(journal: &Journal, target: &str) -> String {
+    let mut touched = std::collections::BTreeSet::<String>::new();
+    let mut snapshot_paths = std::collections::BTreeSet::<String>::new();
+    for e in &journal.events {
+        match e.kind.as_str() {
+            "artifact" if e.data["source"]["kind"] == "workspace" => {
+                if let Some(p) = e.data["source"]["path"].as_str().filter(|p| !p.is_empty()) {
+                    touched.insert(p.to_owned());
+                }
+            }
+            "edit_receipt" if e.data["status"] == "ok" => {
+                if let Some(p) = e.data["source"]["path"].as_str().filter(|p| !p.is_empty()) {
+                    touched.insert(p.to_owned());
+                }
+            }
+            "changeset_receipt" if e.data["status"] == "ok" => {
+                for p in e.data["files"].as_array().into_iter().flatten().filter_map(|f| f["source"]["path"].as_str()) {
+                    if !p.is_empty() {
+                        touched.insert(p.to_owned());
+                    }
+                }
+            }
+            "exec_receipt" => {
+                for p in e.data["changed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if !p.is_empty() {
+                        touched.insert(p.to_owned());
+                    }
+                }
+            }
+            "user" => {
+                if let Some(m_hash) = e.data["workspace_revision_at_start"].as_str().filter(|h| !h.is_empty()) {
+                    if let Ok(m) = journal.get(m_hash).and_then(|b| {
+                        serde_json::from_slice::<BTreeMap<String, String>>(&b).map_err(|err| err.to_string())
+                    }) {
+                        snapshot_paths.extend(m.into_keys());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if touched.is_empty() && snapshot_paths.is_empty() {
+        return "No archived workspace timeline entries recorded in this session.\n".to_owned();
+    }
+    let target_base = target.rsplit('/').next().unwrap_or(target);
+    let suffix = format!("/{target}");
+    let mut matches = Vec::new();
+    for path in touched.iter().chain(snapshot_paths.iter()) {
+        if matches.iter().any(|m: &String| m == path) {
+            continue;
+        }
+        let base = path.rsplit('/').next().unwrap_or(path);
+        if path.ends_with(&suffix) || (!target_base.is_empty() && base.eq_ignore_ascii_case(target_base)) {
+            matches.push(path.clone());
+            if matches.len() >= 10 {
+                break;
+            }
+        }
+    }
+    let mut msg = format!("No archived workspace timeline entries for {target:?}.");
+    if !matches.is_empty() {
+        msg.push_str(&format!(" Matching recorded paths: {}.", matches.join(", ")));
+    } else {
+        let pool = if !touched.is_empty() { &touched } else { &snapshot_paths };
+        let shown: Vec<&str> = pool.iter().map(String::as_str).take(12).collect();
+        if !shown.is_empty() {
+            let more = if pool.len() > shown.len() { ", ..." } else { "" };
+            msg.push_str(&format!(" Recorded paths in this session: {}{more}.", shown.join(", ")));
+        }
+    }
+    msg.push_str(" Pass the full workspace-relative path, or omit path (`read(history=true)`) to list the full session timeline.\n");
+    msg
 }
 
 pub(super) fn inspect_artifact_content(artifact: &Artifact, load: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<String, String> {

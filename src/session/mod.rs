@@ -753,42 +753,87 @@ impl Session {
         let epoch_base = cp.last_handoff_round;
         let mut cur_round = epoch_base;
         let mut last_progress = epoch_base;
-        let mut last_nudge = epoch_base;
+        let mut last_nudge = Option::<usize>::None;
+        let mut calls_since_progress = 0usize;
+        let mut calls_since_nudge = 0usize;
         for event in self.journal.events.iter().filter(|e| e.run == run && e.seq > cp.epoch_start_event) {
             match event.kind.as_str() {
                 "model_response" => {
                     if let Some(r) = event.data["round"].as_u64() { cur_round = r as usize; }
                 }
+                "tool_attempt" => {
+                    calls_since_progress = calls_since_progress.saturating_add(1);
+                    if last_nudge.is_some() {
+                        calls_since_nudge = calls_since_nudge.saturating_add(1);
+                    }
+                }
                 "progress_nudge" => {
-                    if let Some(r) = event.data["round"].as_u64() { last_nudge = last_nudge.max(r as usize); }
+                    if let Some(r) = event.data["round"].as_u64() {
+                        if last_nudge.is_none_or(|prev| (r as usize) >= prev) {
+                            last_nudge = Some(r as usize);
+                            calls_since_nudge = 0;
+                        }
+                    }
                 }
                 "edit_receipt" | "changeset_receipt" if event.data["status"] == "ok" => {
                     last_progress = last_progress.max(cur_round);
+                    calls_since_progress = 0;
+                    last_nudge = None;
+                    calls_since_nudge = 0;
                 }
                 "rollback_receipt" if event.data["status"] == "ok" && event.data["dry_run"] != true => {
                     last_progress = last_progress.max(cur_round);
+                    calls_since_progress = 0;
+                    last_nudge = None;
+                    calls_since_nudge = 0;
                 }
                 "validation_receipt" if event.data["passed"] == true => {
                     last_progress = last_progress.max(cur_round);
+                    calls_since_progress = 0;
+                    last_nudge = None;
+                    calls_since_nudge = 0;
                 }
                 "exec_receipt" if event.data["changed"].as_array().is_some_and(|a| !a.is_empty()) => {
                     last_progress = last_progress.max(cur_round);
+                    calls_since_progress = 0;
+                    last_nudge = None;
+                    calls_since_nudge = 0;
                 }
                 _ => {}
             }
         }
         let no_progress = cp.round.saturating_sub(last_progress);
-        if no_progress < threshold || cp.round < last_nudge.saturating_add(threshold) { return Ok(()); }
-        let text = if no_progress >= threshold.saturating_mul(2) {
+        let first_call_budget = threshold.saturating_mul(3) / 2;
+        let repeat_rounds = (threshold / 2).max(4);
+        let repeat_calls = threshold.max(6);
+        let due = match last_nudge {
+            None => no_progress >= threshold || calls_since_progress >= first_call_budget,
+            Some(prev) => {
+                cp.round > prev
+                    && (cp.round >= prev.saturating_add(repeat_rounds) || calls_since_nudge >= repeat_calls)
+            }
+        };
+        if !due { return Ok(()); }
+        let span = if calls_since_progress > no_progress {
+            format!("{no_progress} rounds ({calls_since_progress} tool calls)")
+        } else {
+            format!("{no_progress} rounds")
+        };
+        let text = if last_nudge.is_some() {
             format!(
-                "Progress check: {no_progress} rounds have passed without a workspace change. STOP calling exploratory or read-only tools immediately. Do not make another read, search, or probe call—summarize your confirmed findings, hypotheses, and the exact blocker right now, and ask the user how to proceed."
+                "Progress check: {span} have passed without a workspace change. STOP calling exploratory or read-only tools immediately. Do not make another read, search, or probe call—summarize your confirmed findings, hypotheses, and the exact blocker right now, and ask the user how to proceed."
             )
         } else {
             format!(
-                "Progress check: {no_progress} rounds have passed without a workspace change. You already have the evidence gathered above. If the task is an assessment, code review, or inspection, write the final answer now. Otherwise name the exact blocker and the next concrete action instead of gathering more of the same evidence."
+                "Progress check: {span} have passed without a workspace change. You already have the evidence gathered above. If the task is an assessment, code review, or inspection, write the final answer now. Otherwise name the exact blocker and the next concrete action instead of gathering more of the same evidence."
             )
         };
-        self.journal.append(run, "progress_nudge", json!({"round":cp.round,"no_progress_rounds":no_progress,"text":text}))?;
+        self.journal.append(run, "progress_nudge", json!({
+            "round": cp.round,
+            "no_progress_rounds": no_progress,
+            "no_progress_calls": calls_since_progress,
+            "text": text,
+        }))?;
         cp.input.push(json!({"role":"user","content":text}));
         Ok(())
     }

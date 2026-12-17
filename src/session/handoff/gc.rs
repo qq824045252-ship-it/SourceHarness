@@ -11,8 +11,47 @@ const ROT_GC_MIN_INPUT_PCT: usize = 35;
 const ROT_GC_MIN_TOOL_BYTES: u64 = 1024;
 /// Single-rollback byte delta that can trigger ContextRotGc directly.
 const ROT_GC_ROLLBACK_BYTES: u64 = 4096;
-/// Hard byte ceiling (1.5 MiB) for `cp.input` to guard against multimodal/large payloads even when vision token counts stay low.
+/// Hard byte ceiling (1.5 MiB) for non-image `cp.input` items so oversized text/JSON transcripts
+/// cannot bypass token-based handoff, without intercepting freshly read inline images (which are
+/// separately bounded by `MAX_ACTIVE_INLINE_IMAGES` and `MAX_IMAGE_BYTES`).
 const HARD_INPUT_BYTES: usize = 1_572_864;
+/// Conservative token estimate per inline `input_image` block when `last_input_tokens` is absent.
+const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_200;
+
+/// Computes `(non_image_json_bytes, inline_image_count)` across `cp.input`, excluding `input_image`
+/// `image_url` base64 payloads so a newly read screenshot (up to 4 MiB raw / 8 MiB batch) is never
+/// wiped by `maybe_handoff` before the model sees it.
+fn non_image_input_footprint(input: &[serde_json::Value]) -> (usize, usize) {
+    if input.is_empty() {
+        return (2, 0);
+    }
+    let mut bytes = 2usize; // `[` and `]`
+    let mut images = 0usize;
+    for (idx, item) in input.iter().enumerate() {
+        if idx > 0 {
+            bytes = bytes.saturating_add(1);
+        }
+        if crate::transport::is_image_tool_output(item) {
+            let mut item_bytes = 40usize;
+            if let Some(cid) = item.get("call_id") {
+                item_bytes = item_bytes.saturating_add(crate::budget::json_byte_len(cid));
+            }
+            if let Some(parts) = item.get("output").and_then(serde_json::Value::as_array) {
+                for part in parts {
+                    if part.get("type").and_then(serde_json::Value::as_str) == Some("input_image") {
+                        images = images.saturating_add(1);
+                    } else {
+                        item_bytes = item_bytes.saturating_add(crate::budget::json_byte_len(part));
+                    }
+                }
+            }
+            bytes = bytes.saturating_add(item_bytes);
+        } else {
+            bytes = bytes.saturating_add(crate::budget::json_byte_len(item));
+        }
+    }
+    (bytes, images)
+}
 
 pub(super) fn rot_pct(cp: &Checkpoint) -> u64 {
     if cp.epoch_tool_output_bytes == 0 {
@@ -39,9 +78,10 @@ pub(super) fn should_handoff(config: &GatewayConfig, cp: &Checkpoint, journal: &
     if window == 0 || (cp.round == 0 && cp.input.len() <= 1) || !cp.pending.is_empty() {
         return None;
     }
-    let tokens = effective_input_tokens(cp);
+    let (non_image_bytes, image_count) = non_image_input_footprint(&cp.input);
+    let tokens = effective_input_tokens(cp, non_image_bytes, image_count);
     let hard = (window.saturating_mul(config.handoff_hard_pct) / 100) as u64;
-    if tokens >= hard || crate::budget::json_byte_len(&cp.input) >= HARD_INPUT_BYTES {
+    if tokens >= hard || non_image_bytes >= HARD_INPUT_BYTES {
         return Some(HandoffTrigger::HardBudget);
     }
     let cooldown_met = cp.round.saturating_sub(cp.last_handoff_round) >= MIN_ROUNDS_BETWEEN_HANDOFFS;
@@ -65,11 +105,12 @@ pub(super) fn should_handoff(config: &GatewayConfig, cp: &Checkpoint, journal: &
     None
 }
 
-fn effective_input_tokens(cp: &Checkpoint) -> u64 {
+fn effective_input_tokens(cp: &Checkpoint, non_image_bytes: usize, image_count: usize) -> u64 {
     if cp.last_input_tokens > 0 {
         return cp.last_input_tokens;
     }
-    (crate::budget::json_byte_len(&cp.input) as u64) / 3
+    ((non_image_bytes as u64) / 3)
+        .saturating_add((image_count as u64).saturating_mul(ESTIMATED_TOKENS_PER_IMAGE))
 }
 
 fn is_verification_exec(journal: &Journal, run: usize, operation: &str) -> bool {

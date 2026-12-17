@@ -290,3 +290,46 @@ fn cross_run_hard_handoff_triggers_before_new_run_first_request() {
     drop(requests);
     finish(base, session);
 }
+
+#[test]
+fn reading_a_large_image_delivers_it_to_model_without_premature_handoff() {
+    let read_big = json!({
+        "type": "function_call",
+        "call_id": "img_1",
+        "name": "read",
+        "arguments": "{\"path\":\"big.png\"}"
+    });
+    let (url, requests, server) = gateway(vec![
+        Reply::new(500, vec![read_big]),
+        Reply::new(1_800, vec![text("saw big image")]),
+    ]);
+    let base = workspace("large-image");
+    // 2.2 MiB PNG (~2.93 MiB base64 > 1.5 MiB HARD_INPUT_BYTES, within 4 MiB MAX_IMAGE_BYTES).
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01".to_vec();
+    png.resize(2_200_000, 0xAB);
+    fs::write(base.join("ws/big.png"), &png).unwrap();
+
+    let mut session = session(&base);
+    let c = client(&url, 160_000);
+    assert_eq!(session.run(&c, Some("Check big.png.")).unwrap(), "saw big image");
+    server.join().unwrap();
+
+    assert!(
+        !events(&base).iter().any(|e| e["kind"] == "handoff"),
+        "maybe_handoff must not intercept a freshly read 2.2 MiB image"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let has_inline_img = requests[1]["input"].as_array().unwrap().iter().any(|item| {
+        item["type"] == "function_call_output"
+            && item["output"].as_array().is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    p["type"] == "input_image"
+                        && p["image_url"].as_str().is_some_and(|u| u.len() > 2_800_000)
+                })
+            })
+    });
+    assert!(has_inline_img, "second request must deliver the inline >2.8 MB base64 image to the model");
+    drop(requests);
+    finish(base, session);
+}
