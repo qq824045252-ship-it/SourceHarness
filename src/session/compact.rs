@@ -33,6 +33,9 @@ pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: macOS."
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: Linux.");
 const MAX_READ_PATHS: usize = 32;
+/// Per-file byte cap inside a batch `read(paths=[...])` so one large file cannot
+/// starve sibling files while the batch as a whole uses up to `MAX_RESPONSE_BYTES`.
+const BATCH_FILE_MAX_BYTES: usize = 50 * 1024;
 /// Total inline image bytes attached to a single tool response (e.g. a batch
 /// `read(paths=[...])`). Individual images are capped by `MAX_IMAGE_BYTES`;
 /// this caps the sum so several large images cannot blow past the transport's
@@ -309,17 +312,45 @@ pub(super) fn present_with_vision(tool: &str, result: &Value, warning: Option<&V
     let mut image_blocks: Vec<Value> = Vec::new();
     let mut inline_image_bytes: usize = 0;
     let text = if let Some(files) = result["files"].as_array().filter(|_| tool == "read") {
-        let batch_budget = budget.min(32_768);
+        let batch_budget = budget;
+        let sep_bytes = 2 * files.len().saturating_sub(1);
+        let content_budget = batch_budget.saturating_sub(sep_bytes);
+        let mut rendered: Vec<(String, Option<usize>)> = Vec::with_capacity(files.len());
+        let mut text_indices: Vec<usize> = Vec::with_capacity(files.len());
+        let mut image_text_bytes = 0usize;
+        let mut text_desired_bytes = 0usize;
+        for (i, file) in files.iter().enumerate() {
+            if file["status"] == "ok" && file["kind"] == "image" {
+                let entry = present_image_entry(file, vision_enabled, &mut image_blocks, &mut inline_image_bytes);
+                image_text_bytes = image_text_bytes.saturating_add(entry.0.len());
+                rendered.push(entry);
+            } else {
+                let entry = result_text(tool, file, BATCH_FILE_MAX_BYTES);
+                text_desired_bytes = text_desired_bytes.saturating_add(entry.0.len());
+                text_indices.push(i);
+                rendered.push(entry);
+            }
+        }
+        let mut remaining_budget = content_budget.saturating_sub(image_text_bytes);
+        if text_desired_bytes > remaining_budget && !text_indices.is_empty() {
+            text_indices.sort_by_key(|&idx| (rendered[idx].0.len(), idx));
+            for (pos, &idx) in text_indices.iter().enumerate() {
+                let left = text_indices.len() - pos;
+                let fair_share = remaining_budget / left;
+                if rendered[idx].0.len() <= fair_share {
+                    remaining_budget = remaining_budget.saturating_sub(rendered[idx].0.len());
+                } else {
+                    let alloc = fair_share.min(BATCH_FILE_MAX_BYTES);
+                    let entry = result_text(tool, &files[idx], alloc);
+                    remaining_budget = remaining_budget.saturating_sub(entry.0.len());
+                    rendered[idx] = entry;
+                }
+            }
+        }
         let mut text = String::new();
         shown_ranges.reserve(files.len());
-        for (i, file) in files.iter().enumerate() {
+        for (i, (file, (part, delivered))) in files.iter().zip(rendered).enumerate() {
             if i > 0 { text.push_str("\n\n"); }
-            let bytes = batch_budget.saturating_sub(text.len() + 2 * (files.len() - 1 - i)) / (files.len() - i);
-            let (part, delivered) = if file["status"] == "ok" && file["kind"] == "image" {
-                present_image_entry(file, vision_enabled, &mut image_blocks, &mut inline_image_bytes)
-            } else {
-                result_text(tool, file, bytes)
-            };
             let eligible = file["status"] == "ok" && file["source"]["kind"] == "workspace" && file["deduped"] != true;
             let start = file["range"]["byte_start"].as_u64().unwrap_or(0) as usize;
             shown_ranges.push(delivered.filter(|&n| n > 0).filter(|_| eligible).map(|n| (start, start + n)));
@@ -578,26 +609,36 @@ fn numbered_text(result: &Value, budget: usize) -> (String, usize) {
         }
         _ => format!("{label:?}\n"),
     };
-    let outline_block = if budget >= 2048 {
+    let footer_reserve = if budget >= 2048 { 256 } else { 96 };
+    let outline_cap = if budget >= 2048 {
+        4096.min(budget.saturating_sub(footer_reserve) / 2)
+    } else if budget >= 768 {
+        512.min(budget.saturating_sub(footer_reserve) / 2)
+    } else {
+        0
+    };
+    let outline_block = if outline_cap > 0 {
         result["outline"]
             .as_array()
             .filter(|arr| !arr.is_empty())
-            .map(|arr| {
+            .and_then(|arr| {
                 let mut block = String::from("\nOutline (remaining symbols):");
+                let mut added = 0usize;
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        if block.len() + s.len() + 1 > 4096 { break; }
+                        if block.len() + s.len() + 1 > outline_cap { break; }
                         block.push('\n');
                         block.push_str(s);
+                        added += 1;
                     }
                 }
-                block
+                (added > 0).then_some(block)
             })
             .unwrap_or_default()
     } else {
         String::new()
     };
-    let reserve = 256 + outline_block.len();
+    let reserve = footer_reserve + outline_block.len();
     if text.len() + reserve >= budget { text = format!("{}\n", result["result_ref"].as_str().unwrap_or("Output")); }
     let mut consumed = 0;
     let mut last_line = None;
@@ -621,6 +662,7 @@ fn numbered_text(result: &Value, budget: usize) -> (String, usize) {
         }
     }
     let remaining = result["coverage"]["requested_bytes"].as_u64().unwrap_or(0) > consumed as u64;
+    let truncated = remaining || result["coverage"]["complete"] == false || consumed < content.len();
     if remaining || result["coverage"]["complete"] == false {
         let next = bytes + consumed as u64;
         let total = result["total_bytes"].as_u64().unwrap_or(next);
@@ -629,7 +671,7 @@ fn numbered_text(result: &Value, budget: usize) -> (String, usize) {
             let _ = write!(text, "\nMore: read(result_ref={reference:?}, start_byte={next}).");
         }
     }
-    if !outline_block.is_empty() && text.len() + outline_block.len() <= budget {
+    if truncated && !outline_block.is_empty() && text.len() + outline_block.len() <= budget {
         text.push_str(&outline_block);
     }
     (text, consumed)
@@ -737,14 +779,17 @@ mod tests {
     #[test]
     fn batch_read_records_only_the_bytes_it_actually_shows() {
         let (dir, ctx, mut journal) = test_ctx_and_journal();
-        for file in 0..4 {
+        let mut paths = Vec::new();
+        for file in 0..16 {
             let body = (0..500)
-                .map(|line| format!("file{file} line{line:03} payload padding data\n"))
+                .map(|line| format!("file{file:02} line{line:03} payload padding data\n"))
                 .collect::<String>();
-            fs::write(dir.path().join(format!("f{file}.txt")), body).unwrap();
+            let name = format!("f{file:02}.txt");
+            fs::write(dir.path().join(&name), body).unwrap();
+            paths.push(name);
         }
         let batch = read(&ctx, &mut journal, 1, &json!({
-            "paths": ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]
+            "paths": paths
         })).unwrap();
         assert_eq!(batch["status"], "ok", "{batch}");
         let presentation = present_with_ranges("read", &batch, None);
@@ -766,7 +811,7 @@ mod tests {
         assert_eq!(header_end, last_rendered, "header must match the last rendered line");
         let files = batch["files"].as_array().unwrap();
         let observations = batch_observations(files, &presentation.shown_ranges);
-        assert_eq!(observations.len(), 4, "{observations:?}");
+        assert_eq!(observations.len(), 16, "{observations:?}");
         for (index, observation) in observations.iter().enumerate() {
             let end = observation["read_range"][1].as_u64().unwrap();
             assert!(end < 12_000, "file {index} claimed bytes it never rendered: {observation}");
@@ -778,10 +823,79 @@ mod tests {
         // The rendered share ends well before byte 12,000; a later single read
         // of [12_000, 14_000) was never in context and must return content.
         let tail = read(&ctx, &mut journal, 1, &json!({
-            "path": "f0.txt", "start_byte": 12_000, "end_byte": 14_000
+            "path": "f00.txt", "start_byte": 12_000, "end_byte": 14_000
         })).unwrap();
         assert_ne!(tail["deduped"], true, "unrendered bytes must not dedup: {tail}");
         assert!(!tail["content"].as_str().unwrap_or("").is_empty(), "{tail}");
+    }
+
+    #[test]
+    fn batch_read_allocates_small_files_first_and_keeps_outline_below_2048() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        let mut paths = Vec::new();
+        // Mix 5 small files and 10 large folded Rust files (15 files total) in interleaved order.
+        for i in 0..15 {
+            if i % 3 == 0 {
+                let name = format!("small_{i:02}.rs");
+                let body = format!("pub fn small_fn_{i}() -> usize {{ {i} }}\n// tail marker {i}\n");
+                fs::write(dir.path().join(&name), body).unwrap();
+                paths.push(name);
+            } else {
+                let name = format!("large_{i:02}.rs");
+                let mut body = format!("pub fn large_head_{i}() {{\n");
+                for line in 0..320 {
+                    body.push_str(&format!("    let _slot_{line} = {line}; // padding payload for batch read test\n"));
+                }
+                body.push_str(&format!("}}\n\npub fn large_tail_symbol_{i}() -> usize {{ {i} }}\n"));
+                fs::write(dir.path().join(&name), body).unwrap();
+                paths.push(name);
+            }
+        }
+        let batch = read(&ctx, &mut journal, 1, &json!({"paths": paths})).unwrap();
+        assert_eq!(batch["status"], "ok", "{batch}");
+        let presented = present("read", &batch, None);
+        let rendered = presented.as_str().unwrap();
+        assert!(rendered.len() <= MAX_RESPONSE_BYTES, "batch exceeded 128 KiB: {}", rendered.len());
+
+        let mut offsets = Vec::with_capacity(paths.len());
+        for name in &paths {
+            let marker = format!("{name:?} (lines ");
+            let pos = rendered
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing file header {marker} in rendered output"));
+            offsets.push(pos);
+        }
+        assert!(
+            offsets.windows(2).all(|w| w[0] < w[1]),
+            "batch output must preserve original file order: {offsets:?}"
+        );
+        for (i, &start) in offsets.iter().enumerate() {
+            let end = offsets.get(i + 1).copied().unwrap_or(rendered.len());
+            let section = &rendered[start..end];
+            if i % 3 == 0 {
+                assert!(section.contains(&format!("// tail marker {i}")), "small file {i} must render completely: {section}");
+                assert!(!section.contains("More: read("), "small file {i} must not truncate: {section}");
+            } else {
+                assert!(section.contains("Outline (remaining symbols):"), "large file {i} must keep outline: {section}");
+                assert!(section.contains(&format!("large_tail_symbol_{i}")), "large file {i} outline missing tail symbol: {section}");
+            }
+        }
+
+        // Direct sub-2048 budget check on numbered_text: outline is preserved down to 768 bytes.
+        let large_one = read(&ctx, &mut journal, 1, &json!({"path": "large_01.rs"})).unwrap();
+        for tight_budget in [768usize, 1024, 1536] {
+            let (snippet, consumed) = numbered_text(&large_one, tight_budget);
+            assert!(snippet.len() <= tight_budget, "snippet {} exceeded budget {tight_budget}", snippet.len());
+            assert!(consumed > 0, "tight budget {tight_budget} must still render content lines");
+            assert!(
+                snippet.contains("Outline (remaining symbols):"),
+                "tight budget {tight_budget} dropped outline: {snippet}"
+            );
+            assert!(
+                snippet.contains("large_tail_symbol_1"),
+                "tight budget {tight_budget} missing outline symbol: {snippet}"
+            );
+        }
     }
 
     #[test]

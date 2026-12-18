@@ -1350,29 +1350,33 @@ fn unranged_read_folds_with_cfg_test_outline_while_ranged_read_and_batch_respect
     let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "line_count": 400})).unwrap();
     assert_eq!(ranged["delivery"], "inline");
 
-    // Batch read presentation caps combined response to 32 KiB.
+    // Batch read presentation can use up to MAX_RESPONSE_BYTES (128 KiB) instead of the old 32 KiB cap.
     let batch = compact::read(&ctx, &mut journal, 1, &json!({"paths": ["lib.rs", "b.rs", "c.rs"]})).unwrap();
     let presented = compact::present("read", &batch, None).as_str().unwrap().to_owned();
-    assert!(presented.len() <= 32_768, "batch len {} exceeded 32 KiB", presented.len());
+    assert!(presented.len() <= crate::budget::MAX_RESPONSE_BYTES, "batch len {} exceeded 128 KiB", presented.len());
+    assert!(presented.len() > 32_768, "3 folded files should exceed the old 32 KiB cap: {}", presented.len());
 }
 
 #[test]
 fn batch_read_journals_delivered_ranges_end_to_end_through_the_session() {
     let root = tempfile::tempdir().unwrap();
-    for file in 0..4 {
+    let mut paths = Vec::new();
+    for file in 0..16 {
         let body = (0..500)
-            .map(|line| format!("file{file} line{line:03} payload padding data\n"))
+            .map(|line| format!("file{file:02} line{line:03} payload padding data\n"))
             .collect::<String>();
-        fs::write(root.path().join(format!("f{file}.txt")), body).unwrap();
+        let name = format!("f{file:02}.txt");
+        fs::write(root.path().join(&name), body).unwrap();
+        paths.push(name);
     }
     let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
     let call = |operation: &str, args: Value| super::Call {
         operation: operation.to_owned(), call_id: format!("call-{operation}"),
         name: "read".to_owned(), raw_args: args.to_string(),
     };
-    let batch = call("1.1.1", json!({"paths": ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]}));
+    let batch = call("1.1.1", json!({"paths": paths}));
     let (output, _) = session.execute(1, 1, &batch, &mut crate::transport::NoopRunObserver).unwrap();
-    assert!(output["output"].as_str().unwrap().contains("f0.txt"), "{output}");
+    assert!(output["output"].as_str().unwrap().contains("f00.txt"), "{output}");
 
     let observed: Vec<(String, u64)> = session.journal.events.iter()
         .find(|event| event.kind == "tool_result" && event.data["operation"] == "1.1.1")
@@ -1385,16 +1389,16 @@ fn batch_read_journals_delivered_ranges_end_to_end_through_the_session() {
             (path, end)
         })
         .collect();
-    assert_eq!(observed.len(), 4, "{observed:?}");
+    assert_eq!(observed.len(), 16, "{observed:?}");
     assert!(observed.iter().all(|(_, end)| *end < 12_000), "journal claimed undelivered bytes: {observed:?}");
 
     // The end-to-end path must not answer with a dedup pointer for bytes the
     // first batch never rendered.
-    let tail = call("1.1.2", json!({"path": "f0.txt", "start_byte": 12_000, "end_byte": 14_000}));
+    let tail = call("1.1.2", json!({"path": "f00.txt", "start_byte": 12_000, "end_byte": 14_000}));
     let (output, _) = session.execute(1, 1, &tail, &mut crate::transport::NoopRunObserver).unwrap();
     let text = output["output"].as_str().unwrap();
     assert!(!text.contains("Unchanged since"), "{text}");
-    assert!(text.contains("file0 line"), "{text}");
+    assert!(text.contains("file00 line"), "{text}");
 }
 
 #[test]

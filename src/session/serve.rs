@@ -776,7 +776,7 @@ fn run_session_loop(
             }
             LoopSignal::Handoff(note) => {
                 if let Some(session) = session_slot.as_mut() {
-                    match handoff::perform_manual(session, note.as_deref()) {
+                    match handoff::perform_manual_with_client(session, client, note.as_deref(), observer) {
                         Ok(info) => {
                             observer.emit_timeline_action(
                                 "handoff",

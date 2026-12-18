@@ -186,3 +186,88 @@ fn historical_input_image_sliding_window_and_cross_run_downgrade_match_replay() 
     assert_eq!(cp.last_input_tokens, 42_000);
     assert_eq!(session.checkpoint().unwrap().last_input_tokens, 42_000);
 }
+
+#[test]
+fn progress_nudge_does_not_hard_stop_when_reading_distinct_new_files() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    session.journal.append(1, "user", json!({"text": "Audit 40 modules.", "profile": {}})).unwrap();
+    let resp = session.journal.store_json(&json!([])).unwrap();
+    let mut cp = session.checkpoint().unwrap();
+
+    // Read 42 distinct files across 42 rounds:
+    // - Round 20 must NOT fire yet (relaxed to 30 rounds while exploring new files).
+    // - Round 30 fires a gentle first nudge (not STOP).
+    // - Round 40 fires a gentle convergence nudge because new distinct files are still being read (not STOP).
+    for r in 1..=42 {
+        session.journal.append(1, "model_response", json!({"request": r, "round": r, "output": resp, "raw_response": resp, "final_text": null})).unwrap();
+        session.journal.append(1, "tool_attempt", json!({"operation": format!("1.{r}.1"), "round": r, "call_id": format!("c_{r}"), "name": "read", "arguments": ""})).unwrap();
+        session.journal.append(1, "tool_result", json!({
+            "operation": format!("1.{r}.1"),
+            "round": r,
+            "name": "read",
+            "status": "ok",
+            "live_observation": true,
+            "source": {"kind": "workspace", "path": format!("src/mod_{r:02}.rs")},
+            "revision": format!("rev_{r}"),
+        })).unwrap();
+        cp.round = r;
+        session.progress_nudge(&mut cp, 1).unwrap();
+        if r == 20 {
+            assert_eq!(
+                session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(),
+                0,
+                "active multi-file exploration must not nudge at round 20"
+            );
+        }
+    }
+
+    let nudges: Vec<&str> = session
+        .journal
+        .events
+        .iter()
+        .filter(|e| e.kind == "progress_nudge")
+        .filter_map(|e| e.data["text"].as_str())
+        .collect();
+    assert_eq!(nudges.len(), 2, "expected nudges at rounds 30 and 40: {nudges:?}");
+    for nudge in &nudges {
+        assert!(!nudge.contains("STOP calling"), "distinct multi-file exploration must not emit hard STOP: {nudge}");
+    }
+    assert!(nudges[1].contains("distinct files read"), "{:?}", nudges[1]);
+}
+
+#[test]
+fn progress_nudge_still_hard_stops_on_repeated_same_file_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
+    session.journal.append(1, "user", json!({"text": "Fix bug.", "profile": {}})).unwrap();
+    let resp = session.journal.store_json(&json!([])).unwrap();
+    let mut cp = session.checkpoint().unwrap();
+
+    for r in 1..=30 {
+        session.journal.append(1, "model_response", json!({"request": r, "round": r, "output": resp, "raw_response": resp, "final_text": null})).unwrap();
+        session.journal.append(1, "tool_attempt", json!({"operation": format!("1.{r}.1"), "round": r, "call_id": format!("c_{r}"), "name": "read", "arguments": ""})).unwrap();
+        session.journal.append(1, "tool_result", json!({
+            "operation": format!("1.{r}.1"),
+            "round": r,
+            "name": "read",
+            "status": "ok",
+            "live_observation": true,
+            "source": {"kind": "workspace", "path": "src/same.rs"},
+            "revision": "rev_same",
+        })).unwrap();
+        cp.round = r;
+        session.progress_nudge(&mut cp, 1).unwrap();
+    }
+
+    let nudges: Vec<&str> = session
+        .journal
+        .events
+        .iter()
+        .filter(|e| e.kind == "progress_nudge")
+        .filter_map(|e| e.data["text"].as_str())
+        .collect();
+    assert_eq!(nudges.len(), 2, "expected soft nudge at 20 and hard STOP at 30: {nudges:?}");
+    assert!(!nudges[0].contains("STOP calling"), "{:?}", nudges[0]);
+    assert!(nudges[1].contains("STOP calling exploratory or read-only tools immediately"), "{:?}", nudges[1]);
+}

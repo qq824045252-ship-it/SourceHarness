@@ -11,10 +11,15 @@ const ROT_GC_MIN_INPUT_PCT: usize = 35;
 const ROT_GC_MIN_TOOL_BYTES: u64 = 1024;
 /// Single-rollback byte delta that can trigger ContextRotGc directly.
 const ROT_GC_ROLLBACK_BYTES: u64 = 4096;
-/// Hard byte ceiling (1.5 MiB) for non-image `cp.input` items so oversized text/JSON transcripts
-/// cannot bypass token-based handoff, without intercepting freshly read inline images (which are
+/// Base hard byte ceiling (1.5 MiB) for non-image `cp.input` items when upstream
+/// token counts are unavailable (`last_input_tokens == 0`) or as a floor for smaller
+/// context windows, without intercepting freshly read inline images (which are
 /// separately bounded by `MAX_ACTIVE_INLINE_IMAGES` and `MAX_IMAGE_BYTES`).
 const HARD_INPUT_BYTES: usize = 1_572_864;
+/// Byte-per-token safety multiplier applied to `context_window` when upstream reports
+/// `last_input_tokens > 0`, so large-window models (e.g. 500k–1M tokens) do not hit
+/// the fixed 1.5 MiB floor while well below `handoff_hard_pct`.
+const HARD_INPUT_BYTES_PER_TOKEN: usize = 5;
 /// Conservative token estimate per inline `input_image` block when `last_input_tokens` is absent.
 const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_200;
 
@@ -81,7 +86,14 @@ pub(super) fn should_handoff(config: &GatewayConfig, cp: &Checkpoint, journal: &
     let (non_image_bytes, image_count) = non_image_input_footprint(&cp.input);
     let tokens = effective_input_tokens(cp, non_image_bytes, image_count);
     let hard = (window.saturating_mul(config.handoff_hard_pct) / 100) as u64;
-    if tokens >= hard || non_image_bytes >= HARD_INPUT_BYTES {
+    let hard_input_bytes = if cp.last_input_tokens == 0 {
+        HARD_INPUT_BYTES
+    } else {
+        window
+            .saturating_mul(HARD_INPUT_BYTES_PER_TOKEN)
+            .max(HARD_INPUT_BYTES)
+    };
+    if tokens >= hard || non_image_bytes >= hard_input_bytes {
         return Some(HandoffTrigger::HardBudget);
     }
     let cooldown_met = cp.round.saturating_sub(cp.last_handoff_round) >= MIN_ROUNDS_BETWEEN_HANDOFFS;
@@ -162,4 +174,67 @@ fn green_since_last_request(journal: &Journal, run: usize) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{Options, Session};
+    use serde_json::json;
+
+    fn cfg_with_window(context_window: usize) -> GatewayConfig {
+        GatewayConfig {
+            base_url: "http://127.0.0.1:1/v1".to_owned(),
+            api_key: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            reasoning_effort: None,
+            max_turns: 5,
+            timeout_secs: 1,
+            context_window,
+            handoff_soft_pct: 65,
+            handoff_hard_pct: 82,
+            max_handoffs_per_run: 12,
+            rot_gc_pct: 40,
+            vision: true,
+        }
+    }
+
+    #[test]
+    fn large_window_with_reported_tokens_ignores_fixed_1_5mib_byte_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::open(root.path(), "work", Options::default()).unwrap();
+        let cfg = cfg_with_window(500_000);
+        let two_mib = "A".repeat(2 * 1024 * 1024);
+
+        let mut cp = Checkpoint {
+            run: 1,
+            round: 4,
+            last_input_tokens: 120_000, // 24% of 500k context window
+            input: vec![
+                json!({"role": "user", "content": "Inspect multi-file codebase"}),
+                json!({"role": "user", "content": two_mib}),
+            ],
+            ..Checkpoint::default()
+        };
+        assert_eq!(
+            should_handoff(&cfg, &cp, &session.journal),
+            None,
+            "500k window at 120k reported tokens and 2 MiB non-image bytes must not trigger HardBudget early"
+        );
+
+        // When upstream omits token usage (last_input_tokens == 0), fixed 1.5 MiB fallback still triggers.
+        cp.last_input_tokens = 0;
+        assert_eq!(
+            should_handoff(&cfg, &cp, &session.journal),
+            Some(HandoffTrigger::HardBudget)
+        );
+
+        // Even with reported tokens, crossing the scaled window byte ceiling still triggers HardBudget.
+        cp.last_input_tokens = 120_000;
+        cp.input[1]["content"] = json!("A".repeat(500_000 * HARD_INPUT_BYTES_PER_TOKEN));
+        assert_eq!(
+            should_handoff(&cfg, &cp, &session.journal),
+            Some(HandoffTrigger::HardBudget)
+        );
+    }
 }

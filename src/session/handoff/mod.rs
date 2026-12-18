@@ -68,8 +68,55 @@ pub fn handoff_session(root: &Path, name: &str, note: Option<&str>) -> Result<Ha
     perform(&mut session, note)
 }
 
-pub(super) fn perform_manual(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, String> {
-    perform(session, note)
+pub(super) fn perform_manual_with_client(
+    session: &mut Session,
+    client: &ResponsesClient,
+    note: Option<&str>,
+    observer: &mut dyn RunObserver,
+) -> Result<HandoffInfo, String> {
+    let cp = session.checkpoint()?;
+    if cp.run == 0 {
+        return Err("No active run to hand off.".to_owned());
+    }
+    // A finished run is checkpointed on purpose: the seed replaces the transcript for the next run.
+    if !cp.pending.is_empty() {
+        return Err("Cannot hand off while tool calls are pending. Resume or continue first.".to_owned());
+    }
+    // Clear any stale cancel left over from idle state before starting an explicit manual handoff.
+    session.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let (mut semantics, degraded, note_usage) = session.request_semantic_note(client, &cp, observer);
+    if session.cancel.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return Err("Handoff cancelled by user.".to_owned());
+    }
+    if let Some(user_note) = note.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_generic_tui_note = user_note == "Manual checkpoint from TUI";
+        match &mut semantics {
+            Some(sem) if !is_generic_tui_note => {
+                if sem.in_progress.is_empty() {
+                    sem.in_progress = clean_text(user_note);
+                } else if !sem.in_progress.contains(user_note) {
+                    sem.in_progress = clean_text(&format!("{user_note} — {}", sem.in_progress));
+                }
+            }
+            Some(_) => {}
+            None => {
+                semantics = Some(SemanticNote {
+                    in_progress: clean_text(user_note),
+                    ..SemanticNote::default()
+                });
+            }
+        }
+    }
+    record(
+        session,
+        &cp,
+        HandoffTrigger::Manual,
+        semantics,
+        degraded,
+        note_usage,
+        Some(client.config().rot_gc_pct),
+    )
+    .map(|(info, _)| info)
 }
 
 fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, String> {
@@ -267,6 +314,14 @@ fn clean_text(text: &str) -> String {
     truncate_utf8_bytes(text.trim(), MAX_NOTE_TEXT).0.to_owned()
 }
 
+fn fallback_semantic_note(text: &str) -> Option<SemanticNote> {
+    let summary = clean_text(text);
+    (!summary.is_empty()).then(|| SemanticNote {
+        in_progress: summary,
+        ..SemanticNote::default()
+    })
+}
+
 fn clean_items(items: Vec<String>) -> Vec<String> {
     items.into_iter().take(MAX_NOTE_ITEMS).map(|item| clean_text(&item)).filter(|item| !item.is_empty()).collect()
 }
@@ -397,7 +452,7 @@ impl Session {
                     let text = extract_final_text(&response.output_items);
                     return match parse_semantic_note(&text) {
                         Some(note) => (Some(note), false, usage),
-                        None => (None, true, usage),
+                        None => (fallback_semantic_note(&text), true, usage),
                     };
                 }
                 Err(error) => {
@@ -1337,5 +1392,139 @@ mod tests {
             None,
             "freshly read >1.5 MiB image must not be hijacked by HardBudget before the model sees it"
         );
+    }
+
+    fn spawn_mock_sse_server(responses: Vec<String>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for reply_text in responses {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut req_buf = vec![0u8; 65536];
+                let _ = stream.read(&mut req_buf);
+                let payload = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_mock",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": reply_text}]
+                        }],
+                        "usage": {"input_tokens": 120, "output_tokens": 40, "total_tokens": 160}
+                    }
+                });
+                let sse = format!("event: response.completed\ndata: {payload}\n\n");
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[test]
+    fn hard_budget_preserves_raw_summary_text_when_json_parse_fails() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Refactor multi-module pipeline.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+
+        let raw_summary = format!(
+            "Plain prose summary without JSON braces: finished stages 1-3, next fix stage 4 parser. {}",
+            "detail ".repeat(250)
+        );
+        // First response for SoftMilestone (must skip), second response for HardBudget (must preserve fallback).
+        let (base_url, server) = spawn_mock_sse_server(vec![raw_summary.clone(), raw_summary]);
+        let mut cfg = gateway_config(1000);
+        cfg.base_url = base_url;
+        cfg.timeout_secs = 5;
+        let client = ResponsesClient::new(cfg);
+
+        // SoftMilestone with non-JSON reply stays degraded and skips without forcing fallback.
+        session.journal.append(1, "validation_receipt", json!({
+            "check": "unit", "passed": true, "workspace_changed_during_check": false,
+        })).unwrap();
+        let mut soft_cp = session.checkpoint().unwrap();
+        soft_cp.round = 5;
+        soft_cp.last_input_tokens = 700; // >= 65% soft, < 82% hard
+        session.maybe_handoff(&client, &mut soft_cp, &mut NoopRunObserver).unwrap();
+        assert_eq!(handoff_count(&session), 0, "soft handoff must still skip on non-JSON summary");
+        assert!(session.journal.events.iter().any(|e| e.kind == "handoff_skipped"));
+
+        // HardBudget with non-JSON reply commits handoff and preserves truncated raw summary in `in_progress`.
+        let mut hard_cp = session.checkpoint().unwrap();
+        hard_cp.round = 6;
+        hard_cp.last_input_tokens = 900; // >= 82% hard
+        session.maybe_handoff(&client, &mut hard_cp, &mut NoopRunObserver).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(handoff_count(&session), 1);
+        let ev = session.journal.events.iter().rev().find(|e| e.kind == "handoff").unwrap();
+        assert_eq!(ev.data["trigger"], "hard_budget");
+        assert_eq!(ev.data["degraded"], true);
+        let packet = stored_packet(&session);
+        let in_progress = packet["semantics"]["in_progress"].as_str().expect("fallback must populate in_progress");
+        assert!(in_progress.starts_with("Plain prose summary without JSON braces:"), "{in_progress}");
+        assert!(in_progress.len() <= MAX_NOTE_TEXT, "fallback must respect MAX_NOTE_TEXT: {}", in_progress.len());
+        let seed = seed_text(&session);
+        assert!(seed.contains("Plain prose summary without JSON braces:"), "{seed}");
+    }
+
+    #[test]
+    fn manual_handoff_with_client_requests_structured_semantic_note() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
+        let mut session = open(root.path());
+        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
+        session.journal.append(1, "user", json!({
+            "text": "Migrate parser.", "profile": {}, "workspace_revision_at_start": base,
+        })).unwrap();
+
+        let note_json = json!({
+            "completed": ["Audited lexer"],
+            "in_progress": "",
+            "remaining": ["Update diagnostics", "Run cargo test"],
+            "decisions": ["Keep zero-copy tokens"],
+            "dead_ends": ["Regex pre-pass was too slow"],
+            "supersedes": [],
+            "next_reads": ["a.txt"]
+        })
+        .to_string();
+        let (base_url, server) = spawn_mock_sse_server(vec![note_json]);
+        let mut cfg = gateway_config(100_000);
+        cfg.base_url = base_url;
+        cfg.timeout_secs = 5;
+        let client = ResponsesClient::new(cfg);
+
+        // Stale cancel flag from idle state must not abort a fresh manual handoff.
+        session.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let info = perform_manual_with_client(
+            &mut session,
+            &client,
+            Some("Manual checkpoint from TUI"),
+            &mut NoopRunObserver,
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(info.trigger, HandoffTrigger::Manual);
+        let seed = seed_text(&session);
+        assert!(seed.contains("- [D1] Keep zero-copy tokens"), "{seed}");
+        assert!(seed.contains("- [X1] Regex pre-pass was too slow"), "{seed}");
+        assert!(seed.contains("Audited lexer"), "{seed}");
+        assert!(seed.contains("Update diagnostics"), "{seed}");
+        assert!(!seed.contains("Manual checkpoint from TUI"), "generic TUI note must not pollute structured summary: {seed}");
     }
 }

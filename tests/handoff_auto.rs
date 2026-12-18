@@ -250,11 +250,11 @@ fn bad_handoff_json_degrades_gracefully_to_kernel_facts() {
     assert_eq!(event["data"]["trigger"], "hard_budget");
     assert_eq!(event["data"]["degraded"], true);
     let packet = blob(&base, event["data"]["packet"].as_str().unwrap());
-    assert!(packet["semantics"].is_null());
+    assert_eq!(packet["semantics"]["in_progress"], "I could not produce JSON, sorry.");
     let seed = seed(&base);
     assert!(seed.contains("# Original Task"));
     assert!(seed.contains("Do the task."));
-    assert!(!seed.contains("sorry"));
+    assert!(seed.contains("I could not produce JSON, sorry."));
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
