@@ -841,3 +841,133 @@ fn timeline_snapshot_hydrates_optional_branch_meta_and_degrades_gracefully() {
     assert!(state.branch_meta.is_empty());
     assert_eq!(state.branch_name_at(0, 0).as_deref(), Some("exp-from-1"));
 }
+
+fn process_group_entries() -> Vec<ConversationEntry> {
+    vec![
+        ConversationEntry::User {
+            text: "wire up the exporter".to_owned(),
+        },
+        ConversationEntry::Thinking {
+            text: "first look around".to_owned(),
+            duration_sec: 4.0,
+            streaming: false,
+            collapsed: true,
+        },
+        ConversationEntry::ToolGroup {
+            tools: vec![ToolCardItem {
+                turn_step: "T1·S1".to_owned(),
+                tool: "exec".to_owned(),
+                target: "cargo test".to_owned(),
+                summary: "ok".to_owned(),
+                status: "pass".to_owned(),
+                duration_ms: 100,
+                result_ref: None,
+                detail_lines: None,
+                expanded: false,
+            }],
+            expanded: false,
+            selected_tool: 0,
+        },
+        ConversationEntry::Thinking {
+            text: "the failure is in the writer".to_owned(),
+            duration_sec: 9.4,
+            streaming: false,
+            collapsed: true,
+        },
+        ConversationEntry::ToolGroup {
+            tools: vec![ToolCardItem {
+                turn_step: "T1·S2".to_owned(),
+                tool: "edit".to_owned(),
+                target: "src/writer.rs".to_owned(),
+                summary: "ok".to_owned(),
+                status: "fail".to_owned(),
+                duration_ms: 300,
+                result_ref: None,
+                detail_lines: None,
+                expanded: false,
+            }],
+            expanded: false,
+            selected_tool: 0,
+        },
+        ConversationEntry::Assistant {
+            text: "Exporter wired up.".to_owned(),
+            streaming: false,
+        },
+    ]
+}
+
+#[test]
+fn process_groups_cover_contiguous_steps_and_leave_lone_ones_alone() {
+    let mut state = AppState::new();
+    state.entries = process_group_entries();
+    let groups = state.process_groups();
+    assert_eq!(groups.len(), 1, "one run of four steps: {groups:?}");
+    let group = &groups[0];
+    assert_eq!((group.start, group.end), (1, 4), "the run starts after the prompt");
+    assert_eq!(group.thought_count, 2);
+    assert_eq!(group.tool_count, 2);
+    assert!(group.has_fail, "a failed step still colours the summary");
+    assert!(!group.all_pass);
+    assert_eq!(group.total_ms, 400);
+    assert!((group.thought_sec - 13.4).abs() < 1e-9);
+    assert!((group.spent_ms() - 13_800.0).abs() < 1e-6);
+    assert_eq!(state.process_group_containing(3), Some(1));
+    assert_eq!(state.process_group_containing(0), None, "a prompt is not a step");
+
+    // A lone thought keeps its own header: folding it would only rename one row.
+    state.entries = vec![
+        ConversationEntry::User { text: "hello".to_owned() },
+        ConversationEntry::Thinking {
+            text: "one thought".to_owned(),
+            duration_sec: 1.0,
+            streaming: false,
+            collapsed: true,
+        },
+        ConversationEntry::Assistant { text: "done".to_owned(), streaming: false },
+    ];
+    assert!(state.process_groups().is_empty(), "a single step is not a group");
+    assert_eq!(state.process_group_containing(1), None);
+}
+
+#[test]
+fn tab_shortcut_folds_the_newest_process_group() {
+    let mut state = AppState::new();
+    state.entries = process_group_entries();
+    // Tab targets the block the reader is looking at, not the first one in the log.
+    assert_eq!(state.toggle_latest_process_group(), Some(1));
+    assert!(state.expanded_process_groups.contains(&1));
+    assert_eq!(state.toggle_latest_process_group(), Some(1));
+    assert!(state.expanded_process_groups.is_empty());
+    assert_eq!(state.selection, None, "reflowing drops the absolute-index selection");
+}
+
+#[test]
+fn process_group_keys_are_revalidated_against_the_current_log() {
+    let mut state = AppState::new();
+    state.entries = process_group_entries();
+    // 1 is the group start, 3 is a member, 7 does not exist.
+    state.expanded_process_groups.extend([1, 3, 7]);
+    let groups = state.process_groups();
+    state.reconcile_process_groups(&groups);
+    assert_eq!(state.expanded_process_groups, HashSet::from([1]));
+
+    // The log is rebuilt without any folded run: the key names nothing any more.
+    state.entries = vec![ConversationEntry::Assistant { text: "done".to_owned(), streaming: false }];
+    let groups = state.process_groups();
+    state.reconcile_process_groups(&groups);
+    assert!(state.expanded_process_groups.is_empty());
+}
+
+#[test]
+fn a_live_run_marks_its_newest_group_as_working() {
+    let mut state = AppState::new();
+    // Truncated before the answer, so the tool group is what the run is working on.
+    state.entries = process_group_entries();
+    state.entries.truncate(5);
+    state.activity = ActivityMode::Thinking;
+    let group = state.process_groups().pop().expect("the run still holds one group");
+    assert!(group.streaming, "a running turn keeps the newest group live");
+    state.activity = ActivityMode::Idle;
+    let group = state.process_groups().pop().unwrap();
+    assert!(!group.streaming, "an idle view keeps the total instead of the spinner");
+}

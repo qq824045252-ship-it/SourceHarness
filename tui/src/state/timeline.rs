@@ -91,7 +91,15 @@ impl AppState {
         // Selecting a step is also a location gesture: the log follows the tree to the same
         // step, so the reader can press `r` or `b` against what is now on screen.
         if let Some((entry_idx, row)) = self.timeline_node_convo_target(flat_idx) {
-            self.jump_convo_to_row(row);
+            // A node inside a folded process group would leave the reader pointing at one
+            // summary row for every step, so the group is opened first.
+            if self.expand_process_group_containing(entry_idx) {
+                // Opening it reflows the log, so the row is only known after the next render
+                // has laid it out again.
+                self.pending_convo_entry = Some(entry_idx);
+            } else {
+                self.jump_convo_to_row(row);
+            }
             self.convo_row_flash = Some(ConvoRowFlash {
                 entry_idx: Some(entry_idx),
                 fallback_visual_row: row,

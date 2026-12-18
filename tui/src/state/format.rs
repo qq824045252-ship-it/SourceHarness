@@ -3,6 +3,14 @@ use ratatui::text::Span;
 use std::collections::BTreeMap;
 
 pub fn summarize_tool_group(tools: &[ToolCardItem]) -> (String, u64, bool, bool) {
+    summarize_tool_counts(tools.iter())
+}
+
+/// The same summary over any sequence of tool cards, so a folded process group can tally the
+/// tools of several groups without cloning them.
+pub fn summarize_tool_counts<'a>(
+    tools: impl IntoIterator<Item = &'a ToolCardItem>,
+) -> (String, u64, bool, bool) {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut total_ms = 0u64;
     let mut has_fail = false;

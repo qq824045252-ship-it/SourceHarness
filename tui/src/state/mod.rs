@@ -1,6 +1,7 @@
 mod conversation;
 mod format;
 mod input;
+mod process;
 mod timeline;
 mod wire;
 #[cfg(test)]
@@ -8,6 +9,7 @@ mod tests;
 
 use crate::scrollbar::{ScrollbarDrag, ScrollbarGeometry};
 pub use format::{format_compact_tokens, slice_by_display_cols, summarize_tool_group};
+pub use process::ProcessGroup;
 
 use source_harness::session::{order_session_tree, SessionSummary, SessionTreeRow};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -297,6 +299,8 @@ impl PaneRect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
+    /// Folded run of Thinking + tool steps; the payload is the group's first entry index.
+    ProcessGroupHeader(usize),
     ThinkingHeader(usize),
     ToolGroupHeader(usize),
     ToolItem { entry_idx: usize, tool_idx: usize },
@@ -475,6 +479,12 @@ pub struct AppState {
     pub convo_entry_rows: Vec<usize>,
     /// A short-lived highlight on the conversation row a timeline jump landed on.
     pub convo_row_flash: Option<ConvoRowFlash>,
+    /// Entry the next render must scroll to once it has measured that entry's row. Expanding a
+    /// folded process group reflows the log, so the row a timeline node points at does not
+    /// exist until that reflow has run.
+    pub pending_convo_entry: Option<usize>,
+    /// Start entry indices of the process groups the reader has opened. Absent means folded.
+    pub expanded_process_groups: HashSet<usize>,
     /// Rollback event `seq`s whose discarded-attempt branch is currently expanded.
     pub expanded_discarded_rollbacks: HashSet<usize>,
     /// Child branch summaries keyed by branch session name, shown beside branch leaves.
@@ -565,6 +575,8 @@ impl AppState {
             convo_user_rows: Vec::new(),
             convo_entry_rows: Vec::new(),
             convo_row_flash: None,
+            pending_convo_entry: None,
+            expanded_process_groups: HashSet::new(),
             expanded_discarded_rollbacks: HashSet::new(),
             branch_meta: BTreeMap::new(),
             help_open: false,
@@ -618,6 +630,8 @@ impl AppState {
         self.convo_user_rows.clear();
         self.convo_entry_rows.clear();
         self.convo_row_flash = None;
+        self.pending_convo_entry = None;
+        self.expanded_process_groups.clear();
         self.expanded_discarded_rollbacks.clear();
         self.branch_meta.clear();
         self.help_open = false;
@@ -804,20 +818,6 @@ impl AppState {
         }
     }
 
-    pub fn toggle_latest_tool_group(&mut self) {
-        // Expanding or collapsing reflows the visual lines, so any absolute-index
-        // selection would point at the wrong rows afterwards.
-        self.selection = None;
-        if let Some(ConversationEntry::ToolGroup { expanded, .. }) = self
-            .entries
-            .iter_mut()
-            .rev()
-            .find(|e| matches!(e, ConversationEntry::ToolGroup { .. }))
-        {
-            *expanded = !*expanded;
-        }
-    }
-
     pub fn toggle_tool_group_at(&mut self, entry_idx: usize) {
         self.selection = None;
         if let Some(ConversationEntry::ToolGroup { expanded, .. }) = self.entries.get_mut(entry_idx)
@@ -828,12 +828,15 @@ impl AppState {
 
     pub fn toggle_latest_thinking(&mut self) {
         self.selection = None;
-        if let Some(ConversationEntry::Thinking { collapsed, .. }) = self
+        let Some(entry_idx) = self
             .entries
-            .iter_mut()
-            .rev()
-            .find(|e| matches!(e, ConversationEntry::Thinking { .. }))
-        {
+            .iter()
+            .rposition(|e| matches!(e, ConversationEntry::Thinking { .. }))
+        else {
+            return;
+        };
+        self.expand_process_group_containing(entry_idx);
+        if let Some(ConversationEntry::Thinking { collapsed, .. }) = self.entries.get_mut(entry_idx) {
             *collapsed = !*collapsed;
         }
     }
@@ -945,16 +948,17 @@ impl AppState {
     /// returning `Some(result_ref)` if an on-demand `inspect` request should be sent.
     pub fn toggle_selected_tool_detail(&mut self) -> Option<String> {
         self.selection = None;
-        let group = self
+        let entry_idx = self
             .entries
-            .iter_mut()
-            .rev()
-            .find(|e| matches!(e, ConversationEntry::ToolGroup { expanded: true, .. }))?;
+            .iter()
+            .rposition(|e| matches!(e, ConversationEntry::ToolGroup { expanded: true, .. }))?;
+        // A detail toggled inside a folded process group would change a row nobody can see.
+        self.expand_process_group_containing(entry_idx);
         let ConversationEntry::ToolGroup {
             tools,
             selected_tool,
             ..
-        } = group
+        } = self.entries.get_mut(entry_idx)?
         else {
             return None;
         };

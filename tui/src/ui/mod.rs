@@ -139,11 +139,12 @@ fn help_row(key: &str, detail: &str) -> Line<'static> {
 
 /// The cheat sheet lists the keys that never appear in the chrome, next to every `:` command.
 fn render_help_overlay(frame: &mut Frame) {
-    const GLOBAL: [(&str, &str); 5] = [
+    const GLOBAL: [(&str, &str); 6] = [
         ("Ctrl+S", "session picker"),
         ("Ctrl+T / Ctrl+B", "timeline tree"),
         ("Ctrl+↑ / Ctrl+↓", "jump between prompts"),
         ("Ctrl+Y", "copy the last answer"),
+        ("Tab", "fold/unfold the last steps"),
         ("? / F1", "this cheat sheet"),
     ];
     const TIMELINE: [(&str, &str); 4] = [
@@ -429,9 +430,9 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     // The jump hint sits early in the line so it survives truncation on a narrow terminal;
     // the bar clips rather than wraps, so trailing hints are the ones that drop off.
     let hints = if state.is_running() {
-        " Enter steer · Esc stop · Ctrl+↑↓ jump prompt · Ctrl+S sessions · Ctrl+Y copy · Tab tools · Ctrl+T timeline · Ctrl+C quit"
+        " Enter steer · Esc stop · Ctrl+↑↓ jump prompt · Ctrl+S sessions · Ctrl+Y copy · Tab steps (completion first) · Ctrl+T timeline · Ctrl+C quit"
     } else {
-        " Enter send · Esc stop · Ctrl+↑↓ jump prompt · Ctrl+S sessions · Ctrl+Y copy · Tab tools · Ctrl+T timeline · Ctrl+C quit"
+        " Enter send · Esc stop · Ctrl+↑↓ jump prompt · Ctrl+S sessions · Ctrl+Y copy · Tab steps (completion first) · Ctrl+T timeline · Ctrl+C quit"
     };
     let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_FAINT)));
 

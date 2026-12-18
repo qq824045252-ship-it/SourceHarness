@@ -3,7 +3,7 @@ use super::*;
 use crate::protocol::WireEvent;
 use crate::state::{
     BranchMeta, ConversationEntry, ConvoRowFlash, FocusPane, HitTarget, TextSelection,
-    TimelineChildNode, TimelineEpoch, TimelineNodeKind,
+    TimelineChildNode, TimelineEpoch, TimelineNodeKind, ToolCardItem,
 };
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -854,6 +854,268 @@ fn the_scroll_column_stays_a_plain_draggable_thumb() {
         state.convo_scroll_start < parked,
         "a bare-track press must still jump towards the head of the log"
     );
+}
+
+fn tool_card(tool: &str, target: &str) -> ToolCardItem {
+    ToolCardItem {
+        turn_step: "T1·S1".to_owned(),
+        tool: tool.to_owned(),
+        target: target.to_owned(),
+        summary: "ok".to_owned(),
+        status: "pass".to_owned(),
+        duration_ms: 0,
+        result_ref: None,
+        detail_lines: None,
+        expanded: false,
+    }
+}
+
+/// The alternating Thought / tool-call rows of one long reasoning stretch, twice over.
+fn process_group_state() -> AppState {
+    let mut state = AppState::new();
+    state.sidebar_open = false;
+    state.entries.extend([
+        ConversationEntry::User {
+            text: "wire up the exporter".to_owned(),
+        },
+        ConversationEntry::Thinking {
+            text: "first look around".to_owned(),
+            duration_sec: 4.0,
+            streaming: false,
+            collapsed: true,
+        },
+        ConversationEntry::ToolGroup {
+            tools: vec![tool_card("exec", "cargo test")],
+            expanded: false,
+            selected_tool: 0,
+        },
+        ConversationEntry::Thinking {
+            text: "the failure is in the writer".to_owned(),
+            duration_sec: 9.4,
+            streaming: false,
+            collapsed: true,
+        },
+        ConversationEntry::ToolGroup {
+            tools: vec![tool_card("edit", "src/writer.rs")],
+            expanded: false,
+            selected_tool: 0,
+        },
+        ConversationEntry::Assistant {
+            text: "Exporter wired up.".to_owned(),
+            streaming: false,
+        },
+    ]);
+    state
+}
+
+#[test]
+fn process_group_merges_consecutive_thinking_and_tools_by_default() {
+    let mut state = process_group_state();
+    let _ = render_at(100, 30, &mut state);
+
+    // One row stands in for the whole stretch, and it counts what it hides.
+    let prompt_row = state
+        .convo_lines
+        .iter()
+        .position(|line| line.contains("wire up the exporter"))
+        .expect("the prompt is in the log");
+    let answer_row = state
+        .convo_lines
+        .iter()
+        .position(|line| line.contains("Exporter wired up."))
+        .expect("the answer is in the log");
+    let between: Vec<&String> = state.convo_lines[prompt_row + 1..answer_row]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        between.len(),
+        1,
+        "four steps must collapse to one row, found {between:?}"
+    );
+    let summary = between[0];
+    assert!(summary.contains("2 thoughts"), "the thought count is kept: {summary}");
+    assert!(summary.contains("2 tool calls"), "the tool count is kept: {summary}");
+    assert!(summary.contains("13.4s"), "thinking + tool time is kept: {summary}");
+    assert!(
+        summary.contains("click/Tab expand"),
+        "the folded row says how to open it: {summary}"
+    );
+    assert!(!summary.contains("Thought"), "no member header survives: {summary}");
+    assert!(
+        !state.convo_lines.iter().any(|line| line.contains("first look around")),
+        "member detail stays hidden while folded"
+    );
+
+    // Every member entry resolves to that one row, so a timeline jump to any step still lands
+    // on something the reader can see.
+    let summary_row = prompt_row + 1 + state.convo_lines[prompt_row + 1..answer_row]
+        .iter()
+        .position(|line| line == summary)
+        .unwrap();
+    for (entry, row) in state.convo_entry_rows.iter().enumerate().take(5).skip(1) {
+        assert_eq!(
+            *row, summary_row,
+            "entry {entry} must map to the folded summary row"
+        );
+    }
+}
+
+/// Empty tool groups reach the render walk too; they must not stall it or print a bare arrow.
+#[test]
+fn a_group_of_empty_steps_still_renders_one_row() {
+    let mut state = AppState::new();
+    state.sidebar_open = false;
+    state.entries = vec![
+        ConversationEntry::User {
+            text: "start".to_owned(),
+        },
+        ConversationEntry::ToolGroup {
+            tools: Vec::new(),
+            expanded: false,
+            selected_tool: 0,
+        },
+        ConversationEntry::ToolGroup {
+            tools: Vec::new(),
+            expanded: false,
+            selected_tool: 0,
+        },
+    ];
+    let view = render_at(80, 18, &mut state);
+    assert!(
+        view.contains("2 steps"),
+        "a run with no thoughts and no tools still names its size: {view}"
+    );
+    assert_eq!(state.convo_entry_rows[1], state.convo_entry_rows[2]);
+}
+
+#[test]
+fn clicking_process_group_header_toggles_expand_and_collapse() {
+    let mut state = process_group_state();
+    let _ = render_at(100, 30, &mut state);
+    let hit = state
+        .convo_hits
+        .iter()
+        .flatten()
+        .copied()
+        .find(|hit| matches!(hit, HitTarget::ProcessGroupHeader(_)))
+        .expect("the folded row must be a click target");
+    let HitTarget::ProcessGroupHeader(start) = hit else {
+        unreachable!()
+    };
+    assert_eq!(start, 1, "the group is keyed by its first entry");
+
+    assert!(state.toggle_process_group(start), "the first click opens the group");
+    let expanded = render_at(100, 30, &mut state);
+    assert!(
+        expanded.contains("▾ 2 thoughts · 2 tool calls"),
+        "the header reports the open state: {expanded}"
+    );
+    assert!(
+        expanded.contains("click/Tab collapse"),
+        "the header still says how to fold it again"
+    );
+    assert!(
+        expanded.contains("Thought · 1 line"),
+        "each thought keeps its own header: {expanded}"
+    );
+    assert!(
+        state.convo_hits.iter().flatten().any(|hit| matches!(hit, HitTarget::ThinkingHeader(_))),
+        "each thought keeps its own click target"
+    );
+    assert!(
+        state.convo_hits.iter().flatten().any(|hit| matches!(hit, HitTarget::ToolGroupHeader(_))),
+        "each tool group keeps its own click target"
+    );
+    assert!(
+        expanded.contains("  ▸ 1 tool call"),
+        "members are indented under the header: {expanded}"
+    );
+
+    // The member still owns its own toggle: opening the thought reveals its text.
+    let thought = state
+        .convo_hits
+        .iter()
+        .flatten()
+        .copied()
+        .find(|hit| matches!(hit, HitTarget::ThinkingHeader(_)))
+        .expect("a member thought is a click target");
+    let HitTarget::ThinkingHeader(thought_idx) = thought else {
+        unreachable!()
+    };
+    state.toggle_thinking_at(thought_idx);
+    let member_view = render_at(100, 30, &mut state);
+    assert!(
+        member_view.contains("first look around"),
+        "an opened thought shows its text inside the group: {member_view}"
+    );
+
+    assert!(!state.toggle_process_group(start), "the second click folds it back");
+    let folded = render_at(100, 30, &mut state);
+    assert!(
+        !folded.contains("first look around"),
+        "the detail is hidden again once the group is folded"
+    );
+}
+
+#[test]
+fn clicking_timeline_node_auto_expands_enclosing_process_group() {
+    let mut state = process_group_state();
+    let mut node = TimelineChildNode {
+        kind: TimelineNodeKind::Edit,
+        label: "✎ writer".to_owned(),
+        seq: Some(2),
+        target_seq: None,
+        detail: "edit of src/writer.rs".to_owned(),
+        branches: Vec::new(),
+        expanded: false,
+        entry_idx: Some(3),
+    };
+    node.entry_idx = Some(3);
+    state.epochs = vec![TimelineEpoch {
+        epoch: 0,
+        icon: "◉".to_owned().leak() as &'static str,
+        turns: 1,
+        steps: 4,
+        ledger_tag: None,
+        active: true,
+        collapsed: false,
+        children: vec![
+            TimelineChildNode {
+                kind: TimelineNodeKind::RunStart,
+                label: "▶ R1".to_owned(),
+                seq: Some(1),
+                target_seq: None,
+                detail: "run start".to_owned(),
+                branches: Vec::new(),
+                expanded: false,
+                entry_idx: Some(0),
+            },
+            node,
+        ],
+    }];
+    let _ = render_at(100, 30, &mut state);
+    let folded_row = state.convo_entry_rows[3];
+
+    state.click_timeline_node(1);
+    assert!(
+        state.expanded_process_groups.contains(&1),
+        "the node sits inside the folded group, so that group has to open"
+    );
+    let after = render_at(100, 30, &mut state);
+    assert!(
+        after.contains("▾ 2 thoughts · 2 tool calls"),
+        "the group under the clicked node is open: {after}"
+    );
+    let row = state.convo_entry_rows[3];
+    assert_ne!(row, folded_row, "the opened member has its own row now");
+    assert_eq!(
+        state.convo_scroll_start,
+        row.min(state.convo_max_scroll),
+        "the log followed the node to its row"
+    );
+    assert_eq!(state.active_convo_flash_row(), Some(row));
+    assert!(state.pending_convo_entry.is_none(), "the jump is resolved once");
 }
 
 #[test]

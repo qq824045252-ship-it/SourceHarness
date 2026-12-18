@@ -1,5 +1,5 @@
 use crate::scrollbar::ScrollbarGeometry;
-use crate::state::{summarize_tool_group, ActivityMode, AppState, ConversationEntry, HitTarget, PaneRect, RunOutcome};
+use crate::state::{summarize_tool_group, ActivityMode, AppState, ConversationEntry, HitTarget, PaneRect, ProcessGroup, RunOutcome};
 use super::{BG_MAIN, BG_TOP, BG_USER, FG_USER, BORDER_SUBTLE, FG_PRIMARY, FG_MUTED, FG_DIM, FG_FAINT, CYAN, EMERALD, SKY, AMBER, ROSE, to_pane_rect};
 use super::text::{clip_chars, render_markdown_lines, line_plain_text, apply_selection_highlight, wrap_lines_exact, DIFF_ADD_BG, DIFF_DEL_BG};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -39,8 +39,47 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         ));
     }
 
-    for (entry_idx, entry) in state.entries.iter().enumerate() {
-        entry_starts.push((entry_idx, tagged.len()));
+    // Consecutive Thinking + tool steps fold into one summary row. The grouping is recomputed
+    // from the log every frame and the expansion keys are revalidated against it, because an
+    // entry index stops naming the same group as soon as the log is rebuilt.
+    let group_list = state.process_groups();
+    state.reconcile_process_groups(&group_list);
+    let mut group_indent: Vec<&'static str> = vec![""; entry_count];
+    for group in &group_list {
+        if state.is_process_group_expanded(group.start) {
+            for indent in group_indent.iter_mut().take(group.end + 1).skip(group.start) {
+                *indent = "  ";
+            }
+        }
+    }
+    let mut group_iter = group_list.iter().peekable();
+    let mut entry_idx = 0usize;
+    while entry_idx < entry_count {
+        // One pass per entry, and the increment happens here so every branch below advances:
+        // a folded run jumps the cursor past the members it hid.
+        let idx = entry_idx;
+        entry_idx += 1;
+        let entry = &state.entries[idx];
+        // The summary row of a folded run is drawn once, when the walk reaches its first
+        // member. While it stays folded it is also the row every member scrolls to.
+        if let Some(group) = group_iter.next_if(|group| group.start == idx) {
+            let expanded = state.is_process_group_expanded(group.start);
+            tagged.push((Line::raw(""), None));
+            let header_at = tagged.len();
+            tagged.push((
+                process_group_line(group, expanded, state.spinner()),
+                Some(HitTarget::ProcessGroupHeader(group.start)),
+            ));
+            if !expanded {
+                for member in group.start..=group.end {
+                    entry_starts.push((member, header_at));
+                }
+                entry_idx = group.end + 1;
+                continue;
+            }
+        }
+        let indent = group_indent[idx];
+        entry_starts.push((idx, tagged.len()));
         match entry {
             ConversationEntry::User { text } => {
                 // Own prompts get a filled band plus a gutter bar so the eye can find them while
@@ -96,7 +135,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                 };
                 tagged.push((
                     Line::from(vec![
-                        Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
+                        Span::styled(format!("{indent} {arrow} "), Style::default().fg(FG_DIM)),
                         Span::styled(label, Style::default().fg(label_color)),
                         Span::styled(" · ", Style::default().fg(FG_FAINT)),
                         Span::styled(lines_label, Style::default().fg(FG_DIM)),
@@ -105,12 +144,12 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                             Style::default().fg(FG_FAINT),
                         ),
                     ]),
-                    Some(HitTarget::ThinkingHeader(entry_idx)),
+                    Some(HitTarget::ThinkingHeader(idx)),
                 ));
                 if !collapsed {
                     for (idx, part) in text.lines().enumerate() {
                         let mut spans = vec![Span::styled(
-                            format!("   {part}"),
+                            format!("{indent}   {part}"),
                             Style::default().fg(FG_MUTED),
                         )];
                         if *streaming && idx + 1 == line_count {
@@ -144,21 +183,23 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                 } else {
                     FG_DIM
                 };
-                let hint = if *expanded { "click/Tab collapse" } else { "click/Tab expand" };
+                // Tab folds the enclosing thinking + tool block, so this row only points at
+                // the click that still toggles this step on its own.
+                let hint = if *expanded { "click collapse" } else { "click expand" };
                 tagged.push((
                     Line::from(vec![
-                        Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM)),
+                        Span::styled(format!("{indent} {arrow} "), Style::default().fg(FG_DIM)),
                         Span::styled(count_label, Style::default().fg(FG_PRIMARY)),
                         Span::styled(" · ", Style::default().fg(FG_FAINT)),
                         Span::styled(breakdown, Style::default().fg(summary_color)),
                         Span::styled(format!("   {hint}  {total_ms}ms"), Style::default().fg(FG_DIM)),
                     ]),
-                    Some(HitTarget::ToolGroupHeader(entry_idx)),
+                    Some(HitTarget::ToolGroupHeader(idx)),
                 ));
 
                 if *expanded {
-                    for (idx, t) in tools.iter().enumerate() {
-                        let is_sel = idx == *selected_tool;
+                    for (tool_pos, t) in tools.iter().enumerate() {
+                        let is_sel = tool_pos == *selected_tool;
                         let glyph = if t.status == "pass" {
                             "✓"
                         } else if t.status == "fail" {
@@ -182,7 +223,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                         };
                         let row_bg = if is_sel { BG_TOP } else { BG_MAIN };
                         let mut spans = vec![
-                            Span::styled("   │ ", Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
+                            Span::styled(format!("{indent}   │ "), Style::default().fg(BORDER_SUBTLE).bg(row_bg)),
                             Span::styled(format!("{glyph} "), Style::default().fg(glyph_color).bg(row_bg)),
                             Span::styled(format!("{:<7} ", t.turn_step), Style::default().fg(FG_DIM).bg(row_bg)),
                             Span::styled(format!("{:<6} ", t.tool), Style::default().fg(tool_color).bg(row_bg)),
@@ -197,8 +238,8 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                             spans.push(Span::styled(" [click/Ctrl+O]", Style::default().fg(FG_FAINT).bg(row_bg)));
                         }
                         let item_hit = Some(HitTarget::ToolItem {
-                            entry_idx,
-                            tool_idx: idx,
+                            entry_idx: idx,
+                            tool_idx: tool_pos,
                         });
                         tagged.push((Line::from(spans), item_hit));
 
@@ -220,7 +261,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                                     };
                                     tagged.push((
                                         Line::from(vec![
-                                            Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
+                                            Span::styled(format!("{indent}   │   │ "), Style::default().fg(BORDER_SUBTLE)),
                                             Span::styled(dl.clone(), dl_style),
                                         ]),
                                         None,
@@ -229,7 +270,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                             } else if t.result_ref.is_some() {
                                 tagged.push((
                                     Line::from(vec![
-                                        Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
+                                        Span::styled(format!("{indent}   │   │ "), Style::default().fg(BORDER_SUBTLE)),
                                         Span::styled("Loading inspect preview...", Style::default().fg(FG_DIM)),
                                     ]),
                                     None,
@@ -237,7 +278,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                             } else {
                                 tagged.push((
                                     Line::from(vec![
-                                        Span::styled("   │   │ ", Style::default().fg(BORDER_SUBTLE)),
+                                        Span::styled(format!("{indent}   │   │ "), Style::default().fg(BORDER_SUBTLE)),
                                         Span::styled(
                                             format!("{} {} ({})", t.tool, t.target, t.summary),
                                             Style::default().fg(FG_DIM),
@@ -308,7 +349,18 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         }
     }
     let total_lines = visual_tagged.len();
+    // A jump to a specific entry can only be resolved here: the row it names exists only now
+    // that this frame has laid the log out, and an open process group changes it.
+    let jump_to = state
+        .pending_convo_entry
+        .take()
+        .and_then(|entry_idx| entry_rows.get(entry_idx).copied());
     let max_scroll = total_lines.saturating_sub(visible_height);
+    if let Some(row) = jump_to {
+        state.convo_scroll_start = row.min(max_scroll);
+        state.scroll_from_bottom =
+            max_scroll.saturating_sub(state.convo_scroll_start).min(u16::MAX as usize) as u16;
+    }
     let offset_from_bottom = (state.scroll_from_bottom as usize).min(max_scroll);
     let start = max_scroll.saturating_sub(offset_from_bottom);
     let end = (start + visible_height).min(total_lines);
@@ -441,6 +493,95 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     ]))
     .style(Style::default().bg(BG_MAIN));
     frame.render_widget(act_line, chunks[1]);
+}
+
+/// One row standing in for a folded run of Thinking and tool steps.
+///
+/// Two folded layouts share this row: closed it is the whole group, open it is the header the
+/// members hang under. The counts, the worst outcome and the elapsed time are what a reader
+/// needs before deciding whether the detail is worth opening.
+fn process_group_line(group: &ProcessGroup, expanded: bool, spinner: &str) -> Line<'static> {
+    let arrow = if expanded { "▾" } else { "▸" };
+    let hint = if expanded {
+        "click/Tab collapse"
+    } else {
+        "click/Tab expand"
+    };
+    let mut spans = vec![Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM))];
+    let mut wrote = false;
+    if group.streaming {
+        spans.push(Span::styled(
+            format!("{spinner} Working"),
+            Style::default().fg(AMBER),
+        ));
+        wrote = true;
+    }
+    if group.thought_count > 0 {
+        if wrote {
+            spans.push(Span::styled(" · ", Style::default().fg(FG_FAINT)));
+        }
+        spans.push(Span::styled(
+            count_label(group.thought_count, "thought", "thoughts"),
+            Style::default().fg(FG_PRIMARY),
+        ));
+        wrote = true;
+    }
+    if group.tool_count > 0 {
+        if wrote {
+            spans.push(Span::styled(" · ", Style::default().fg(FG_FAINT)));
+        }
+        spans.push(Span::styled(
+            count_label(group.tool_count, "tool call", "tool calls"),
+            Style::default().fg(FG_PRIMARY),
+        ));
+        let breakdown_color = if group.has_fail {
+            ROSE
+        } else if group.all_pass {
+            EMERALD
+        } else {
+            FG_DIM
+        };
+        spans.push(Span::styled(
+            format!(" ({})", group.breakdown),
+            Style::default().fg(breakdown_color),
+        ));
+        wrote = true;
+    }
+    if !wrote {
+        // Two empty tool groups are still two steps; never draw an anonymous arrow.
+        spans.push(Span::styled(
+            count_label(group.member_count(), "step", "steps"),
+            Style::default().fg(FG_MUTED),
+        ));
+    }
+    if !group.streaming {
+        spans.push(Span::styled(
+            format!("   {}", format_spent(group.spent_ms())),
+            Style::default().fg(FG_DIM),
+        ));
+    }
+    spans.push(Span::styled(
+        format!("   {hint}"),
+        Style::default().fg(FG_FAINT),
+    ));
+    Line::from(spans)
+}
+
+fn count_label(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+/// Seconds once a run passes a second, milliseconds while it is still quick.
+fn format_spent(ms: f64) -> String {
+    if ms < 1000.0 {
+        format!("{}ms", ms.round() as u64)
+    } else {
+        format!("{:.1}s", ms / 1000.0)
+    }
 }
 
 /// Widens every own-prompt row to a full-pane band by writing the background straight into the

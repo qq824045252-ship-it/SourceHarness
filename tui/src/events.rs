@@ -144,7 +144,10 @@ pub(crate) fn handle_key(
         return KeyOutcome::Continue;
     }
     if key.code == KeyCode::Tab && !ctrl && !alt {
-        state.toggle_latest_tool_group();
+        // A `:` or `@` completion popup owns Tab while it is open (it was handled above), and
+        // Ctrl+T owns the timeline focus; this reaches the last folded thinking+tools block in
+        // every other case, whether the prompt line holds text or not.
+        state.toggle_latest_process_group();
         return KeyOutcome::Continue;
     }
 
@@ -548,6 +551,9 @@ pub(crate) fn handle_mouse(
                 // Hit maps cover the viewport only, so the document row has to be mapped back.
                 let rel_row = sel.anchor.1.saturating_sub(state.convo_scroll_start);
                 match state.convo_hits.get(rel_row).copied().flatten() {
+                    Some(HitTarget::ProcessGroupHeader(start_idx)) => {
+                        state.toggle_process_group(start_idx);
+                    }
                     Some(HitTarget::ThinkingHeader(entry_idx)) => {
                         state.toggle_thinking_at(entry_idx);
                     }
