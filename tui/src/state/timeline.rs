@@ -224,7 +224,7 @@ impl AppState {
     }
 
     /// Expands a collapsed discarded group so `flat_idx` becomes visible. Epoch folding is
-    /// opened as well, because a marker jump must never select a hidden node.
+    /// opened as well, because a timeline jump must never select a hidden node.
     pub fn reveal_timeline_node(&mut self, flat_idx: usize) {
         let total = self.flat_timeline_nodes().len();
         if flat_idx >= total {

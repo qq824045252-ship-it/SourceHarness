@@ -408,10 +408,10 @@ fn run() -> Result<(), String> {
                 state.insert_str(&text);
             }
             AppEvent::Mouse(m) => {
-                let hovered = state.hovered_convo_marker;
                 handle_mouse(&mut state, &mut backend, m);
-                needs_draw =
-                    m.kind != MouseEventKind::Moved || state.hovered_convo_marker != hovered;
+                // Pointer motion alone changes nothing on screen now that the log has no
+                // hover card, so it must not force a repaint of the whole frame.
+                needs_draw = m.kind != MouseEventKind::Moved;
             }
             AppEvent::Key(key) => {
                 if key.kind != KeyEventKind::Press {

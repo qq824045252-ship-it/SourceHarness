@@ -160,30 +160,6 @@ pub struct RollbackPreview {
     pub paths: Vec<String>,
 }
 
-/// What a marker on the conversation scroll column stands for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScrollMarkerKind {
-    Prompt,
-    Pass,
-    Edit,
-    Handoff,
-    Fail,
-}
-
-impl ScrollMarkerKind {
-    /// A long log compresses several steps onto one track cell; the worst outcome has to survive
-    /// the collision, so a red failure never hides under a green pass.
-    pub fn priority(self) -> u8 {
-        match self {
-            Self::Prompt => 1,
-            Self::Pass => 2,
-            Self::Edit => 3,
-            Self::Handoff => 4,
-            Self::Fail => 5,
-        }
-    }
-}
-
 /// Every `:` command the input line understands, with the argument rule the completion uses.
 ///
 /// One table feeds both the popup and the `?` cheat sheet, so a new command cannot appear in one
@@ -241,22 +217,6 @@ impl Completion {
     }
 }
 
-/// One color-coded stop on the conversation scroll column, drawn where its entry sits.
-#[derive(Debug, Clone)]
-pub struct ScrollMarker {
-    /// Absolute visual row of the entry that owns this marker.
-    pub visual_row: usize,
-    /// Screen row on the scroll column, filled in by the renderer once the track is laid out.
-    pub track_row: u16,
-    pub kind: ScrollMarkerKind,
-    pub title: String,
-    pub summary: String,
-    /// Conversation entry this marker came from, used to reach the timeline node for the step.
-    pub entry_idx: Option<usize>,
-    /// Flat timeline-node index for that step, resolved by the renderer when one exists.
-    pub timeline_flat_idx: Option<usize>,
-}
-
 #[derive(Debug, Clone)]
 pub struct TimelineEpoch {
     pub epoch: usize,
@@ -310,17 +270,7 @@ pub enum TimelineTreeRow {
     },
 }
 
-/// Tracks a left-button press that landed on a scrollbar marker overlapping the thumb.
-/// If released without dragging to another row, it executes as a marker jump instead of a no-op grab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PendingMarkerClick {
-    pub press_row: u16,
-    pub visual_row: usize,
-    pub entry_idx: Option<usize>,
-    pub timeline_flat_idx: Option<usize>,
-}
-
-/// Short-lived row highlight after jumping from a scrollbar marker or timeline node.
+/// Short-lived row highlight after jumping to a timeline node.
 #[derive(Debug, Clone, Copy)]
 pub struct ConvoRowFlash {
     pub entry_idx: Option<usize>,
@@ -523,14 +473,8 @@ pub struct AppState {
     pub convo_user_rows: Vec<usize>,
     /// Absolute visual row of every conversation entry, so a timeline node can scroll to its step.
     pub convo_entry_rows: Vec<usize>,
-    /// Color-coded steps drawn onto the conversation scroll column.
-    pub convo_markers: Vec<ScrollMarker>,
-    /// A marker press that must be distinguished from a thumb drag on release.
-    pub pending_marker_click: Option<PendingMarkerClick>,
-    /// A short-lived highlight on the conversation row a marker or timeline jump landed on.
+    /// A short-lived highlight on the conversation row a timeline jump landed on.
     pub convo_row_flash: Option<ConvoRowFlash>,
-    /// Index into `convo_markers` under the pointer, driving the hover card.
-    pub hovered_convo_marker: Option<usize>,
     /// Rollback event `seq`s whose discarded-attempt branch is currently expanded.
     pub expanded_discarded_rollbacks: HashSet<usize>,
     /// Child branch summaries keyed by branch session name, shown beside branch leaves.
@@ -620,10 +564,7 @@ impl AppState {
             convo_max_scroll: 0,
             convo_user_rows: Vec::new(),
             convo_entry_rows: Vec::new(),
-            convo_markers: Vec::new(),
-            pending_marker_click: None,
             convo_row_flash: None,
-            hovered_convo_marker: None,
             expanded_discarded_rollbacks: HashSet::new(),
             branch_meta: BTreeMap::new(),
             help_open: false,
@@ -676,10 +617,7 @@ impl AppState {
         self.convo_max_scroll = 0;
         self.convo_user_rows.clear();
         self.convo_entry_rows.clear();
-        self.convo_markers.clear();
-        self.pending_marker_click = None;
         self.convo_row_flash = None;
-        self.hovered_convo_marker = None;
         self.expanded_discarded_rollbacks.clear();
         self.branch_meta.clear();
         self.help_open = false;

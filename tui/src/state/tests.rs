@@ -773,7 +773,7 @@ fn jumping_to_node_inside_collapsed_discarded_group_auto_expands_it() {
     state.convo_max_scroll = 100;
     state.convo_entry_rows = vec![10, 22, 30, 40];
 
-    state.jump_to_convo_marker(22, Some(1), Some(1));
+    state.click_timeline_node(1);
     assert!(state.expanded_discarded_rollbacks.contains(&3));
     assert_eq!(state.selected_timeline_idx, 1);
     assert_eq!(state.convo_scroll_start, 22);

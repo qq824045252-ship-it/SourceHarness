@@ -1,13 +1,12 @@
 use crate::scrollbar::ScrollbarGeometry;
-use crate::state::{summarize_tool_group, ActivityMode, AppState, ConversationEntry, HitTarget, PaneRect, RunOutcome, ScrollMarker, ScrollMarkerKind};
+use crate::state::{summarize_tool_group, ActivityMode, AppState, ConversationEntry, HitTarget, PaneRect, RunOutcome};
 use super::{BG_MAIN, BG_TOP, BG_USER, FG_USER, BORDER_SUBTLE, FG_PRIMARY, FG_MUTED, FG_DIM, FG_FAINT, CYAN, EMERALD, SKY, AMBER, ROSE, to_pane_rect};
-use super::text::{clip_chars, fit_display_width, render_markdown_lines, line_plain_text, apply_selection_highlight, wrap_lines_exact, DIFF_ADD_BG, DIFF_DEL_BG};
+use super::text::{clip_chars, render_markdown_lines, line_plain_text, apply_selection_highlight, wrap_lines_exact, DIFF_ADD_BG, DIFF_DEL_BG};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use std::collections::HashMap;
 
 /// Row label and gutter of an own-prompt band.
 const USER_BAND_HEAD: &str = "▌ you";
@@ -26,8 +25,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     let mut user_marks: Vec<usize> = Vec::new();
     // `tagged` index ranges whose wrapped rows carry the prompt band background.
     let mut band_ranges: Vec<(usize, usize)> = Vec::new();
-    // Steps worth marking on the scroll column, keyed by the `tagged` line they start at.
-    let mut raw_marks: Vec<(usize, ScrollMarkerKind, String, String, usize)> = Vec::new();
     // First `tagged` line of every entry, so a timeline node can find its own row.
     let mut entry_starts: Vec<(usize, usize)> = Vec::new();
     let entry_count = state.entries.len();
@@ -52,13 +49,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                 tagged.push((Line::raw(""), None));
                 user_marks.push(tagged.len());
                 let band_from = tagged.len();
-                raw_marks.push((
-                    band_from,
-                    ScrollMarkerKind::Prompt,
-                    "You".to_owned(),
-                    clip_chars(text.lines().next().unwrap_or_default(), 32),
-                    entry_idx,
-                ));
                 tagged.push((
                     Line::from(Span::styled(
                         USER_BAND_HEAD,
@@ -141,28 +131,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                 }
                 tagged.push((Line::raw(""), None));
                 let (breakdown, total_ms, has_fail, all_pass) = summarize_tool_group(tools);
-                // Mark the group header, not the blank separator above it: that is the row the
-                // reader recognises as "this step", and the row a click should scroll to.
-                let header_at = tagged.len();
-                let edits_files = tools
-                    .iter()
-                    .any(|tool| matches!(tool.tool.as_str(), "edit" | "write"));
-                raw_marks.push((
-                    header_at,
-                    if has_fail {
-                        ScrollMarkerKind::Fail
-                    } else if edits_files {
-                        ScrollMarkerKind::Edit
-                    } else {
-                        ScrollMarkerKind::Pass
-                    },
-                    tools
-                        .last()
-                        .map(|tool| format!("{} · {} {}", tool.turn_step, tool.tool, tool.target))
-                        .unwrap_or_else(|| "Tool call".to_owned()),
-                    format!("{breakdown} · {total_ms}ms"),
-                    entry_idx,
-                ));
                 let arrow = if *expanded { "▾" } else { "▸" };
                 let count_label = if tools.len() == 1 {
                     "1 tool call".to_owned()
@@ -298,18 +266,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                 ));
             }
             ConversationEntry::System { text } => {
-                // Handoffs and rollbacks are the steps worth spotting from the right edge: they
-                // are where the run changed direction, and where `r` / `b` will act.
-                if text.contains("Handoff") || text.contains("Rolled back") {
-                    let title = if text.contains("Handoff") { "Handoff" } else { "Rollback" };
-                    raw_marks.push((
-                        tagged.len(),
-                        ScrollMarkerKind::Handoff,
-                        title.to_owned(),
-                        clip_chars(text, 40),
-                        entry_idx,
-                    ));
-                }
                 let style = if text.starts_with("✓ Done") {
                     Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)
                 } else if text.starts_with('✗') {
@@ -333,9 +289,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     let mut band_rows: Vec<bool> = Vec::with_capacity(tagged.len());
     let mut next_mark = user_marks.iter().copied().peekable();
     let mut next_entry = entry_starts.into_iter().peekable();
-    let mut next_step = raw_marks.into_iter().peekable();
     let mut entry_rows = vec![0usize; entry_count];
-    let mut markers: Vec<ScrollMarker> = Vec::new();
     for (idx, (line, hit)) in tagged.into_iter().enumerate() {
         let row = visual_tagged.len();
         if next_mark.peek() == Some(&idx) {
@@ -345,19 +299,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         while next_entry.peek().is_some_and(|&(_, at)| at == idx) {
             if let Some((entry, _)) = next_entry.next() {
                 entry_rows[entry] = row;
-            }
-        }
-        while next_step.peek().is_some_and(|mark| mark.0 == idx) {
-            if let Some((_, kind, title, summary, entry)) = next_step.next() {
-                markers.push(ScrollMarker {
-                    visual_row: row,
-                    track_row: 0,
-                    kind,
-                    title,
-                    summary,
-                    entry_idx: Some(entry),
-                    timeline_flat_idx: None,
-                });
             }
         }
         let in_band = band_ranges.iter().any(|(from, to)| idx >= *from && idx < *to);
@@ -395,7 +336,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         state.convo_hits.push(*hit);
         page.push(line.clone());
     }
-    // A marker/timeline jump leaves a brief highlight on the row it landed on, including when
+    // A timeline jump leaves a brief highlight on the row it landed on, including when
     // the viewport was already clamped at the bottom and could not scroll any further.
     let flash_page_row = state
         .active_convo_flash_row()
@@ -432,7 +373,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     // while the log overflows. The geometry is kept on the state so the mouse handler
     // hit-tests the exact thumb that was drawn.
     state.convo_scrollbar = None;
-    let mut step_markers: Vec<ScrollMarker> = Vec::new();
     if max_scroll > 0 && chunks[0].height > 1 {
         let track = PaneRect {
             x: chunks[0].x.saturating_add(chunks[0].width.saturating_sub(1)),
@@ -441,42 +381,9 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
             height: chunks[0].height,
         };
         if let Some(geometry) = ScrollbarGeometry::layout(track, total_lines, visible_height, start) {
-            // A dot and its timeline node describe one step, so resolve the node here: clicking
-            // the dot then selects the node that `r` / `b` would act on.
-            let mut entry_to_flat: HashMap<usize, usize> = HashMap::new();
-            for (flat_idx, (_, node)) in state.flat_timeline_nodes().iter().enumerate() {
-                if let Some(entry) = node.entry_idx {
-                    entry_to_flat.entry(entry).or_insert(flat_idx);
-                }
-            }
-            let denom = total_lines.saturating_sub(1).max(1);
-            let span = geometry.track.height.saturating_sub(1) as usize;
-            for mut marker in markers {
-                let offset = (marker.visual_row.min(denom) * span) / denom;
-                marker.track_row = track.y.saturating_add(offset as u16);
-                marker.timeline_flat_idx = marker
-                    .entry_idx
-                    .and_then(|entry| entry_to_flat.get(&entry).copied());
-                step_markers.push(marker);
-            }
-            super::draw_convo_overview_scrollbar(
-                frame.buffer_mut(),
-                geometry,
-                &step_markers,
-                state.hovered_convo_marker,
-            );
+            super::draw_scroll_column(frame.buffer_mut(), geometry);
             state.convo_scrollbar = Some(geometry);
         }
-    }
-    // Without a column there is nothing to hover or click, so the marks are dropped with it.
-    state.convo_markers = step_markers;
-
-    // Hover card for the step under the pointer, clamped inside the log pane.
-    if let Some(marker) = state
-        .hovered_convo_marker
-        .and_then(|idx| state.convo_markers.get(idx))
-    {
-        draw_marker_card(frame, chunks[0], marker);
     }
 
     // Mutually-exclusive inline activity line
@@ -570,52 +477,4 @@ fn fill_prompt_bands(
            gutter.set_symbol("▌").set_fg(EMERALD);
        }
    }
-}
-
-/// Draws the hover card for one scroll-column marker.
-///
-/// The card floats inside the log pane to the left of the column and never leaves it, so a marker
-/// near the top or bottom edge keeps its card fully readable instead of being clipped away.
-fn draw_marker_card(frame: &mut Frame, area: Rect, marker: &ScrollMarker) {
-    let pop_w = 40u16.min(area.width.saturating_sub(3));
-    let pop_h = 4u16;
-    if pop_w < 18 || area.height < pop_h + 1 {
-        return;
-    }
-    let pop_x = area
-        .x
-        .saturating_add(area.width.saturating_sub(pop_w + 2));
-    let max_y = area.y.saturating_add(area.height.saturating_sub(pop_h));
-    let pop_y = marker.track_row.saturating_sub(1).clamp(area.y, max_y);
-    let rect = Rect::new(pop_x, pop_y, pop_w, pop_h);
-    let inner_w = pop_w.saturating_sub(2) as usize;
-    // A wide glyph straddling the card's left edge owns both of its cells, so the border corner
-    // written over the second half would be pushed a column right and leave a ragged edge. The
-    // clear rect therefore reaches one column further left.
-    frame.render_widget(
-        Clear,
-        Rect::new(
-            rect.x.saturating_sub(1),
-            rect.y,
-            rect.width.saturating_add(1),
-            rect.height,
-        ),
-    );
-    let card = Paragraph::new(vec![
-        Line::from(Span::styled(
-            fit_display_width(&marker.title, inner_w),
-            Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            fit_display_width(&marker.summary, inner_w),
-            Style::default().fg(FG_MUTED),
-        )),
-    ])
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(BORDER_SUBTLE))
-            .style(Style::default().bg(BG_TOP)),
-    );
-    frame.render_widget(card, rect);
 }

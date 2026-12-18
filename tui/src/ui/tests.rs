@@ -2,11 +2,12 @@ use super::text::*;
 use super::*;
 use crate::protocol::WireEvent;
 use crate::state::{
-    BranchMeta, ConversationEntry, FocusPane, HitTarget, ScrollMarkerKind, TextSelection,
+    BranchMeta, ConversationEntry, ConvoRowFlash, FocusPane, HitTarget, TextSelection,
     TimelineChildNode, TimelineEpoch, TimelineNodeKind,
 };
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
+use std::time::Instant;
 
 fn sample_state() -> AppState {
     let mut state = AppState::new();
@@ -812,81 +813,46 @@ fn overflowing_state() -> AppState {
 }
 
 #[test]
-fn hovering_a_marked_step_draws_its_card_inside_the_log_pane() {
-    let mut state = overflowing_state();
-    let before = render_at(80, 24, &mut state);
-    let failures = state
-        .convo_markers
-        .iter()
-        .position(|marker| marker.kind == ScrollMarkerKind::Fail)
-        .expect("a failed validate must be marked");
-    let title = state.convo_markers[failures].title.clone();
-    let summary = state.convo_markers[failures].summary.clone();
-
-    // A collapsed group never prints its step's own title, so this text can only come from the
-    // card, and the corner can only come from a box.
-    assert!(!before.contains(&title), "the fixture must not already show the step title");
-    let corners = before.matches('┌').count();
-
-    state.hovered_convo_marker = Some(failures);
-    let hovered = render_at(80, 24, &mut state);
-    assert!(hovered.contains(&title), "card title missing from the frame");
-    assert!(hovered.contains(&summary), "card summary missing from the frame");
-    assert_eq!(
-        hovered.matches('┌').count(),
-        corners + 1,
-        "the card must draw exactly one box"
-    );
-
-    // Sliding off the dot takes the card away again.
-    state.hovered_convo_marker = None;
-    let cleared = render_at(80, 24, &mut state);
-    assert!(!cleared.contains(&title), "the card must disappear with the hover");
-    assert_eq!(cleared.matches('┌').count(), corners);
-}
-
-#[test]
-fn the_scroll_column_marks_the_steps_the_log_holds() {
+fn the_scroll_column_stays_a_plain_draggable_thumb() {
     let mut state = overflowing_state();
     let _ = render_at(80, 24, &mut state);
-
     let geometry = state
         .convo_scrollbar
         .expect("the repeated run must overflow a 24-row terminal");
-    assert!(
-        state
-            .convo_markers
-            .iter()
-            .any(|marker| marker.kind == ScrollMarkerKind::Fail),
-        "a failed validate must be marked: {:?}",
-        state
-            .convo_markers
-            .iter()
-            .map(|marker| marker.kind)
-            .collect::<Vec<_>>()
-    );
-    for marker in &state.convo_markers {
-        assert!(
-            marker.track_row >= geometry.track.y
-                && marker.track_row < geometry.track.y + geometry.track.height,
-            "marker escaped the track: {marker:?}"
-        );
-    }
-
-    // The dot has to be painted on the cell the hit test will read back.
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|frame| draw(frame, &mut state)).unwrap();
     let buffer = terminal.backend().buffer();
-    let marked_rows: Vec<u16> = state
-        .convo_markers
-        .iter()
-        .map(|marker| marker.track_row)
-        .collect();
+    let track = geometry.track;
+
+    // Only the thumb and its bare track may reach the column: no overview dot, and therefore
+    // nothing for a hover card to describe.
+    let mut painted = String::new();
+    for row in track.y..track.y.saturating_add(track.height) {
+        let symbol = buffer[(track.x, row)].symbol().to_owned();
+        assert!(
+            symbol == "█" || symbol == "│",
+            "row {row} painted {symbol:?} instead of the plain thumb or track"
+        );
+        painted.push_str(&symbol);
+    }
+    assert!(!painted.contains('▪'), "no step dot is painted: {painted:?}");
+    assert!(!painted.contains('●'), "no hovered step dot is painted: {painted:?}");
+    let frame_text = render_at(80, 24, &mut state);
     assert!(
-        marked_rows
-            .iter()
-            .any(|&row| buffer[(geometry.track.x, row)].symbol() == "▪"),
-        "no dot painted on the column"
+        !frame_text.contains('┌'),
+        "no hover card is drawn over the log any more"
+    );
+
+    // The plain thumb still supports both gestures: grab-and-drag, and click-to-locate.
+    let thumb_row = geometry.thumb_y;
+    assert!(state.begin_convo_scrollbar_drag(track.x, thumb_row));
+    assert!(state.end_convo_scrollbar_drag());
+    let parked = state.convo_scroll_start;
+    assert!(state.begin_convo_scrollbar_drag(track.x, track.y));
+    assert!(state.end_convo_scrollbar_drag());
+    assert!(
+        state.convo_scroll_start < parked,
+        "a bare-track press must still jump towards the head of the log"
     );
 }
 
@@ -969,7 +935,12 @@ fn flashed_conversation_row_gets_a_visible_highlight() {
         streaming: false,
     });
     let _ = render_at(80, 18, &mut state);
-    state.jump_to_convo_marker(0, Some(1), None);
+    state.jump_convo_to_row(0);
+    state.convo_row_flash = Some(ConvoRowFlash {
+        entry_idx: Some(1),
+        fallback_visual_row: 0,
+        started_at: Instant::now(),
+    });
     let buffer = render_buffer(80, 18, &mut state);
     let flash_row = state
         .active_convo_flash_row()
