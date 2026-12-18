@@ -2,8 +2,8 @@ use super::format::{
     compact_cwd, estimate_tokens, extract_tool_target, short_tool_name, summarize_tool_call,
 };
 use super::{
-    ActivityMode, AppState, ConversationEntry, RollbackPreview, RunOutcome, TimelineChildNode,
-    TimelineEpoch, TimelineNodeKind, ToolCardItem,
+    ActivityMode, AppState, BranchMeta, ConversationEntry, RollbackPreview, RunOutcome,
+    TimelineChildNode, TimelineEpoch, TimelineNodeKind, ToolCardItem,
 };
 use crate::protocol::WireEvent;
 use std::time::Instant;
@@ -495,6 +495,14 @@ impl AppState {
                         "branch" => {
                             let bname = detail["session"].as_str().unwrap_or("branch");
                             let fork_seq = detail["fork_event"].as_u64().map(|n| n as usize);
+                            self.branch_meta.insert(
+                                bname.to_owned(),
+                                BranchMeta {
+                                    name: bname.to_owned(),
+                                    steps: 0,
+                                    lesson: detail["lesson"].as_str().map(str::to_owned),
+                                },
+                            );
                             if let Some(seq) = fork_seq {
                                 for ep in &mut self.epochs {
                                     for node in &mut ep.children {

@@ -81,6 +81,17 @@ pub struct SessionSummary {
     pub children: Vec<String>,
 }
 
+/// Read-only summary of a child branch for the timeline tree.
+///
+/// `steps` comes from the child's cached journal summary (`meta.json`) and is the closest count
+/// available without opening the child's SQLite journal or taking any lock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchSummary {
+    pub name: String,
+    pub steps: usize,
+    pub lesson: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EpochBreakdown {
     pub epoch: usize,
@@ -644,6 +655,46 @@ pub fn child_branches_by_event(root: &Path, parent: &str) -> BTreeMap<usize, Vec
     for names in map.values_mut() {
         names.sort();
         names.dedup();
+    }
+    map
+}
+
+/// Like [`child_branches_by_event`], but also reads each child's `branch.json` and `meta.json`
+/// for a read-only branch summary. The child's SQLite journal is never opened and no lock is
+/// acquired, so this is safe while the parent session is active.
+pub fn child_branch_summaries_by_event(
+    root: &Path,
+    parent: &str,
+) -> BTreeMap<usize, Vec<BranchSummary>> {
+    let mut map: BTreeMap<usize, Vec<BranchSummary>> = BTreeMap::new();
+    let base = sessions_root(root);
+    let Ok(entries) = fs::read_dir(&base) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(info) = read_branch_info(&dir) else {
+            continue;
+        };
+        if info.parent_session != parent {
+            continue;
+        }
+        let steps = read_meta_file(&dir)
+            .cache
+            .map(|cache| cache.event_count)
+            .unwrap_or(0);
+        map.entry(info.fork_event).or_default().push(BranchSummary {
+            name: info.session,
+            steps,
+            lesson: info.lesson,
+        });
+    }
+    for summaries in map.values_mut() {
+        summaries.sort_by(|a, b| a.name.cmp(&b.name));
+        summaries.dedup_by(|a, b| a.name == b.name);
     }
     map
 }

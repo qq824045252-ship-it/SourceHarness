@@ -1,7 +1,8 @@
 use crate::clipboard::copy_and_report;
 use crate::protocol::BackendClient;
 use crate::state::{
-    ActivityMode, AppState, FocusPane, HitTarget, PointerPane, SessionModalMode, TextSelection,
+    ActivityMode, AppState, FocusPane, HitTarget, PendingMarkerClick, PointerPane, SessionModalMode,
+    TextSelection,
 };
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use source_harness::session::MetaPatch;
@@ -452,6 +453,10 @@ pub(crate) fn handle_mouse(
                         Some(HitTarget::TimelineNode(flat_idx)) => {
                             state.click_timeline_node(flat_idx);
                         }
+                        Some(HitTarget::TimelineDiscardedGroup(rollback_seq)) => {
+                            state.focus = FocusPane::Timeline;
+                            state.toggle_discarded_group(rollback_seq);
+                        }
                         Some(HitTarget::TimelineBranch {
                             flat_idx,
                             branch_idx,
@@ -587,26 +592,32 @@ fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent)
             false
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            // A dot on the column is a jump target: it scrolls to that step and selects the
-            // timeline node for it. Only the thumb itself starts a drag.
+            // Every fresh press starts a new interaction. A dot inside the thumb remembers the
+            // click until release, so grabbing the thumb still drags while a click without
+            // movement jumps to the step; a dot outside the thumb jumps immediately.
+            state.pending_marker_click = None;
             if let Some(idx) = state.convo_marker_index_at(m.column, m.row) {
                 let on_thumb = state
                     .convo_scrollbar
                     .is_some_and(|geometry| geometry.holds_thumb(m.row));
+                let (row, entry_idx, flat_idx) = {
+                    let marker = &state.convo_markers[idx];
+                    (
+                        marker.visual_row,
+                        marker.entry_idx,
+                        marker.timeline_flat_idx,
+                    )
+                };
                 if !on_thumb {
-                    let (row, flat_idx) = {
-                        let marker = &state.convo_markers[idx];
-                        (marker.visual_row, marker.timeline_flat_idx)
-                    };
-                    state.selection = None;
-                    state.focus = FocusPane::Input;
-                    state.pending_rollback = None;
-                    state.jump_convo_to_row(row);
-                    if let Some(flat_idx) = flat_idx {
-                        state.selected_timeline_idx = flat_idx;
-                    }
+                    state.jump_to_convo_marker(row, entry_idx, flat_idx);
                     return true;
                 }
+                state.pending_marker_click = Some(PendingMarkerClick {
+                    press_row: m.row,
+                    visual_row: row,
+                    entry_idx,
+                    timeline_flat_idx: flat_idx,
+                });
             }
             if state.begin_convo_scrollbar_drag(m.column, m.row) {
                 state.focus = FocusPane::Input;
@@ -626,22 +637,41 @@ fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent)
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             if state.convo_scrollbar_drag.is_some() {
+                if state
+                    .pending_marker_click
+                    .is_some_and(|pending| pending.press_row != m.row)
+                {
+                    state.pending_marker_click = None;
+                }
                 state.move_convo_scrollbar_to(m.row);
                 return true;
             }
             if state.timeline_scrollbar_drag.is_some() {
+                state.pending_marker_click = None;
                 state.move_timeline_scrollbar_to(m.row);
                 return true;
             }
             false
         }
         MouseEventKind::Up(MouseButton::Left) => {
-            state.end_convo_scrollbar_drag() || state.end_timeline_scrollbar_drag()
+            let pending = state.pending_marker_click.take();
+            let ended_convo = state.end_convo_scrollbar_drag();
+            let ended_timeline = state.end_timeline_scrollbar_drag();
+            if let Some(click) = pending {
+                state.jump_to_convo_marker(
+                    click.visual_row,
+                    click.entry_idx,
+                    click.timeline_flat_idx,
+                );
+                return true;
+            }
+            ended_convo || ended_timeline
         }
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             // The wheel takes over from a held thumb instead of dragging against a stale grab.
             state.convo_scrollbar_drag = None;
             state.timeline_scrollbar_drag = None;
+            state.pending_marker_click = None;
             false
         }
         _ => false,
@@ -653,6 +683,7 @@ fn open_session_picker(state: &mut AppState, backend: &mut BackendClient) {
     state.pending_rollback = None;
     state.convo_scrollbar_drag = None;
     state.timeline_scrollbar_drag = None;
+    state.pending_marker_click = None;
     state.session_picker.mode = SessionModalMode::Browse;
     state.session_picker.filter.clear();
     if let Err(err) = backend.send_list_sessions(state.session_picker.include_archived) {
@@ -1096,5 +1127,106 @@ mod tests {
         assert_eq!(state.selected_timeline_idx, 4);
         // Selecting a step is not a drag: the thumb stays where it is.
         assert!(state.convo_scrollbar_drag.is_none());
+    }
+
+    #[test]
+    fn clicking_a_marker_inside_the_thumb_jumps_on_release() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+        let marker_row = column.y + 15;
+        assert!(
+            state
+                .convo_scrollbar
+                .is_some_and(|geometry| geometry.holds_thumb(marker_row)),
+            "fixture must put the marker on the thumb"
+        );
+        let mut marker = step_marker(marker_row, ScrollMarkerKind::Fail, 33);
+        marker.timeline_flat_idx = Some(4);
+        state.convo_markers = vec![marker];
+        state.convo_entry_rows = vec![33];
+
+        let press = mouse(MouseEventKind::Down(MouseButton::Left), column.x, marker_row);
+        assert!(handle_scrollbar_mouse(&mut state, press));
+        assert_eq!(state.convo_scroll_start, 50, "a press alone must not jump");
+        assert!(state.pending_marker_click.is_some());
+        assert!(state.convo_scrollbar_drag.is_some());
+
+        let release = mouse(MouseEventKind::Up(MouseButton::Left), column.x, marker_row);
+        assert!(handle_scrollbar_mouse(&mut state, release));
+        assert_eq!(state.convo_scroll_start, 33);
+        assert_eq!(state.selected_timeline_idx, 4);
+        assert_eq!(state.active_convo_flash_row(), Some(33));
+        assert!(state.convo_scrollbar_drag.is_none());
+        assert!(state.pending_marker_click.is_none());
+    }
+
+    #[test]
+    fn dragging_from_a_marker_inside_the_thumb_scrolls_instead_of_jumping() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+        let marker_row = column.y + 15;
+        let mut marker = step_marker(marker_row, ScrollMarkerKind::Pass, 33);
+        marker.timeline_flat_idx = Some(4);
+        state.convo_markers = vec![marker];
+        state.convo_entry_rows = vec![33];
+        state.selected_timeline_idx = 0;
+
+        let press = mouse(MouseEventKind::Down(MouseButton::Left), column.x, marker_row);
+        assert!(handle_scrollbar_mouse(&mut state, press));
+        let drag = mouse(MouseEventKind::Drag(MouseButton::Left), column.x, column.y);
+        assert!(handle_scrollbar_mouse(&mut state, drag));
+        assert!(
+            state.pending_marker_click.is_none(),
+            "moving to another row turns the press into a drag"
+        );
+        assert_eq!(state.convo_scroll_start, 0);
+
+        let release = mouse(MouseEventKind::Up(MouseButton::Left), column.x, column.y);
+        assert!(handle_scrollbar_mouse(&mut state, release));
+        assert_eq!(state.selected_timeline_idx, 0, "a drag must not select a node");
+        assert!(state.active_convo_flash_row().is_none());
+    }
+
+    #[test]
+    fn clicking_a_marker_outside_thumb_still_jumps_immediately_on_down() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+        let marker_row = column.y + 5;
+        assert!(
+            !state
+                .convo_scrollbar
+                .is_some_and(|geometry| geometry.holds_thumb(marker_row)),
+            "fixture must put the marker outside the thumb"
+        );
+        let mut marker = step_marker(marker_row, ScrollMarkerKind::Edit, 33);
+        marker.timeline_flat_idx = Some(2);
+        state.convo_markers = vec![marker];
+        state.convo_entry_rows = vec![33];
+
+        let press = mouse(MouseEventKind::Down(MouseButton::Left), column.x, marker_row);
+        assert!(handle_scrollbar_mouse(&mut state, press));
+        assert_eq!(state.convo_scroll_start, 33);
+        assert_eq!(state.selected_timeline_idx, 2);
+        assert_eq!(state.active_convo_flash_row(), Some(33));
+        assert!(state.convo_scrollbar_drag.is_none());
+        assert!(state.pending_marker_click.is_none());
+    }
+
+    #[test]
+    fn marker_click_near_bottom_sets_flash_even_when_scroll_clamps() {
+        let mut state = scrollable_state();
+        let column = state.convo_scrollbar.expect("fixture must overflow").track;
+        let marker_row = column.y + 5;
+        let marker = step_marker(marker_row, ScrollMarkerKind::Pass, 60);
+        state.convo_markers = vec![marker];
+        state.convo_entry_rows = vec![60];
+
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), column.x, marker_row);
+        assert!(handle_scrollbar_mouse(&mut state, click));
+        assert_eq!(
+            state.convo_scroll_start, 50,
+            "the target is already inside the bottom screen, so the viewport clamps"
+        );
+        assert_eq!(state.active_convo_flash_row(), Some(60));
     }
 }

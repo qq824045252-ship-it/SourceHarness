@@ -30,13 +30,13 @@ pub use acp::{serve_acp, AcpOptions};
 pub use events_out::{EventSink, JsonlObserver};
 pub use handoff::{handoff_session, HandoffInfo};
 pub use manage::{
-    child_branches_by_event, clear_last_session, create_session, delete_session, export_session,
-    generate_branch_name, generate_session_name, list_sessions, order_session_tree,
-    probe_session_locked, prune_sessions, read_last_session, read_meta_file, rename_session,
-    resolve_session_target, show_session, storage_bytes, update_session_meta,
-    validate_session_name, write_last_session, CachedJournalSummary, DeleteReport, EpochBreakdown,
-    ExportFormat, MetaPatch, PruneOptions, PruneReport, SessionDetail, SessionMetaFile,
-    SessionStatus, SessionSummary, SessionTreeRow,
+    child_branch_summaries_by_event, child_branches_by_event, clear_last_session, create_session,
+    delete_session, export_session, generate_branch_name, generate_session_name, list_sessions,
+    order_session_tree, probe_session_locked, prune_sessions, read_last_session, read_meta_file,
+    rename_session, resolve_session_target, show_session, storage_bytes, update_session_meta,
+    validate_session_name, write_last_session, BranchSummary, CachedJournalSummary, DeleteReport,
+    EpochBreakdown, ExportFormat, MetaPatch, PruneOptions, PruneReport, SessionDetail,
+    SessionMetaFile, SessionStatus, SessionSummary, SessionTreeRow,
 };
 pub use orchestrate::{orchestrate, OrchestratePlan, OrchestrateReport, WorkerOutcome, WorkerTask};
 pub use serve::{project_timeline_on_disk, serve_stdio, spawn_in_process, InProcessHandle};

@@ -4,9 +4,9 @@ use super::handoff;
 use super::inbox::InputInbox;
 use super::journal::{self, Event};
 use super::manage::{
-    self, child_branches_by_event, create_session, delete_session, generate_branch_name,
-    list_sessions, read_meta_file, rename_session, update_session_meta, validate_session_name,
-    write_last_session, MetaPatch,
+    self, child_branch_summaries_by_event, child_branches_by_event, create_session,
+    delete_session, generate_branch_name, list_sessions, read_meta_file, rename_session,
+    update_session_meta, validate_session_name, write_last_session, BranchSummary, MetaPatch,
 };
 use super::rollback;
 use super::{inspect, Commands, Options, Session};
@@ -1214,7 +1214,8 @@ fn project_conversation_replay(session: &Session) -> Vec<Value> {
 /// child branch badges).
 fn project_timeline_epochs(root: &Path, name: &str, session: &Session) -> Value {
     let branches = child_branches_by_event(root, name);
-    project_timeline_from_events(&session.journal.events, &branches)
+    let branch_meta = child_branch_summaries_by_event(root, name);
+    project_timeline_from_events(&session.journal.events, &branches, &branch_meta)
 }
 
 /// Reads a finished session's journal straight off disk and projects the same epoch
@@ -1224,12 +1225,18 @@ pub fn project_timeline_on_disk(root: &Path, name: &str) -> Result<Value, String
     let dir = super::session_path(ctx.root(), name)?;
     let (events, _) = journal::read_events(&dir)?;
     let branches = child_branches_by_event(ctx.root(), name);
-    Ok(project_timeline_from_events(&events, &branches))
+    let branch_meta = child_branch_summaries_by_event(ctx.root(), name);
+    Ok(project_timeline_from_events(
+        &events,
+        &branches,
+        &branch_meta,
+    ))
 }
 
 fn project_timeline_from_events(
     events: &[Event],
     child_branches: &BTreeMap<usize, Vec<String>>,
+    child_branch_meta: &BTreeMap<usize, Vec<BranchSummary>>,
 ) -> Value {
     struct EpProj {
         epoch: usize,
@@ -1243,6 +1250,9 @@ fn project_timeline_from_events(
 
     let branches_for = |seq: usize| -> Vec<String> {
         child_branches.get(&seq).cloned().unwrap_or_default()
+    };
+    let branch_meta_for = |seq: usize| -> Vec<BranchSummary> {
+        child_branch_meta.get(&seq).cloned().unwrap_or_default()
     };
 
     let mut epochs = vec![EpProj {
@@ -1306,6 +1316,7 @@ fn project_timeline_from_events(
                         "target_seq": null,
                         "detail": format!("Run #{run_idx} start checkpoint (#{})", e.seq),
                         "branches": branches_for(e.seq),
+                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
@@ -1319,6 +1330,7 @@ fn project_timeline_from_events(
                         "target_seq": null,
                         "detail": format!("Edit {path} (#{})", e.seq),
                         "branches": branches_for(e.seq),
+                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
@@ -1347,6 +1359,7 @@ fn project_timeline_from_events(
                         "target_seq": null,
                         "detail": detail,
                         "branches": branches_for(e.seq),
+                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
@@ -1384,6 +1397,7 @@ fn project_timeline_from_events(
                             e.seq
                         ),
                         "branches": branches_for(e.seq),
+                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
@@ -1398,6 +1412,7 @@ fn project_timeline_from_events(
                         "target_seq": null,
                         "detail": format!("validate {check} {} (#{})", if passed { "PASS" } else { "FAIL" }, e.seq),
                         "branches": branches_for(e.seq),
+                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
@@ -1411,6 +1426,7 @@ fn project_timeline_from_events(
                         "target_seq": target,
                         "detail": format!("Restored workspace to #{} (#{})", target.unwrap_or(0), e.seq),
                         "branches": branches_for(e.seq),
+                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
@@ -1549,7 +1565,18 @@ mod tests {
                 .append(1, "user", json!({"text": "do the thing", "workspace_revision_at_start": ws_rev}))
                 .unwrap();
         }
-        super::super::branch_session(dir.path(), "cold", "cold-branch", 1, None, false).unwrap();
+        super::super::branch_session(
+            dir.path(),
+            "cold",
+            "cold-branch",
+            1,
+            Some("keep the narrow path"),
+            false,
+        )
+        .unwrap();
+        // Reading the list populates the child's read-only meta cache, which is the source
+        // for branch_meta steps; the projection itself must never need to open the child DB.
+        manage::list_sessions(dir.path(), false).unwrap();
 
         let epochs = project_timeline_on_disk(dir.path(), "cold").unwrap();
         let epochs = epochs.as_array().expect("epoch array");
@@ -1558,6 +1585,22 @@ mod tests {
         assert_eq!(children[0]["kind"], json!("run_start"));
         assert_eq!(children[0]["seq"], json!(1));
         assert_eq!(children[0]["branches"], json!(["cold-branch"]));
+        assert_eq!(
+            children[0]["branch_meta"][0]["name"],
+            json!("cold-branch")
+        );
+        assert_eq!(
+            children[0]["branch_meta"][0]["lesson"],
+            json!("keep the narrow path")
+        );
+        assert!(
+            children[0]["branch_meta"][0]["steps"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "cached child event count must be projected as steps: {}",
+            children[0]["branch_meta"]
+        );
     }
 
     #[test]

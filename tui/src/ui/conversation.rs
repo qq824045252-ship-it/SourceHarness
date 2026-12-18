@@ -395,6 +395,29 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         state.convo_hits.push(*hit);
         page.push(line.clone());
     }
+    // A marker/timeline jump leaves a brief highlight on the row it landed on, including when
+    // the viewport was already clamped at the bottom and could not scroll any further.
+    let flash_page_row = state
+        .active_convo_flash_row()
+        .filter(|row| *row >= start && *row < end)
+        .map(|row| row - start);
+    if let Some(offset) = flash_page_row {
+        let line = &mut page[offset];
+        let flash_style = Style::default()
+            .bg(BG_TOP)
+            .fg(FG_PRIMARY)
+            .add_modifier(Modifier::BOLD);
+        for span in &mut line.spans {
+            span.style = span.style.bg(BG_TOP).add_modifier(Modifier::BOLD);
+        }
+        let pad = band_w.saturating_sub(line.width());
+        if pad > 0 {
+            line.spans.push(Span::styled(" ".repeat(pad), flash_style));
+        }
+        // A prompt band would otherwise repaint the row in its own background on top of the
+        // flash, so let the flash win for this one frame.
+        band_rows[start + offset] = false;
+    }
     if let Some(sel) = state.selection {
         if !sel.is_empty() {
             apply_selection_highlight(&mut page, sel, start);

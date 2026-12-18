@@ -10,7 +10,7 @@ use crate::scrollbar::{ScrollbarDrag, ScrollbarGeometry};
 pub use format::{format_compact_tokens, slice_by_display_cols, summarize_tool_group};
 
 use source_harness::session::{order_session_tree, SessionSummary, SessionTreeRow};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -146,6 +146,14 @@ pub struct TimelineChildNode {
     pub entry_idx: Option<usize>,
 }
 
+/// Optional read-only summary of a child branch, projected from its `branch.json` / `meta.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchMeta {
+    pub name: String,
+    pub steps: usize,
+    pub lesson: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RollbackPreview {
     pub to_event: usize,
@@ -261,6 +269,65 @@ pub struct TimelineEpoch {
     pub collapsed: bool,
 }
 
+/// One rendered row of the right-hand branch exploration tree.
+///
+/// The projection keeps `flat_idx` values pointing at the original `epochs` storage: only the
+/// visible shape changes when a discarded rollback attempt folds or unfolds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineTreeRow {
+    EpochHeader {
+        epoch_idx: usize,
+    },
+    /// Active trunk node (always aligned in the leftmost main column).
+    TrunkNode {
+        epoch_idx: usize,
+        flat_idx: usize,
+        is_last_in_epoch: bool,
+        has_forks_below: bool,
+    },
+    /// Collapsed/expanded header for an abandoned attempt folded by a rollback.
+    DiscardedGroupHeader {
+        rollback_seq: usize,
+        rollback_flat_idx: usize,
+        target_seq: usize,
+        step_count: usize,
+        expanded: bool,
+        continues_trunk: bool,
+    },
+    /// Individual step inside an expanded discarded attempt.
+    DiscardedChildNode {
+        flat_idx: usize,
+        is_last_in_group: bool,
+        continues_trunk: bool,
+    },
+    /// Child session forked via `b` / `B` from `parent_flat_idx`.
+    BranchLeaf {
+        parent_flat_idx: usize,
+        branch_idx: usize,
+        name: String,
+        is_last_branch: bool,
+        continues_trunk: bool,
+    },
+}
+
+/// Tracks a left-button press that landed on a scrollbar marker overlapping the thumb.
+/// If released without dragging to another row, it executes as a marker jump instead of a no-op grab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingMarkerClick {
+    pub press_row: u16,
+    pub visual_row: usize,
+    pub entry_idx: Option<usize>,
+    pub timeline_flat_idx: Option<usize>,
+}
+
+/// Short-lived row highlight after jumping from a scrollbar marker or timeline node.
+#[derive(Debug, Clone, Copy)]
+pub struct ConvoRowFlash {
+    pub entry_idx: Option<usize>,
+    pub fallback_visual_row: usize,
+    pub started_at: Instant,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PaneRect {
     pub x: u16,
@@ -285,6 +352,7 @@ pub enum HitTarget {
     ToolItem { entry_idx: usize, tool_idx: usize },
     TimelineEpoch(usize),
     TimelineNode(usize),
+    TimelineDiscardedGroup(usize),
     TimelineBranch { flat_idx: usize, branch_idx: usize },
 }
 
@@ -457,8 +525,16 @@ pub struct AppState {
     pub convo_entry_rows: Vec<usize>,
     /// Color-coded steps drawn onto the conversation scroll column.
     pub convo_markers: Vec<ScrollMarker>,
+    /// A marker press that must be distinguished from a thumb drag on release.
+    pub pending_marker_click: Option<PendingMarkerClick>,
+    /// A short-lived highlight on the conversation row a marker or timeline jump landed on.
+    pub convo_row_flash: Option<ConvoRowFlash>,
     /// Index into `convo_markers` under the pointer, driving the hover card.
     pub hovered_convo_marker: Option<usize>,
+    /// Rollback event `seq`s whose discarded-attempt branch is currently expanded.
+    pub expanded_discarded_rollbacks: HashSet<usize>,
+    /// Child branch summaries keyed by branch session name, shown beside branch leaves.
+    pub branch_meta: BTreeMap<String, BranchMeta>,
     /// The `?` cheat sheet, which swallows keys while it is up.
     pub help_open: bool,
     /// Command completion derived from the input line, recomputed after every edit.
@@ -545,7 +621,11 @@ impl AppState {
             convo_user_rows: Vec::new(),
             convo_entry_rows: Vec::new(),
             convo_markers: Vec::new(),
+            pending_marker_click: None,
+            convo_row_flash: None,
             hovered_convo_marker: None,
+            expanded_discarded_rollbacks: HashSet::new(),
+            branch_meta: BTreeMap::new(),
             help_open: false,
             completion: None,
             workspace_files: Vec::new(),
@@ -597,7 +677,11 @@ impl AppState {
         self.convo_user_rows.clear();
         self.convo_entry_rows.clear();
         self.convo_markers.clear();
+        self.pending_marker_click = None;
+        self.convo_row_flash = None;
         self.hovered_convo_marker = None;
+        self.expanded_discarded_rollbacks.clear();
+        self.branch_meta.clear();
         self.help_open = false;
         self.completion = None;
         self.workspace_files.clear();

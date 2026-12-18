@@ -1,7 +1,10 @@
 use super::text::*;
 use super::*;
 use crate::protocol::WireEvent;
-use crate::state::{ConversationEntry, FocusPane, HitTarget, ScrollMarkerKind, TextSelection};
+use crate::state::{
+    BranchMeta, ConversationEntry, FocusPane, HitTarget, ScrollMarkerKind, TextSelection,
+    TimelineChildNode, TimelineEpoch, TimelineNodeKind,
+};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
@@ -951,4 +954,269 @@ fn thinking_is_collapsed_by_default_and_expands_on_toggle() {
         expanded_view.contains("click/Ctrl+K collapse"),
         "expanded header missing collapse hint:\n{expanded_view}"
     );
+}
+
+#[test]
+fn flashed_conversation_row_gets_a_visible_highlight() {
+    let mut state = sample_state();
+    state.sidebar_open = false;
+    state.entries.clear();
+    state.entries.push(ConversationEntry::User {
+        text: "hello".to_owned(),
+    });
+    state.entries.push(ConversationEntry::Assistant {
+        text: "flash target line".to_owned(),
+        streaming: false,
+    });
+    let _ = render_at(80, 18, &mut state);
+    state.jump_to_convo_marker(0, Some(1), None);
+    let buffer = render_buffer(80, 18, &mut state);
+    let flash_row = state
+        .active_convo_flash_row()
+        .expect("a fresh jump must leave a flash");
+    let local = flash_row
+        .checked_sub(state.convo_scroll_start)
+        .expect("the flash row must be at or below the viewport start");
+    assert!(
+        local < state.convo_area.height as usize,
+        "the flash target must be inside the viewport"
+    );
+    let y = state.convo_area.y + local as u16;
+    let cell = &buffer[(state.convo_area.x + 1, y)];
+    assert_eq!(
+        cell.bg, BG_TOP,
+        "the flashed row must carry a visible highlight background"
+    );
+}
+
+fn render_tree_node(
+    kind: TimelineNodeKind,
+    label: &str,
+    seq: usize,
+    target_seq: Option<usize>,
+    branches: Vec<String>,
+) -> TimelineChildNode {
+    TimelineChildNode {
+        kind,
+        label: label.to_owned(),
+        seq: Some(seq),
+        target_seq,
+        detail: format!("detail for {label}"),
+        branches,
+        expanded: false,
+        entry_idx: None,
+    }
+}
+
+#[test]
+fn branch_tree_rendering_respects_narrow_sidebar_width() {
+    let mut state = sample_state();
+    let mut children = vec![
+        render_tree_node(
+            TimelineNodeKind::RunStart,
+            "▶ 中文分支起点，带着很长的中文标签",
+            1,
+            None,
+            vec!["exp-from-1".to_owned(), "另一条中文支线".to_owned()],
+        ),
+        render_tree_node(
+            TimelineNodeKind::Edit,
+            "✎ 被回滚的第一次尝试",
+            2,
+            None,
+            vec!["exp-from-2".to_owned()],
+        ),
+        render_tree_node(
+            TimelineNodeKind::Rollback,
+            "↺ rollback",
+            3,
+            Some(1),
+            Vec::new(),
+        ),
+        render_tree_node(
+            TimelineNodeKind::Edit,
+            "✎ 被回滚的第二次尝试",
+            4,
+            None,
+            vec!["exp-from-4".to_owned()],
+        ),
+        render_tree_node(
+            TimelineNodeKind::Rollback,
+            "↺ rollback",
+            5,
+            Some(1),
+            Vec::new(),
+        ),
+    ];
+    for seq in 6..40 {
+        let mut branches = Vec::new();
+        if seq % 7 == 0 {
+            branches.push(format!("exp-from-{seq}"));
+        }
+        children.push(render_tree_node(
+            TimelineNodeKind::Edit,
+            &format!("✎ 中文编辑文件_{seq:02}"),
+            seq,
+            None,
+            branches,
+        ));
+    }
+    state.epochs = vec![TimelineEpoch {
+        epoch: 0,
+        icon: "◉",
+        turns: 1,
+        steps: children.len(),
+        ledger_tag: None,
+        active: true,
+        children,
+        collapsed: false,
+    }];
+    state.sidebar_open = true;
+    state.focus = FocusPane::Input;
+
+    let _ = render_at(120, 28, &mut state);
+    state.scroll_timeline(1000);
+    let top = render_at(120, 28, &mut state);
+    assert!(top.contains("Timeline"));
+    assert!(
+        top.contains("discarded"),
+        "the folded rollback group must be visible at the top:\n{top}"
+    );
+    assert!(
+        top.contains("1 branch"),
+        "the folded group must keep its branch count visible in the narrow sidebar:\n{top}"
+    );
+    assert!(
+        top.replace(' ', "").contains("中文分支起点"),
+        "CJK labels must render without panic or overflow:\n{top}"
+    );
+
+    let sidebar = state.sidebar_area;
+    assert_eq!(
+        sidebar.width + 1,
+        30,
+        "a 120-column screen gives the sidebar 30 columns (one is its left border)"
+    );
+    let geometry = state
+        .timeline_scrollbar
+        .expect("the long branch tree must overflow and draw a scroll column");
+    assert_eq!(
+        geometry.track.x,
+        sidebar.x + sidebar.width - 1,
+        "the scroll column must sit in the reserved last column"
+    );
+    assert_eq!(geometry.track.y, sidebar.y);
+    assert_eq!(geometry.track.height, sidebar.height);
+
+    let buffer = render_buffer(120, 28, &mut state);
+    for y in sidebar.y..sidebar.y + sidebar.height {
+        let symbol = buffer[(geometry.track.x, y)].symbol();
+        assert!(
+            matches!(symbol, "│" | "█"),
+            "the reserved scroll lane must not be overwritten by tree content: {symbol:?} at row {y}"
+        );
+    }
+}
+
+#[test]
+fn discarded_group_header_is_a_hit_target_and_expands() {
+    let mut state = sample_state();
+    state.epochs = vec![TimelineEpoch {
+        epoch: 0,
+        icon: "◉",
+        turns: 1,
+        steps: 4,
+        ledger_tag: None,
+        active: true,
+        children: vec![
+            render_tree_node(
+                TimelineNodeKind::RunStart,
+                "▶ R1",
+                1,
+                None,
+                Vec::new(),
+            ),
+            render_tree_node(
+                TimelineNodeKind::Edit,
+                "discarded step",
+                2,
+                None,
+                Vec::new(),
+            ),
+            render_tree_node(
+                TimelineNodeKind::Rollback,
+                "↺ rollback",
+                3,
+                Some(1),
+                Vec::new(),
+            ),
+            render_tree_node(
+                TimelineNodeKind::Edit,
+                "▶ trunk continues",
+                4,
+                None,
+                Vec::new(),
+            ),
+        ],
+        collapsed: false,
+    }];
+    state.focus = FocusPane::Input;
+    let _ = render_at(120, 36, &mut state);
+    let rollback_seq = state
+        .sidebar_hits
+        .iter()
+        .flatten()
+        .find_map(|hit| match hit {
+            HitTarget::TimelineDiscardedGroup(seq) => Some(*seq),
+            _ => None,
+        })
+        .expect("the folded rollback header must be clickable");
+    assert!(!state
+        .sidebar_hits
+        .iter()
+        .flatten()
+        .any(|hit| matches!(hit, HitTarget::TimelineNode(1))));
+
+    state.toggle_discarded_group(rollback_seq);
+    let expanded = render_at(120, 36, &mut state);
+    assert!(expanded.contains("discarded step"));
+    assert!(state
+        .sidebar_hits
+        .iter()
+        .flatten()
+        .any(|hit| matches!(hit, HitTarget::TimelineNode(1))));
+}
+
+#[test]
+fn branch_leaf_shows_optional_steps_and_lesson() {
+    let mut state = sample_state();
+    state.epochs = vec![TimelineEpoch {
+        epoch: 0,
+        icon: "◉",
+        turns: 1,
+        steps: 1,
+        ledger_tag: None,
+        active: true,
+        children: vec![render_tree_node(
+            TimelineNodeKind::RunStart,
+            "▶ R1",
+            1,
+            None,
+            vec!["exp-from-1".to_owned()],
+        )],
+        collapsed: false,
+    }];
+    state.branch_meta.insert(
+        "exp-from-1".to_owned(),
+        BranchMeta {
+            name: "exp-from-1".to_owned(),
+            steps: 5,
+            lesson: Some("ok".to_owned()),
+        },
+    );
+    state.focus = FocusPane::Input;
+    let view = render_at(120, 36, &mut state);
+    assert!(view.contains("exp-from-1"), "branch name must stay visible");
+    assert!(view.contains("5S"), "branch steps must be shown:\n{view}");
+    assert!(view.contains("ok"), "branch lesson must be shown:\n{view}");
 }

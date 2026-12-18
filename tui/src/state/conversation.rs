@@ -1,5 +1,6 @@
-use super::AppState;
+use super::{AppState, ConvoRowFlash, FocusPane};
 use crate::scrollbar::ScrollbarDrag;
+use std::time::{Duration, Instant};
 
 impl AppState {
     /// Scrolls the conversation by `delta_from_bottom` lines, where a positive delta moves
@@ -9,6 +10,7 @@ impl AppState {
     /// ticks at the head no longer accumulate an invisible backlog, and
     /// `convo_scroll_start` stays in sync for document-space selection.
     pub fn scroll_convo(&mut self, delta_from_bottom: isize) {
+        self.convo_row_flash = None;
         let cur = (self.scroll_from_bottom as usize).min(self.convo_max_scroll);
         let next = if delta_from_bottom >= 0 {
             cur.saturating_add(delta_from_bottom as usize)
@@ -30,6 +32,7 @@ impl AppState {
         if self.convo_user_rows.is_empty() {
             return;
         }
+        self.convo_row_flash = None;
         let first = self.convo_scroll_start;
         let target = if direction < 0 {
             self.convo_user_rows.iter().rev().copied().find(|r| *r < first)
@@ -76,6 +79,7 @@ impl AppState {
         if !geometry.contains(col, row) {
             return false;
         }
+        self.convo_row_flash = None;
         let drag = ScrollbarDrag::new(geometry, row);
         let jump = (!drag.on_thumb()).then(|| drag.scroll_start(row, self.convo_max_scroll));
         self.selection = None;
@@ -90,6 +94,7 @@ impl AppState {
 
     /// Follows the pointer during a drag, clamped to the track.
     pub fn move_convo_scrollbar_to(&mut self, row: u16) {
+        self.convo_row_flash = None;
         let Some(drag) = self.convo_scrollbar_drag else {
             return;
         };
@@ -116,6 +121,49 @@ impl AppState {
     /// Puts `visual_row` at the top of the viewport, clamped like every other scroll path.
     pub fn jump_convo_to_row(&mut self, visual_row: usize) {
         self.set_convo_scroll_start(visual_row);
+    }
+
+    /// Jumps the log to a scrollbar marker and leaves a short-lived highlight on the target row.
+    ///
+    /// The marker's entry index is resolved against the latest rendered rows, so streaming output
+    /// or a resize between press and release cannot make the jump land on a stale row. The
+    /// timeline selection is kept in sync and any collapsed discarded group hiding the node is
+    /// expanded, so the highlight can never point at an invisible node.
+    pub fn jump_to_convo_marker(
+        &mut self,
+        visual_row: usize,
+        entry_idx: Option<usize>,
+        timeline_flat_idx: Option<usize>,
+    ) {
+        let target_row = entry_idx
+            .and_then(|idx| self.convo_entry_rows.get(idx).copied())
+            .unwrap_or(visual_row);
+        self.selection = None;
+        self.focus = FocusPane::Input;
+        self.pending_rollback = None;
+        self.jump_convo_to_row(target_row);
+        self.convo_row_flash = Some(ConvoRowFlash {
+            entry_idx,
+            fallback_visual_row: target_row,
+            started_at: Instant::now(),
+        });
+        if let Some(flat_idx) = timeline_flat_idx {
+            self.reveal_timeline_node(flat_idx);
+            self.selected_timeline_idx = flat_idx;
+        }
+    }
+
+    /// Resolves the current row of the flash target while it is still alive.
+    pub fn active_convo_flash_row(&self) -> Option<usize> {
+        let flash = self
+            .convo_row_flash
+            .filter(|flash| flash.started_at.elapsed() < Duration::from_millis(1200))?;
+        Some(
+            flash
+                .entry_idx
+                .and_then(|idx| self.convo_entry_rows.get(idx).copied())
+                .unwrap_or(flash.fallback_visual_row),
+        )
     }
 
     /// Highest-priority marker painted on `(col, row)` of the conversation scroll column.
