@@ -120,6 +120,11 @@ pub(super) fn reconstruct_manifest_at(
 
 pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, raw_args: &Value) -> Reply {
     let args: Args = match parse(raw_args) { Ok(a) => a, Err(e) => return Ok(e) };
+    // Who asked for this rollback: the TUI's timeline signal passes `user`, the model's own
+    // tool call is stamped `model` before it gets here. The receipt carries the marker so a
+    // checkpoint replay can tell a user's rollback from the model's own, and inject the
+    // timeline notice for the former only.
+    let initiated_by = raw_args["initiated_by"].as_str().unwrap_or("model").to_owned();
     if ctx.snapshots_disabled() {
         return Ok(rejected(
             "ROLLBACK_UNAVAILABLE",
@@ -305,7 +310,7 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         }
     }
     let recorded_from = if changed.is_empty() { target } else { plan["from"].as_str().unwrap_or(target) };
-    let result = json!({"status":"ok","operation":operation,"target":target,"from":recorded_from, "checkpoint_event":plan["checkpoint_event"],"paths":changed});
+    let result = json!({"status":"ok","operation":operation,"target":target,"from":recorded_from, "checkpoint_event":plan["checkpoint_event"],"paths":changed,"initiated_by":initiated_by});
     journal.append(run, "rollback_receipt", result.clone())?;
     Ok(result)
 }

@@ -21,6 +21,8 @@ mod serve;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+mod rollback_notice_tests;
+#[cfg(test)]
 mod tests;
 mod tools;
 mod validation;
@@ -53,7 +55,7 @@ use crate::skills::{SkillFilter, SkillRegistry};
 use crate::transport::sse::ParsedResponse;
 use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
-use journal::{revision, Journal};
+use journal::{revision, Event, Journal};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -869,6 +871,10 @@ impl Session {
 
     fn checkpoint(&self) -> Result<Checkpoint, String> {
         let mut cp = Checkpoint::default();
+        // Notices that are still waiting for a safe place in `cp.input`. Appending a user
+        // message while a `function_call` awaits its `function_call_output` would interleave
+        // the pair, which the Responses API rejects.
+        let mut rollback_notices: Vec<String> = Vec::new();
         for event in &self.journal.events {
             match event.kind.as_str() {
                 "user" => self.apply_user(&mut cp, event.run, event.seq, &event.data)?,
@@ -930,13 +936,164 @@ impl Session {
                     if event.data["guard"]["state"] == "pause" { cp.guard_pause = Some(event.data["guard"].clone()); }
                     handoff::account_event(&mut cp, &self.journal, event);
                 }
+                "rollback_receipt" => {
+                    // The user's `r` key restores the disk out-of-band, so nothing else in the
+                    // transcript would tell the model that everything after the target event is
+                    // now obsolete. The model's own `rollback` call needs no notice: its result
+                    // reaches `cp.input` as the matching tool output.
+                    if let Some(notice) = self.user_rollback_notice(event) {
+                        rollback_notices.push(notice);
+                    }
+                    handoff::account_event(&mut cp, &self.journal, event);
+                }
                 _ => {
                     handoff::account_event(&mut cp, &self.journal, event);
+                }
+            }
+            if cp.pending.is_empty() && !rollback_notices.is_empty() {
+                for notice in rollback_notices.drain(..) {
+                    cp.input.push(json!({"role":"user","content":notice}));
                 }
             }
         }
         cp.accounted_events = self.journal.events.len();
         Ok(cp)
+    }
+
+    /// Recognizes a rollback the user triggered outside the tool loop.
+    ///
+    /// `initiated_by` is the authoritative marker written by the TUI's signal path. Logs from
+    /// before that marker existed fall back to the operation label the signal path alone can
+    /// produce (`<run>.0.rb<target>`), and any receipt the model's own `rollback` call produced
+    /// is excluded by the tool result recorded for the same operation.
+    fn is_user_rollback(&self, event: &Event) -> bool {
+        if event.data["status"] != "ok" || event.data["dry_run"] == true {
+            return false;
+        }
+        let operation = event.data["operation"].as_str().unwrap_or("");
+        let answered_by_tool = self.journal.events.iter().any(|other| {
+            matches!(
+                other.kind.as_str(),
+                "tool_result" | "tool_skipped" | "tool_reconciled"
+            ) && other.data["operation"].as_str().is_some_and(|op| op == operation)
+        });
+        if answered_by_tool {
+            return false;
+        }
+        match event.data["initiated_by"].as_str() {
+            Some("user") => true,
+            Some(_) => false,
+            None => operation.contains(".0.rb"),
+        }
+    }
+
+    /// Builds the checkpoint notice that tells the model about a manual rollback, or `None`
+    /// when the receipt was not the user's own action.
+    fn user_rollback_notice(&self, event: &Event) -> Option<String> {
+        if !self.is_user_rollback(event) {
+            return None;
+        }
+        let checkpoint_event = event.data["checkpoint_event"].as_u64()? as usize;
+        let revision = event.data["target"].as_str().unwrap_or("");
+        let revision_short = &revision[..revision.len().min(12)];
+        let mut paths: Vec<&str> = event
+            .data["paths"]
+            .as_array()
+            .map(|paths| paths.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let extra = paths.len().saturating_sub(8);
+        paths.truncate(8);
+        let paths_summary = if paths.is_empty() {
+            "no tracked file differed from the checkpoint".to_owned()
+        } else if extra == 0 {
+            paths.join(", ")
+        } else {
+            format!("{}, ... (+{extra} more)", paths.join(", "))
+        };
+        let target = self.rollback_target_summary(checkpoint_event);
+        let notice = format!(
+            "[Timeline Rollback Notice] The user manually rolled back the workspace to event #{checkpoint_event} (current workspace revision: {revision_short}).\n\
+             Restored/removed files: {paths_summary}.\n\
+             All file changes and conclusions produced AFTER event #{checkpoint_event} are now reverted/obsolete. Treat event #{checkpoint_event} as the active baseline; re-read any affected file before editing, and answer the user's next message in the context of event #{checkpoint_event}.\n\
+             Target event #{checkpoint_event}: {target}"
+        );
+        // The notice is one user turn inside a bounded context, so it must not grow with the
+        // number of reverted paths.
+        let (clipped, _) = crate::budget::truncate_utf8_bytes(&notice, 1200);
+        Some(clipped.to_owned())
+    }
+
+    /// One-line description of the event a rollback landed on, so the model knows exactly which
+    /// step the user is talking about when the next prompt is "why did that fail?".
+    fn rollback_target_summary(&self, seq: usize) -> String {
+        let Some(event) = self.journal.events.iter().find(|e| e.seq == seq) else {
+            return "not recorded in this session".to_owned();
+        };
+        let summary = match event.kind.as_str() {
+            "user" => {
+                let text = event.data["text"].as_str().unwrap_or("");
+                let first = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+                format!("user prompt {:?}", first.trim())
+            }
+            "exec_receipt" => {
+                let exit = event
+                    .data["exit_code"]
+                    .as_i64()
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "timeout".to_owned());
+                format!(
+                    "exec `{}` exit={exit}",
+                    self.exec_operation_label(event.data["operation"].as_str().unwrap_or(""))
+                )
+            }
+            "edit_receipt" => format!(
+                "edit of {}",
+                event.data["source"]["path"].as_str().unwrap_or("a file")
+            ),
+            "changeset_receipt" => format!(
+                "changeset over {} file(s)",
+                event.data["files"].as_array().map_or(0, |files| files.len())
+            ),
+            "validation_receipt" => format!(
+                "validate {} {}",
+                event.data["check"].as_str().unwrap_or("check"),
+                if event.data["passed"] == true { "PASS" } else { "FAIL" }
+            ),
+            "rollback_receipt" => format!(
+                "an earlier rollback to #{}",
+                event.data["checkpoint_event"].as_u64().unwrap_or(0)
+            ),
+            "handoff" => "a handoff checkpoint".to_owned(),
+            other => other.to_owned(),
+        };
+        let (clipped, _) = crate::budget::truncate_utf8_bytes(&summary, 160);
+        clipped.to_owned()
+    }
+
+    /// Command text recorded for an `exec` operation, from the intent or the model's arguments.
+    fn exec_operation_label(&self, operation: &str) -> String {
+        for event in &self.journal.events {
+            if operation.is_empty() || event.data["operation"].as_str() != Some(operation) {
+                continue;
+            }
+            let raw = if event.kind == "exec_intent" {
+                event.data["command"].as_str().map(str::to_owned)
+            } else if event.kind == "tool_attempt" && event.data["name"] == "exec" {
+                event.data["arguments"]
+                    .as_str()
+                    .and_then(|hash| self.journal.get(hash).ok())
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .and_then(|args| args["command"].as_str().map(str::to_owned))
+            } else {
+                None
+            };
+            if let Some(raw) = raw {
+                let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                let (head, _) = crate::budget::truncate_utf8_bytes(&collapsed, 60);
+                return head.to_owned();
+            }
+        }
+        "exec".to_owned()
     }
 
     fn apply_user(&self, cp: &mut Checkpoint, run: usize, event_seq: usize, data: &Value) -> Result<(), String> {
@@ -1235,7 +1392,16 @@ impl Session {
             ("exec", Ok(args)) if args["background"] == true => self.start_background(run, &call.operation, args)?,
             ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()), &self.limits)?,
             ("job", Ok(args)) => self.handle_job(run, args)?,
-            ("rollback", Ok(args)) => rollback::run(&self.ctx, &mut self.journal, run, &call.operation, args)?,
+            ("rollback", Ok(args)) => {
+                // Only the TUI's own signal path may claim a user-triggered rollback: the
+                // checkpoint injects a notice for those, and the model must not be able to
+                // talk itself into that branch by passing the marker in its arguments.
+                let mut args = args.clone();
+                if args.is_object() {
+                    args["initiated_by"] = json!("model");
+                }
+                rollback::run(&self.ctx, &mut self.journal, run, &call.operation, &args)?
+            }
             ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
             ("validate", Ok(args)) => compact::validate(&self.ctx, &mut self.journal, run, &call.operation, &self.options.commands, args)?,
             ("skill", Ok(args)) if !self.skills.is_empty() => self.execute_skill(run, &call.operation, args)?,

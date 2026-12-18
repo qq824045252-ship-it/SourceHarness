@@ -804,7 +804,9 @@ fn run_session_loop(
                         &mut session.journal,
                         run,
                         &op,
-                        &json!({"to_event": to_event, "dry_run": dry_run}),
+                        // `initiated_by` is the marker the next `checkpoint()` reads to tell
+                        // this user-triggered rollback apart from the model's own tool call.
+                        &json!({"to_event": to_event, "dry_run": dry_run, "initiated_by": "user"}),
                     ) {
                         Ok(mut res) => {
                             let status = if res["status"] == "ok" { "ok" } else { "error" };
