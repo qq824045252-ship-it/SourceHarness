@@ -1394,6 +1394,45 @@ mod tests {
         );
     }
 
+    fn content_length(headers: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(headers);
+        for line in text.lines().skip(1) {
+            let Some((name, value)) = line.split_once(':') else { continue; };
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return value.trim().parse().unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    /// Read the complete HTTP request, headers plus the body advertised by
+    /// `Content-Length`. Closing a socket with unread POST bytes queued makes
+    /// Linux send RST, which the client retries and which consumes the next
+    /// scripted mock response.
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut request_end = None;
+        loop {
+            if let Some(end) = request_end {
+                if buf.len() >= end { return; }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if request_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            request_end = Some(pos + 4 + content_length(&buf[..pos]));
+                        }
+                    }
+                    if buf.len() > 1024 * 1024 { return; }
+                }
+            }
+        }
+    }
+
     fn spawn_mock_sse_server(responses: Vec<String>) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -1404,8 +1443,7 @@ mod tests {
             for reply_text in responses {
                 let Ok((mut stream, _)) = listener.accept() else { break };
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let mut req_buf = vec![0u8; 65536];
-                let _ = stream.read(&mut req_buf);
+                read_http_request(&mut stream);
                 let payload = json!({
                     "type": "response.completed",
                     "response": {
@@ -1426,6 +1464,12 @@ mod tests {
                 );
                 let _ = stream.write_all(http.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                // The full request was consumed above; a short drain lets the
+                // client close its side without delaying the next accept.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                let mut drain = [0u8; 256];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
         (format!("http://{addr}/v1"), handle)

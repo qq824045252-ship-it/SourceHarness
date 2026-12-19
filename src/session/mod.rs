@@ -22,6 +22,8 @@ mod serve;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+mod path_tests;
+#[cfg(test)]
 mod rollback_notice_tests;
 #[cfg(test)]
 mod tests;

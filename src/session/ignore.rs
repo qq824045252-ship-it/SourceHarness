@@ -17,14 +17,39 @@ struct Rule {
     directory_only: bool,
 }
 
-const BUILT_IN: [&str; 22] = [
-    ".git", ".sourceharness", "target", ".env", ".env.local", "node_modules", "__pycache__", ".venv", "venv", "dist", "build",
-    ".pytest_cache", ".mypy_cache", ".next", "coverage", ".idea",
-    // Production/build trees seen in real workspaces. Without these every exec
-    // snapshot hashed and retained multi-GB output directories (out/ alone was
-    // 229 GB in the evaluated workspace), and directory scans timed out at 303 s.
-    "out", "release", "vendor", "artifacts", ".cache", ".turbo",
+/// Directories that tools must neither read nor modify and snapshots skip.
+/// `target` stays reserved so build output is never editable as source.
+pub(super) const RESERVED_DIRS: &[&str] = &[
+    ".git", ".sourceharness", "target", ".env", ".env.local",
 ];
+
+/// Heavy build/dependency/output directories used by the exec recursive-scan
+/// guard and snapshot/traversal ignore lists.
+pub(super) const HEAVY_BUILD_DIRS: &[&str] = &[
+    "out", "release", "vendor", "artifacts", "target", "node_modules",
+    "dist", "build", ".venv", "venv", ".next", ".cache", ".turbo",
+];
+
+/// Cache/IDE directories ignored during capture traversal but never treated as
+/// heavy build directories by the exec scan guard.
+pub(super) const CAPTURE_EXTRA_IGNORED: &[&str] = &[
+    "__pycache__", ".pytest_cache", ".mypy_cache", "coverage", ".idea",
+];
+
+pub(super) fn is_reserved_name(part: &str) -> bool {
+    RESERVED_DIRS.iter().any(|reserved| part.eq_ignore_ascii_case(reserved))
+        || part.starts_with(".sourceharness-write-")
+}
+
+pub(super) fn is_heavy_build_dir(part: &str) -> bool {
+    HEAVY_BUILD_DIRS.iter().any(|heavy| part.eq_ignore_ascii_case(heavy))
+}
+
+pub(super) fn is_builtin_ignored(part: &str) -> bool {
+    is_reserved_name(part)
+        || is_heavy_build_dir(part)
+        || CAPTURE_EXTRA_IGNORED.iter().any(|extra| part.eq_ignore_ascii_case(extra))
+}
 
 /// Office applications drop transient lock files beside a document they hold
 /// open: Excel/WPS use `~$<name>`, LibreOffice uses `.~lock.<name>#`. They carry
@@ -48,7 +73,7 @@ impl Ignore {
 
     /// True when the relative path is excluded from capture.
     pub(super) fn ignored(&self, relative: &str, directory: bool) -> bool {
-        if relative.split('/').any(|part| BUILT_IN.iter().any(|reserved| part.eq_ignore_ascii_case(reserved))) {
+        if relative.split('/').any(is_builtin_ignored) {
             return true;
         }
         if !directory && is_transient_office_lock(relative) {
@@ -57,7 +82,7 @@ impl Ignore {
         self.ignored_by_gitignore(relative, directory)
     }
 
-    /// True when `.gitignore` rules alone exclude this path (excluding `BUILT_IN`).
+    /// True when `.gitignore` rules alone exclude this path (excluding built-ins).
     pub(super) fn ignored_by_gitignore(&self, relative: &str, directory: bool) -> bool {
         let mut ignored = false;
         for rule in &self.rules {
@@ -155,6 +180,23 @@ mod tests {
         assert!(!rules.ignored("crates/a/generated/readme.md", false));
         assert!(rules.ignored("target", true));
         assert!(rules.ignored("TARGET", true));
+    }
+
+    #[test]
+    fn builtin_dir_groups_keep_their_semantic_layers() {
+        assert!(is_reserved_name(".git"));
+        assert!(is_reserved_name(".sourceharness-write-probe"));
+        assert!(!is_reserved_name("build"));
+        assert!(is_reserved_name(".env.local"));
+        assert!(!is_reserved_name("dist"));
+        assert!(is_heavy_build_dir("build"));
+        assert!(is_heavy_build_dir("ARTIFACTS"));
+        assert!(!is_heavy_build_dir(".git"));
+        assert!(!is_heavy_build_dir("__pycache__"));
+        assert!(is_builtin_ignored("__pycache__"));
+        assert!(is_builtin_ignored(".git"));
+        assert!(is_builtin_ignored("out"));
+        assert!(!is_builtin_ignored("src"));
     }
 
     #[test]

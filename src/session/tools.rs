@@ -68,16 +68,11 @@ pub(super) fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, Value> {
 }
 
 fn reserved(part: &str) -> bool {
-    matches!(part.to_ascii_lowercase().as_str(), ".git" | ".sourceharness" | "target" | ".env" | ".env.local")
-        || part.starts_with(".sourceharness-write-")
+    super::ignore::is_reserved_name(part)
 }
 
 fn walk_ignored(part: &str) -> bool {
-    reserved(part)
-        || matches!(
-            part.to_ascii_lowercase().as_str(),
-            "node_modules" | "__pycache__" | ".venv" | "venv" | "dist" | "build" | ".pytest_cache" | ".mypy_cache"
-        )
+    super::ignore::is_builtin_ignored(part)
 }
 
 pub(crate) fn permitted(path: &Path) -> bool {
@@ -94,32 +89,64 @@ pub(crate) fn permitted(path: &Path) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResolvePath { Existing, MissingFile, MissingParents }
 
+fn outside_workspace_rejected(ctx: &WorkspaceContext, requested: &Path) -> Value {
+    if !requested.is_absolute() || requested.starts_with(ctx.root()) {
+        rejected(
+            "INVALID_PATH",
+            "Symlink target leaves the workspace root; edit/write only modify files inside the workspace root; use exec for external paths.",
+        )
+    } else {
+        rejected(
+            "INVALID_PATH",
+            "edit/write only modify files inside the workspace root; use exec for external paths.",
+        )
+    }
+}
+
 pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePath) -> Result<(PathBuf, String), Value> {
     let requested = Path::new(path);
-    if requested.is_absolute() || requested.components().any(|component| matches!(component, Component::ParentDir)) {
+    if requested.components().any(|component| matches!(component, Component::ParentDir)) {
         return Err(rejected(
             "INVALID_PATH",
             "edit/write only modify files inside the workspace root; use exec for external paths.",
         ));
     }
-    if path.is_empty() || !permitted(requested) {
+    if path.is_empty() || (!requested.is_absolute() && !permitted(requested)) {
         return Err(rejected("INVALID_PATH", "Use a relative workspace path outside reserved directories."));
     }
-    let candidate = ctx.root().join(requested);
+    let candidate = if requested.is_absolute() { requested.to_path_buf() } else { ctx.root().join(requested) };
     let canonical = match fs::symlink_metadata(&candidate) {
-        Ok(_) => crate::workspace::canonicalize_clean(&candidate),
-        Err(err) if mode != ResolvePath::Existing && err.kind() == io::ErrorKind::NotFound => {
-            let parent = candidate.parent().ok_or_else(|| rejected("INVALID_PATH", "Missing parent"))?;
-            let resolved = if mode == ResolvePath::MissingParents { resolve_missing_parent(parent) } else { crate::workspace::canonicalize_clean(parent) };
-            resolved.map(|p| p.join(candidate.file_name().unwrap_or_default()))
-        }
+        Ok(_) => crate::workspace::canonicalize_clean(&candidate)
+            .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(rejected("FILE_NOT_FOUND", "This workspace path is absent. Use write if the task calls for a new file."));
+            let parent = candidate.parent().ok_or_else(|| rejected("INVALID_PATH", "Missing parent"))?;
+            if mode == ResolvePath::Existing {
+                if requested.is_absolute() {
+                    let probe = crate::workspace::canonicalize_clean(parent)
+                        .or_else(|_| resolve_missing_parent(parent));
+                    if let Ok(probe) = probe {
+                        if !probe.starts_with(ctx.root()) {
+                            return Err(outside_workspace_rejected(ctx, requested));
+                        }
+                    }
+                }
+                return Err(rejected("FILE_NOT_FOUND", "This workspace path is absent. Use write if the task calls for a new file."));
+            }
+            let resolved = if mode == ResolvePath::MissingParents {
+                resolve_missing_parent(parent)
+            } else {
+                crate::workspace::canonicalize_clean(parent)
+            }
+            .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?;
+            if !resolved.starts_with(ctx.root()) {
+                return Err(outside_workspace_rejected(ctx, requested));
+            }
+            resolved.join(candidate.file_name().unwrap_or_default())
         }
-        Err(err) => Err(err),
-    }
-    .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?;
-    let relative = canonical.strip_prefix(ctx.root()).map_err(|_| rejected("INVALID_PATH", "Resolved target leaves the workspace."))?;
+        Err(err) => return Err(rejected("PATH_UNAVAILABLE", &err.to_string())),
+    };
+    let relative = canonical.strip_prefix(ctx.root())
+        .map_err(|_| outside_workspace_rejected(ctx, requested))?;
     if !permitted(relative) {
         return Err(rejected("INVALID_PATH", "Resolved target is in a reserved directory."));
     }
