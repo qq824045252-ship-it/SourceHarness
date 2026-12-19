@@ -61,12 +61,14 @@ fn edit_and_write_reject_absolute_paths_outside_workspace() {
     let result = edit(&ctx, &mut journal, existing.to_str().unwrap(), "external", "changed");
     assert_eq!(result["code"], "INVALID_PATH", "{result}");
     assert!(result["reason"].as_str().unwrap().contains("use exec"), "{result}");
+    assert!(result["reason"].as_str().unwrap().contains(&ctx.root().display().to_string()), "{result}");
     assert_eq!(fs::read_to_string(&existing).unwrap(), "external\n");
 
     let missing = sibling.join("nested/new.txt");
     let result = write_file(&ctx, &mut journal, missing.to_str().unwrap(), "x");
     assert_eq!(result["code"], "INVALID_PATH", "{result}");
     assert!(result["reason"].as_str().unwrap().contains("use exec"), "{result}");
+    assert!(result["reason"].as_str().unwrap().contains(&ctx.root().display().to_string()), "{result}");
     assert!(!sibling.join("nested").exists());
 
     let relative = read(
@@ -151,6 +153,7 @@ fn absolute_edit_rejects_a_symlink_that_leaves_the_workspace() {
     let result = edit(&ctx, &mut journal, link.to_str().unwrap(), "outside", "changed");
     assert_eq!(result["code"], "INVALID_PATH", "{result}");
     assert!(result["reason"].as_str().unwrap().contains("Symlink target leaves"), "{result}");
+    assert!(result["reason"].as_str().unwrap().contains(&ctx.root().display().to_string()), "{result}");
     assert_eq!(fs::read_to_string(&secret).unwrap(), "outside\n");
 }
 

@@ -90,17 +90,17 @@ pub(crate) fn permitted(path: &Path) -> bool {
 pub(super) enum ResolvePath { Existing, MissingFile, MissingParents }
 
 fn outside_workspace_rejected(ctx: &WorkspaceContext, requested: &Path) -> Value {
-    if !requested.is_absolute() || requested.starts_with(ctx.root()) {
-        rejected(
-            "INVALID_PATH",
-            "Symlink target leaves the workspace root; edit/write only modify files inside the workspace root; use exec for external paths.",
+    let root = ctx.root().display();
+    let message = if !requested.is_absolute() || requested.starts_with(ctx.root()) {
+        format!(
+            "Symlink target leaves the workspace root (`{root}`); edit/write only modify files inside the workspace root; use exec for external paths."
         )
     } else {
-        rejected(
-            "INVALID_PATH",
-            "edit/write only modify files inside the workspace root; use exec for external paths.",
+        format!(
+            "edit/write only modify files inside the workspace root (`{root}`); use exec for external paths."
         )
-    }
+    };
+    rejected("INVALID_PATH", &message)
 }
 
 pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePath) -> Result<(PathBuf, String), Value> {
@@ -108,7 +108,10 @@ pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePa
     if requested.components().any(|component| matches!(component, Component::ParentDir)) {
         return Err(rejected(
             "INVALID_PATH",
-            "edit/write only modify files inside the workspace root; use exec for external paths.",
+            &format!(
+                "edit/write only modify files inside the workspace root (`{}`); use exec for external paths.",
+                ctx.root().display()
+            ),
         ));
     }
     if path.is_empty() || (!requested.is_absolute() && !permitted(requested)) {

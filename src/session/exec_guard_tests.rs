@@ -112,6 +112,7 @@ fn exclusion_reply_suggests_only_the_active_command_syntax() {
 
     let grep = reason("grep -rn foo .");
     assert!(grep.contains("--exclude-dir=artifacts --exclude-dir=build"), "{grep}");
+    assert!(grep.contains("Narrow the target path"), "{grep}");
     assert!(!grep.contains("-g '!"), "{grep}");
     assert!(!grep.contains("-path ./"), "{grep}");
 

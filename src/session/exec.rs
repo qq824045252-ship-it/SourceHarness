@@ -76,7 +76,7 @@ fn excluded_directory_reply(scan: &IgnoredScan) -> Value {
         "status": "error",
         "code": "EXEC_IGNORED_DIRECTORY",
         "reason": format!(
-            "Recursive scan hits excluded directories ({listed}: VCS, build, vendor, or output) that workspace snapshots skip; scanning them can time out. Prefer `read(pattern=..., glob=...)` (it honors .gitignore), or {action}."
+            "Recursive scan hits excluded directories ({listed}: VCS, build, vendor, or output) that workspace snapshots skip; scanning them can time out. Narrow the target path to source subdirectories (e.g. `src/ tests/`), {action}, or use `read(pattern=..., glob=...)`."
         ),
         "directory": first,
         "directories": scan.directories.clone(),
