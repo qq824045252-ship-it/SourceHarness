@@ -1,5 +1,32 @@
 # Changelog
 
+## v3.1.0 — 2026-12-19
+
+### Added
+
+- TUI right sidebar branch tree: shows branch epochs, folds abandoned attempts
+  under their anchor, and shares the scroll column with the conversation log.
+- TUI process rows: contiguous Thinking and tool steps collapse into one
+  expandable `ProcessGroup` row with counts, tool breakdown, elapsed time, and
+  a live spinner; timeline navigation expands and scrolls to the hidden row.
+
+### Fixed
+
+- User rollbacks from the TUI are replayed into the model's next checkpoint as
+  a bounded Timeline Rollback Notice, so the model sees reverted paths without
+  breaking function-call pairing.
+- Context images: keep at most two inline `input_image` outputs active, prune
+  older ones to `read(result_ref)` notes, and exclude base64 payloads from the
+  hard byte budget; add a 1.5 MiB ceiling for carried transcripts.
+- Multi-file batch reads, progress nudge escalation, handoff handling, and
+  continuation prompts are tightened; cancelled runs continued with a user
+  message get a neutral prompt.
+- Scan guards honor negative `rg`/`grep` exclusions and report all scanned
+  heavy directories; workspace paths are accepted for edit/write/history with
+  symlink checks, and path errors name the canonical workspace root.
+- `EXEC_WITHOUT_PROGRESS` now survives intervening exit-0 non-mutating exec
+  calls until real workspace changes or passing checks occur.
+
 ## v3.0.1 — 2026-12-16
 
 ### Fixed
