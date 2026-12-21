@@ -26,6 +26,56 @@ from pathlib import Path
 MAX_ARG_BYTES = 4_000
 MAX_PREVIEW_BYTES = 1_000
 
+ERROR_CATEGORIES = (
+    "task_exec_failed",
+    "guard_path",
+    "timeout_or_cancel",
+    "edit_arg",
+    "infra_error",
+)
+TASK_EXEC_CODES = {"EXEC_FAILED"}
+GUARD_PATH_CODES = {"EXEC_IGNORED_DIRECTORY", "INVALID_PATH", "EXEC_BROAD_SCAN", "EXEC_SUITE_PIPE"}
+TIMEOUT_CANCEL_CODES = {"EXEC_TIMEOUT", "EXEC_CANCELLED"}
+EDIT_ARG_CODES = {
+    "TEXT_NOT_FOUND",
+    "INVALID_ARGUMENT",
+    "AMBIGUOUS_MATCH",
+    "OVERLAPPING_EDITS",
+    "NO_OP_EDIT",
+}
+
+
+def error_category(row: dict) -> str | None:
+    """Split task test failures from real harness friction in the summary."""
+    if row.get("status") != "error":
+        return None
+    code = row.get("code") or ""
+    if code in TASK_EXEC_CODES:
+        return "task_exec_failed"
+    if code in GUARD_PATH_CODES:
+        return "guard_path"
+    if code in TIMEOUT_CANCEL_CODES:
+        return "timeout_or_cancel"
+    if code in EDIT_ARG_CODES:
+        return "edit_arg"
+    return "infra_error"
+
+
+def apply_row_summary(summary: dict, rows: list[dict]) -> None:
+    summary["calls"] = len(rows)
+    summary["errors"] = sum(1 for row in rows if row.get("status") == "error")
+    for category in ERROR_CATEGORIES:
+        summary[category] = 0
+    runs: dict[object, bool] = {}
+    for row in rows:
+        category = error_category(row)
+        if category:
+            summary[category] += 1
+        if row.get("run") is not None:
+            runs[row["run"]] = runs.get(row["run"], False) or category is not None
+    summary["runs"] = len(runs)
+    summary["clean_runs"] = sum(1 for dirty in runs.values() if not dirty)
+
 
 def open_session_db(session_dir: Path) -> sqlite3.Connection | None:
     db_path = session_dir / "session.db"
@@ -188,15 +238,14 @@ def collect_session(session_dir: Path) -> tuple[list[dict], dict]:
         "session": name,
         "title": title,
         "events": len(events),
-        "calls": len(rows),
         "tools": {},
-        "errors": sum(1 for row in rows if row.get("status") == "error"),
         "first_utc": iso(rows[0]["ms"]) if rows else "",
         "last_utc": iso(rows[-1]["ms"]) if rows else "",
     }
     for row in rows:
         tool = row.get("tool") or "?"
         summary["tools"][tool] = summary["tools"].get(tool, 0) + 1
+    apply_row_summary(summary, rows)
     if conn is not None:
         conn.close()
     return rows, summary
@@ -229,19 +278,28 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 def write_summary(path: Path, summaries: list[dict], outputs: list[tuple[str, int]]) -> None:
     total = sum(item["calls"] for item in summaries)
+    totals = {category: sum(item.get(category, 0) for item in summaries) for category in ERROR_CATEGORIES}
     lines = [
         "# Tool call export",
         "",
         f"- sessions: {len(summaries)}",
         f"- tool calls: {total}",
+        f"- errors: {sum(item['errors'] for item in summaries)}"
+        f" (task_exec_failed {totals['task_exec_failed']}, guard_path {totals['guard_path']},"
+        f" timeout_or_cancel {totals['timeout_or_cancel']}, edit_arg {totals['edit_arg']},"
+        f" infra_error {totals['infra_error']}; EXEC_FAILED is task feedback, not harness friction)",
         "",
-        "| session | calls | errors | tools | window (UTC) |",
-        "| --- | ---: | ---: | --- | --- |",
+        "| session | calls | runs | clean runs | errors | task_exec_failed | guard_path | timeout_or_cancel | edit_arg | infra_error | tools | window (UTC) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     for item in summaries:
         tools = ", ".join(f"{name} {count}" for name, count in sorted(item["tools"].items()))
         window = f"{item['first_utc']} → {item['last_utc']}" if item["calls"] else ""
-        lines.append(f"| {item['session']} | {item['calls']} | {item['errors']} | {tools} | {window} |")
+        lines.append(
+            f"| {item['session']} | {item['calls']} | {item['runs']} | {item['clean_runs']} | {item['errors']} |"
+            f" {item['task_exec_failed']} | {item['guard_path']} | {item['timeout_or_cancel']} |"
+            f" {item['edit_arg']} | {item['infra_error']} | {tools} | {window} |"
+        )
     lines += ["", "## Files", ""]
     for name, size in outputs:
         lines.append(f"- `{name}` ({size:,} bytes)")
@@ -288,7 +346,7 @@ def main() -> int:
         rows, summary = collect_session(session_dir)
         if since_ms:
             rows = [row for row in rows if (row.get("ms") or 0) >= since_ms]
-            summary["calls"] = len(rows)
+            apply_row_summary(summary, rows)
         summaries.append(summary)
         all_rows.extend(rows)
         write_jsonl(Path(args.out) / f"{session_dir.name}.jsonl", rows)
