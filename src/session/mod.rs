@@ -83,7 +83,9 @@ pub struct Session {
     jobs: HashMap<String, JobEntry>,
     next_job: usize,
     vision_enabled: bool,
-    _workspace_lock: File,
+    /// The workspace run lock, retained only when an error/cancel return leaves
+    /// background jobs running; cleared once the last job is drained or killed.
+    workspace_lock: Option<File>,
 }
 
 #[derive(Debug)]
@@ -288,8 +290,6 @@ impl Session {
         if !canonical.starts_with(ctx.root().join(".sourceharness")) {
             return Err("Session storage must stay inside the workspace's .sourceharness directory".to_owned());
         }
-        let lock = lock::acquire(&ctx.root().join(".sourceharness/workspace.lock"), lock::SESSION_WAIT)
-            .map_err(|e| format!("Workspace already has an open SourceHarness session: {}", e.describe()))?;
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
         if validation::journal_snapshots_disabled(&journal) {
             ctx.disable_snapshots();
@@ -311,9 +311,17 @@ impl Session {
             ctx, journal, inbox, options, limits, agents_md, skills, mcp,
             cancel: Arc::new(AtomicBool::new(false)), jobs: HashMap::new(), next_job: 0,
             vision_enabled: true,
-            _workspace_lock: lock,
+            workspace_lock: None,
         };
-        tools::resume_changesets(&session.ctx, &mut session.journal)?;
+        if tools::has_pending_changeset(&session.journal) {
+            let recovery_lock = lock::acquire(
+                &session.ctx.root().join(".sourceharness/workspace.lock"),
+                lock::RUN_WAIT,
+            )
+            .map_err(|e| format!("Workspace already has an active SourceHarness run: {}", e.describe()))?;
+            tools::resume_changesets(&session.ctx, &mut session.journal)?;
+            drop(recovery_lock);
+        }
         let cp = session.checkpoint()?;
         if cp.run > 0 && cp.final_text.is_none() { session.inbox.lock()?.active_run = Some(cp.run); }
         session.next_job = session.journal.events.iter()
@@ -410,7 +418,39 @@ impl Session {
         self.run_with_start(client, Start::Continue(correction), observer, &mut || None)
     }
 
+    fn acquire_run_lock_with_wait(&mut self, wait: Duration) -> Result<File, String> {
+        if let Some(lock) = self.workspace_lock.take() {
+            return Ok(lock);
+        }
+        lock::acquire(&self.ctx.root().join(".sourceharness/workspace.lock"), wait)
+            .map_err(|e| format!("Workspace already has an active SourceHarness run: {}", e.describe()))
+    }
+
+    fn acquire_run_lock(&mut self) -> Result<File, String> {
+        self.acquire_run_lock_with_wait(lock::RUN_WAIT)
+    }
+
+    fn release_deferred_workspace_lock(&mut self) {
+        if self.jobs.is_empty() {
+            self.workspace_lock = None;
+        }
+    }
+
     fn run_with_start(
+        &mut self, client: &ResponsesClient, start: Start<'_>, observer: &mut dyn RunObserver,
+        poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
+    ) -> Result<String, String> {
+        let lock = self.acquire_run_lock()?;
+        let result = self.run_with_start_locked(client, start, observer, poll_steering);
+        // Background jobs may outlive an error/cancel return; keep the
+        // workspace lease until the last job is drained or killed.
+        if result.is_err() && !self.jobs.is_empty() {
+            self.workspace_lock = Some(lock);
+        }
+        result
+    }
+
+    fn run_with_start_locked(
         &mut self, client: &ResponsesClient, start: Start<'_>, observer: &mut dyn RunObserver,
         poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
     ) -> Result<String, String> {
@@ -1468,6 +1508,7 @@ impl Session {
             "status": receipt["status"], "exit_code": receipt["exit_code"],
             "timed_out": receipt["timed_out"],
         }))?;
+        self.release_deferred_workspace_lock();
         Ok(receipt)
     }
 
@@ -1530,6 +1571,7 @@ impl Session {
         for (_, mut entry) in self.jobs.drain() {
             let _ = entry.finish_or_kill();
         }
+        self.release_deferred_workspace_lock();
     }
 
     fn fold_text_output(&mut self, run: usize, source: Value, text: String) -> Result<Value, String> {

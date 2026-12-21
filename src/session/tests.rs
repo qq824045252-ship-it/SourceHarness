@@ -7,24 +7,31 @@ use super::journal::Journal;
 use serde_json::{json, Value};
 use std::fs;
 
-/// The bounded wait must not turn "workspace busy" into "workspace free".
-/// A guard that a live session is still holding has to be refused; only a
-/// guard that was just dropped may be waited out.
+/// Opening a session must not hold the workspace lock: several ACP windows
+/// share one workspace. The lock is taken per run, so a live guard still
+/// refuses a second run while an idle session leaves it free.
 #[test]
-fn a_live_session_still_blocks_a_second_open_of_the_same_workspace() {
+fn idle_sessions_share_the_workspace_until_a_run_takes_the_lock() {
     let root = tempfile::tempdir().unwrap();
-    let held = Session::open(root.path(), "work", Options::default()).unwrap();
-    let error = Session::open(root.path(), "other", Options::default())
-        .err()
-        .expect("a second session on a held workspace must be refused");
-    assert!(error.starts_with("Workspace already has an open SourceHarness session:"), "{error}");
+    let first = Session::open(root.path(), "work", Options::default()).unwrap();
+    let mut second = Session::open(root.path(), "other", Options::default())
+        .expect("idle sessions must coexist in one workspace");
+
+    let path = root.path().join(".sourceharness/workspace.lock");
+    let held = super::lock::acquire(&path, std::time::Duration::from_millis(80))
+        .expect("an idle session must leave the run lock free");
+    let error = second.acquire_run_lock_with_wait(std::time::Duration::from_millis(80))
+        .expect_err("a run must be refused while another holder owns the workspace lock");
+    assert!(error.starts_with("Workspace already has an active SourceHarness run:"), "{error}");
     drop(held);
 
-    // Once the first session drops, the same call succeeds without any retry
-    // loop above the API: the lock is released synchronously by the drop.
-    let reopened = Session::open(root.path(), "other", Options::default())
-        .expect("a dropped session must free the workspace immediately");
-    drop(reopened);
+    // Once the holder drops, the same call succeeds without any retry loop
+    // above the API: the lock is released synchronously by the drop.
+    let taken = second.acquire_run_lock_with_wait(std::time::Duration::from_secs(1))
+        .expect("a dropped lock must free the workspace immediately");
+    drop(taken);
+    drop(second);
+    drop(first);
 }
 
 #[test]

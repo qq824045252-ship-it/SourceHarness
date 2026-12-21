@@ -1,4 +1,4 @@
-use super::branch::{branch_session_with_held_lock, read_branch_info};
+use super::branch::{branch_session, read_branch_info};
 use super::events_out::{EventSink, JsonlObserver};
 use super::handoff;
 use super::inbox::InputInbox;
@@ -799,6 +799,24 @@ fn run_session_loop(
                         format!("{run}.0.rb{to_event}")
                     };
                     let action = if dry_run { "rollback_preview" } else { "rollback" };
+                    let _workspace_guard = if dry_run {
+                        None
+                    } else {
+                        match super::lock::acquire(
+                            &session.ctx.root().join(".sourceharness/workspace.lock"),
+                            super::lock::RUN_WAIT,
+                        ) {
+                            Ok(guard) => Some(guard),
+                            Err(err) => {
+                                observer.emit_timeline_action(
+                                    action,
+                                    "error",
+                                    json!({"error": format!("Workspace already has an active SourceHarness run: {}", err.describe())}),
+                                );
+                                continue;
+                            }
+                        }
+                    };
                     match rollback::run(
                         &session.ctx,
                         &mut session.journal,
@@ -840,7 +858,7 @@ fn run_session_loop(
                         continue;
                     }
                 };
-                match branch_session_with_held_lock(
+                match branch_session(
                     root,
                     &name,
                     &actual_name,

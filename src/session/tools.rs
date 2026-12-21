@@ -1636,18 +1636,25 @@ pub(super) fn apply_changeset(
     Ok(receipt)
 }
 
+fn pending_changeset(journal: &Journal) -> Option<(usize, Value)> {
+    journal.events.iter().find_map(|event| {
+        let operation = event.data["operation"].clone();
+        let done = journal.events.iter().any(|other| {
+            other.data["operation"] == operation
+                && (other.kind == "changeset_receipt"
+                    || (other.kind == "changeset_recovery" && other.data["status"] == "conflict"))
+        });
+        (event.kind == "changeset_intent" && !done).then(|| (event.run, event.data.clone()))
+    })
+}
+
+pub(super) fn has_pending_changeset(journal: &Journal) -> bool {
+    pending_changeset(journal).is_some()
+}
+
 pub(super) fn resume_changesets(ctx: &WorkspaceContext, journal: &mut Journal) -> Result<(), String> {
     loop {
-        let pending = journal.events.iter().find_map(|event| {
-            let operation = event.data["operation"].clone();
-            let done = journal.events.iter().any(|other| {
-                other.data["operation"] == operation
-                    && (other.kind == "changeset_receipt"
-                        || (other.kind == "changeset_recovery" && other.data["status"] == "conflict"))
-            });
-            (event.kind == "changeset_intent" && !done).then(|| (event.run, event.data.clone()))
-        });
-        let Some((run, intent)) = pending else { return Ok(()); };
+        let Some((run, intent)) = pending_changeset(journal) else { return Ok(()); };
         let operation = intent["operation"].as_str().unwrap_or_default().to_owned();
         let (mut receipts, mut applied) = (Vec::new(), Vec::new());
         let mut blocked = None;

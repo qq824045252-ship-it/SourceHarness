@@ -576,7 +576,7 @@ pub fn rebase_worker(main_root: &Path, worker_dir: &Path) -> Result<RebaseReport
     // Held for the whole rebase so a concurrent session cannot run tools against
     // a half-updated worker tree. Named `_`-prefixed because the guard is the
     // point: the binding only has to stay alive.
-    let _ws_lock = super::lock::acquire(&worker_ctx.root().join(".sourceharness/workspace.lock"), super::lock::SESSION_WAIT)
+    let _ws_lock = super::lock::acquire(&worker_ctx.root().join(".sourceharness/workspace.lock"), super::lock::RUN_WAIT)
         .map_err(|e| format!("Worker workspace is locked by an active session: {}", e.describe()))?;
 
     let main_blobs = main_ctx.root().join(".sourceharness/blobs");

@@ -33,32 +33,6 @@ pub fn branch_session(
     lesson: Option<&str>,
     restore_workspace: bool,
 ) -> Result<BranchInfo, String> {
-    branch_session_locked(root, from_session, to_session, to_event, lesson, restore_workspace, true)
-}
-
-/// Fork inside a process that already holds the workspace lock (the `serve` loop keeps it for the
-/// lifetime of the session). The lock is not re-acquired, so an interactive branch can restore the
-/// workspace without fighting the session that requested it; no other process can race it.
-pub(crate) fn branch_session_with_held_lock(
-    root: &Path,
-    from_session: &str,
-    to_session: &str,
-    to_event: usize,
-    lesson: Option<&str>,
-    restore_workspace: bool,
-) -> Result<BranchInfo, String> {
-    branch_session_locked(root, from_session, to_session, to_event, lesson, restore_workspace, false)
-}
-
-fn branch_session_locked(
-    root: &Path,
-    from_session: &str,
-    to_session: &str,
-    to_event: usize,
-    lesson: Option<&str>,
-    restore_workspace: bool,
-    acquire_workspace_lock: bool,
-) -> Result<BranchInfo, String> {
     if from_session == to_session {
         return Err("Target branch session name must differ from the source session.".to_owned());
     }
@@ -71,10 +45,10 @@ fn branch_session_locked(
     if to_dir.exists() {
         return Err(format!("Target branch session `{to_session}` already exists."));
     }
-    let _ws_lock = if restore_workspace && acquire_workspace_lock {
+    let _ws_lock = if restore_workspace {
         fs::create_dir_all(ctx.root().join(".sourceharness")).map_err(|e| e.to_string())?;
-        let lock = super::lock::acquire(&ctx.root().join(".sourceharness/workspace.lock"), super::lock::SESSION_WAIT)
-            .map_err(|e| format!("Workspace already has an open SourceHarness session: {}", e.describe()))?;
+        let lock = super::lock::acquire(&ctx.root().join(".sourceharness/workspace.lock"), super::lock::RUN_WAIT)
+            .map_err(|e| format!("Workspace already has an active SourceHarness run: {}", e.describe()))?;
         Some(lock)
     } else {
         None

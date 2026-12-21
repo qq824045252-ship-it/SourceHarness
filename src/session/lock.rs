@@ -10,10 +10,11 @@
 //! `working_set_preloads_*` reopen, 1 in ~20 full-suite runs).
 //!
 //! So the wait is bounded and explicit: a short poll loop turns, say, a
-//! concurrent fan-in merge into a transparent queue, while a genuine second
-//! interactive session still fails with its original message once the bound
-//! expires. Callers keep their own wording, because "workspace already has an
-//! open session" and "worker workspace is locked" are different user contracts.
+//! concurrent fan-in merge into a transparent queue, while a workspace whose
+//! run lock is genuinely held still fails with its original message once the
+//! bound expires. Callers keep their own wording, because "workspace already
+//! has an active run" and "worker workspace is locked" are different user
+//! contracts.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -23,11 +24,12 @@ use std::time::{Duration, Instant};
 /// How long a caller is willing to queue behind the current holder.
 pub(super) const LOCK_POLL: Duration = Duration::from_millis(25);
 
-/// Holding the workspace lock is what *defines* an open session, so a second
-/// `open` must outlast only the teardown of a session that just dropped. Two
-/// seconds is far longer than a field-drop and far shorter than a human
-/// deciding to retype a command.
-pub(super) const SESSION_WAIT: Duration = Duration::from_secs(2);
+/// The workspace lock is held per active run (and per workspace-mutating
+/// command), not for the lifetime of an open session, so idle ACP/serve
+/// sessions can share a workspace. The wait only has to outlast the teardown
+/// of a run that just dropped; two seconds is far longer than that and far
+/// shorter than a human deciding to retype a command.
+pub(super) const RUN_WAIT: Duration = Duration::from_secs(2);
 
 /// Merges hold the workspace lock across a manifest capture, then release it
 /// before running checks, so the wait only has to cover other merges.
@@ -93,13 +95,13 @@ mod tests {
     fn a_short_holder_is_waited_out_instead_of_failing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".sourceharness/workspace.lock");
-        let guard = acquire(&path, SESSION_WAIT).unwrap();
+        let guard = acquire(&path, RUN_WAIT).unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(120));
             drop(guard);
         });
         let started = Instant::now();
-        let taken = acquire(&path, SESSION_WAIT).expect("a released lock must be acquired");
+        let taken = acquire(&path, RUN_WAIT).expect("a released lock must be acquired");
         assert!(started.elapsed() >= Duration::from_millis(100), "{:?}", started.elapsed());
         drop(taken);
         release.join().unwrap();
@@ -109,7 +111,7 @@ mod tests {
     fn a_holder_that_outlasts_the_wait_reports_busy_not_io() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("held.lock");
-        let _guard = acquire(&path, SESSION_WAIT).unwrap();
+        let _guard = acquire(&path, RUN_WAIT).unwrap();
         let error = acquire(&path, Duration::from_millis(60)).expect_err("still held");
         assert!(matches!(error, LockError::Busy(_)), "{error:?}");
         assert!(error.describe().contains("would block"), "{}", error.describe());
@@ -120,7 +122,7 @@ mod tests {
         // The exact shape of the CI flake: close a session, immediately reopen.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.lock");
-        drop(acquire(&path, SESSION_WAIT).unwrap());
-        drop(acquire(&path, SESSION_WAIT).expect("a dropped guard must not leave the lock held"));
+        drop(acquire(&path, RUN_WAIT).unwrap());
+        drop(acquire(&path, RUN_WAIT).expect("a dropped guard must not leave the lock held"));
     }
 }

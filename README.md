@@ -146,12 +146,14 @@ cd scripts; python -B -m unittest discover -p "test_*.py"
 
 ### Concurrency
 
-One workspace lock (`.sourceharness/workspace.lock`) defines an open session, and a
-second session on a held workspace is still refused. Every lock goes through
+The workspace lock (`.sourceharness/workspace.lock`) is held per active run (and
+per workspace-mutating command such as a restoring branch or rollback), not for
+the lifetime of an open session: several ACP/serve sessions can stay open in one
+workspace while two runs never overlap. Every lock goes through
 `src/session/lock.rs`, which polls a bounded wait instead of failing on the first
-`try_lock` collision: a holder releases in milliseconds, so an overlap is a short
-queue, not an error. The bound is what makes the guarantee testable — a live
-session outlasts it and is rejected, a dropped one is free immediately.
+`try_lock` collision: a transient holder releases quickly, so an overlap is a
+short queue, not an error. The bound is what makes the guarantee testable — a
+live run outlasts it and is rejected, a dropped one is free immediately.
 
 The live-model checks below are run manually, since they need gateway credentials:
 
