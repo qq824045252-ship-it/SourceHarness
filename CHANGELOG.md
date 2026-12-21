@@ -1,5 +1,30 @@
 # Changelog
 
+## v3.1.1 — 2026-12-21
+
+### Changed
+
+- Workspace locking is now run-scoped: `Session::open` no longer holds
+  `.sourceharness/workspace.lock` for the lifetime of the session. Each run
+  acquires it and drops it on return, so multiple ACP/serve sessions can stay
+  open in one workspace while two runs never overlap. A restoring `branch`,
+  user-triggered `rollback`, and resumed `changeset` recovery take the same
+  lock around their workspace writes; a still-running background job keeps the
+  lease after an error/cancel return until it is drained or killed.
+
+### Fixed
+
+- An `edit` miss now searches every informative line of `old_text` (skipping
+  short generic punctuation) and uses the first line that appears 1–3 times in
+  the file as the nearby-source anchor, instead of giving up after the first
+  line.
+- `scripts/export_tool_calls.py` summary now splits errors into
+  `task_exec_failed`, `guard_path`, `timeout_or_cancel`, `edit_arg`, and
+  `infra_error`, and reports `runs` / `clean_runs` so `EXEC_FAILED` test
+  feedback no longer reads as harness friction.
+- `EXEC_SUITE_PIPE` guidance now also asks the model to split compound
+  commands into separate `exec` calls.
+
 ## v3.1.0 — 2026-12-19
 
 ### Added
