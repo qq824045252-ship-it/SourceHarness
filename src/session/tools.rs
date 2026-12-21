@@ -1414,17 +1414,32 @@ fn missing_text_error(old: &str, needle: &str) -> Value {
             return error;
         }
     }
-    if let Some(anchor) = needle.lines().map(str::trim).find(|l| !l.is_empty()) {
-        let (mut total, mut hits) = (0usize, Vec::new());
-        for (idx, line) in old.lines().enumerate() {
-            total = idx + 1;
-            if line.trim().contains(anchor) && hits.len() < 3 { hits.push(idx + 1); }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let mut selected = None;
+    for raw in needle.lines() {
+        let anchor = raw.trim();
+        if anchor.chars().count() < 3
+            || !anchor.chars().any(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
         }
-        if let Some(&first) = hits.first() {
-            error["anchor_lines"] = json!(hits);
-            error["candidate_range"] = json!({"start_line": first.saturating_sub(2).max(1), "end_line": (first + 2).min(total.max(1))});
-            attach_edit_context(&mut error, old, &hits);
+        let mut hits = Vec::new();
+        for (idx, line) in old_lines.iter().enumerate() {
+            if line.trim().contains(anchor) {
+                hits.push(idx + 1);
+                if hits.len() > 3 { break; }
+            }
         }
+        if !hits.is_empty() && hits.len() <= 3 {
+            selected = Some(hits);
+            break;
+        }
+    }
+    if let Some(hits) = selected {
+        let first = hits[0];
+        error["anchor_lines"] = json!(hits);
+        error["candidate_range"] = json!({"start_line": first.saturating_sub(2).max(1), "end_line": (first + 2).min(old_lines.len().max(1))});
+        attach_edit_context(&mut error, old, &hits);
     }
     error
 }

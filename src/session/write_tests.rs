@@ -139,6 +139,30 @@ fn edit_text_auto_preserves_crlf_diagnoses_anchors_and_warns_dropped_newline() {
 }
 
 #[test]
+fn edit_miss_scans_later_needle_lines_for_a_unique_anchor() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+    fs::write(
+        root.path().join("service.cfg"),
+        "header\n[primary]\ntimeout=30\nretries=2\n",
+    ).unwrap();
+    // The first two lines of old_text changed; the third still anchors the range.
+    let err = compact::modify(
+        &ctx, &mut journal, 1, "1.1.1", "edit",
+        &json!({"path":"service.cfg","changes":[{
+            "old_text":"[old]\ntimeout=99\nretries=2",
+            "new_text":"retries=3"
+        }]}),
+    ).unwrap();
+    assert_eq!(err["code"], "TEXT_NOT_FOUND");
+    assert_eq!(err["anchor_lines"], json!([4]));
+    let context = err["context"].as_str().expect("anchor context");
+    assert!(context.contains("retries=2"), "{err}");
+    assert!(context.contains("Nearby source (line numbers):"), "{err}");
+}
+
+#[test]
 fn normal_no_op_edit_is_rejected_without_creating_intent() {
     let root = tempfile::tempdir().unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();

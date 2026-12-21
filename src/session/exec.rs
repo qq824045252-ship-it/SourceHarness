@@ -353,7 +353,7 @@ fn suite_pipe_reply(shape: &str) -> Value {
         "status": "error",
         "code": "EXEC_SUITE_PIPE",
         "reason": format!(
-            "`{shape}` truncates the suite summary before exec can distill it: aggregate `test result:` lines are lost and the suite usually gets rerun in full. Remove the head/tail pipe — exec distills cargo/pytest/unittest summaries automatically and keeps the full log behind result_ref — or pass allow_suite_pipe=true if the truncation is intentional."
+            "`{shape}` truncates the suite summary before exec can distill it: aggregate `test result:` lines are lost and the suite usually gets rerun in full. Remove the head/tail pipe — exec distills cargo/pytest/unittest summaries automatically and keeps the full log behind result_ref — or pass allow_suite_pipe=true if the truncation is intentional. Split compound commands into separate exec calls so each suite keeps its own summary."
         ),
     })
 }
