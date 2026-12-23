@@ -7,7 +7,6 @@ fn cmd(command: &str) -> Args {
         timeout_seconds: None,
         stdin: None,
         allow_large_scan: false,
-        allow_suite_pipe: false,
         background: false,
     }
 }

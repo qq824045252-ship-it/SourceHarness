@@ -176,3 +176,29 @@ fn normal_no_op_edit_is_rejected_without_creating_intent() {
     assert_eq!(res["code"], "NO_OP_EDIT");
     assert!(!journal.events.iter().any(|e| e.kind == "edit_intent"));
 }
+
+#[test]
+fn edit_files_without_changes_names_the_expected_shape() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+    fs::write(root.path().join("a.txt"), "old\n").unwrap();
+    let result = compact::modify(
+        &ctx, &mut journal, 1, "1.1.1", "edit",
+        &json!({"files": [{"path": "a.txt", "old_text": "old", "new_text": "new"}]}),
+    ).unwrap();
+    assert_eq!(result["code"], "INVALID_ARGUMENT", "{result}");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(reason.contains("changes array"), "{reason}");
+    assert!(reason.contains("\"path\":\"...\""), "{reason}");
+    assert!(reason.contains("\"changes\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]"), "{reason}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "old\n");
+
+    let content_only = compact::modify(
+        &ctx, &mut journal, 1, "1.2.1", "edit",
+        &json!({"files": [{"path": "a.txt", "content": "new\n"}]}),
+    ).unwrap();
+    assert_eq!(content_only["code"], "INVALID_ARGUMENT", "{content_only}");
+    assert!(content_only["reason"].as_str().unwrap().contains("changes array"), "{content_only}");
+    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "old\n");
+}

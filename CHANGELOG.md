@@ -1,5 +1,64 @@
 # Changelog
 
+## v3.1.3 — 2026-12-23
+
+### Added
+
+- `read(paths=[...])` entries now accept an optional `:start-end` line-range
+  suffix, e.g. `paths=["src/decoder.rs:590-740", "src/history.rs:425-530"]`.
+  One flat batch call can read heterogeneous line ranges from multiple files
+  with no nested objects or extra parameters; a per-path suffix overrides the
+  batch's shared `start_line`/`end_line`, while line numbers, revisions,
+  dedup observations, and `force` keep working per file.
+
+### Tests
+
+- Added regression coverage for per-path line ranges, suffix override of
+  shared bounds, Windows drive paths, malformed range suffixes, out-of-range
+  `INVALID_RANGE` results, and stripped error paths.
+
+## v3.1.2 — 2026-12-21
+
+### Changed
+
+- Trimmed the model-facing tool surface while keeping permissive inputs and
+  `additionalProperties: true`: removed `exec.argv` from the schema and
+  description only (the backend still accepts direct argv and the CI corpus
+  keeps its 219 `argv` tasks), and removed `allow_suite_pipe`, `read.glob`,
+  `read.line_count`, and `edit.files[].content` end-to-end from the schema,
+  backend, tests, docs, and deterministic corpus. `edit.files[]` now requires
+  a `changes` array.
+- Session instructions no longer ask for the ineffective `prefer stdin over
+  heredocs` and `avoid cat/sed substitutes for read` rules; directory-search
+  wording now mentions only the remaining `pattern` option.
+- Targeted misspelling rejection without enabling `deny_unknown_fields`:
+  `exec.timeout_ms` (without `timeout_seconds`) and `exec.input` (without
+  `command`/`argv`) return `INVALID_ARGUMENT` pointing at `timeout_seconds` /
+  `command`, and `read.end_line_r` points at `end_line` instead of silently
+  reading to end of file. Missing `changes` on `edit.files[]` entries now
+  reports the standard `{"path":"...","changes":[{"old_text":"...","new_text":"..."}]}`
+  shape.
+- `scripts/export_tool_calls.py --since` now recomputes per-session tool
+  counts and the first/last timestamp window from the filtered rows.
+
+### Fixed
+
+- `write`/`edit` attempts targeting `/tmp/<name>` now return an `INVALID_PATH`
+  message that directs the model to keep temporary files inside the workspace
+  (for example `scripts/tmp-*`) and clean them up, rather than suggesting
+  `exec` as an external escape. Nested paths such as
+  `/tmp/<other-workspace>/...` keep the ordinary external-path message.
+- README, architecture, config-limits, and multi-root docs were synchronized
+  with the removed parameters and remaining search vocabulary.
+
+### Tests
+
+- Updated unit/integration tests and regenerated `scripts/harness_tasks.jsonl`
+  for the removed parameters, and added regression coverage for misspelled
+  argument errors, `/tmp` guidance, and missing `changes`; a path test moved
+  from `src/session/tests.rs` to `src/session/path_tests.rs` to keep
+  `tests.rs` under the 100 KiB tracked-file limit.
+
 ## v3.1.1 — 2026-12-21
 
 ### Changed

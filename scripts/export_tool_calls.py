@@ -64,6 +64,12 @@ def error_category(row: dict) -> str | None:
 def apply_row_summary(summary: dict, rows: list[dict]) -> None:
     summary["calls"] = len(rows)
     summary["errors"] = sum(1 for row in rows if row.get("status") == "error")
+    summary["tools"] = {}
+    for row in rows:
+        tool = row.get("tool") or "?"
+        summary["tools"][tool] = summary["tools"].get(tool, 0) + 1
+    summary["first_utc"] = iso(rows[0]["ms"]) if rows else ""
+    summary["last_utc"] = iso(rows[-1]["ms"]) if rows else ""
     for category in ERROR_CATEGORIES:
         summary[category] = 0
     runs: dict[object, bool] = {}
@@ -238,13 +244,7 @@ def collect_session(session_dir: Path) -> tuple[list[dict], dict]:
         "session": name,
         "title": title,
         "events": len(events),
-        "tools": {},
-        "first_utc": iso(rows[0]["ms"]) if rows else "",
-        "last_utc": iso(rows[-1]["ms"]) if rows else "",
     }
-    for row in rows:
-        tool = row.get("tool") or "?"
-        summary["tools"][tool] = summary["tools"].get(tool, 0) + 1
     apply_row_summary(summary, rows)
     if conn is not None:
         conn.close()

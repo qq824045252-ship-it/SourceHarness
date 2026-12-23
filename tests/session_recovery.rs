@@ -922,7 +922,7 @@ fn resumes_an_applied_edit_and_retains_exact_old_content() {
         let (mut first, _) = listener.accept().unwrap();
         let initial = request(&mut first);
         assert_eq!(initial, failed);
-        respond(first, call("read_1", "read", json!({"path":"config.txt","start_line":1,"line_count":2})));
+        respond(first, call("read_1", "read", json!({"path":"config.txt","start_line":1,"end_line":2})));
 
         let (mut second, _) = listener.accept().unwrap();
         request(&mut second);
@@ -1169,8 +1169,8 @@ fn resumes_an_interrupted_changeset_and_finishes_every_file() {
         let (mut first, _) = listener.accept().unwrap();
         request(&mut first);
         respond(first, call("edit_1", "edit", json!({"files": [
-            {"path": "a.txt", "content": "a-v2\n"},
-            {"path": "b.txt", "content": "b-v2\n"},
+            {"path": "a.txt", "changes": [{"old_text": "a-v1", "new_text": "a-v2"}]},
+            {"path": "b.txt", "changes": [{"old_text": "b-v1", "new_text": "b-v2"}]},
         ]})));
         let (mut second, _) = listener.accept().unwrap();
         let resumed = request(&mut second);
@@ -1212,8 +1212,8 @@ fn refuses_to_finish_a_changeset_whose_file_moved_meanwhile() {
         let (mut first, _) = listener.accept().unwrap();
         request(&mut first);
         respond(first, call("edit_1", "edit", json!({"files": [
-            {"path": "a.txt", "content": "a-v2\n"},
-            {"path": "b.txt", "content": "b-v2\n"},
+            {"path": "a.txt", "changes": [{"old_text": "a-v1", "new_text": "a-v2"}]},
+            {"path": "b.txt", "changes": [{"old_text": "b-v1", "new_text": "b-v2"}]},
         ]})));
         let (mut second, _) = listener.accept().unwrap();
         let resumed = request(&mut second);

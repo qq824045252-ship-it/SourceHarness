@@ -14,8 +14,8 @@ macro_rules! instructions_with_host {
             "You are an autonomous agent working directly in the user's workspace (already cwd at workspace root). ",
             "Inspect relevant context before changing anything, and verify changes with builds, tests, or concrete checks when applicable. ",
             "Batch independent read-only inspections in parallel in a single turn. ",
-            "Prefer read for reading live files (workspace or absolute external paths), batch-reading known files (paths=[...]), directory listing, workspace search (pattern/glob), inspecting result_ref/history, and checking exact line numbers, line endings, and revisions before edit. ",
-            "Use exec for builds, tests, git, CLI tools, and scripts (prefer stdin over heredocs or temp files); avoid cat/sed substitutes for read, and avoid unsolicited live-desktop GUI/window/cursor manipulation or full-screen screenshots unless requested by the user. ",
+            "Prefer read for reading live files (workspace or absolute external paths), batch-reading known files (paths=[...]), directory listing, workspace search (pattern), inspecting result_ref/history, and checking exact line numbers, line endings, and revisions before edit. ",
+            "Use exec for builds, tests, git, CLI tools, and scripts, and avoid unsolicited live-desktop GUI/window/cursor manipulation or full-screen screenshots unless requested by the user. ",
             "Use edit for targeted changes to existing files and write for new files or full rewrites; clean up any temporary files you create. ",
             "Workspace files (including binary documents such as .xlsx/.docx) are checkpointed automatically—use rollback(paths=[...]) to undo bad edits instead of creating manual _bak copies. ",
             "If the user requests a strict output format, match it exactly; otherwise respond concisely with what changed and what was verified.",
@@ -53,31 +53,29 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
     #[cfg(windows)]
-    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of using heredocs (cat << EOF) or writing temporary scripts under /tmp or the workspace. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Piping cargo test/nextest, pytest, or unittest through head/tail is rejected (allow_suite_pipe=true overrides): exec distills suite summaries automatically, and the pipe would truncate the aggregate lines; other cargo subcommands piped into head stay allowed. A receipt's pipeline_stage_failures lists stages whose failure was masked by a later exit 0.";
+    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\"). Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Piping cargo test/nextest, pytest, or unittest through head/tail is rejected: exec distills suite summaries automatically, and the pipe would truncate the aggregate lines; other cargo subcommands piped into head stay allowed. A receipt's pipeline_stage_failures lists stages whose failure was masked by a later exit 0.";
     #[cfg(not(windows))]
-    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by /bin/sh with chains, pipes, redirections, ~, and globs) or optional argv=[\"program\", \"arg1\", ...] for direct execution of a single non-shell binary without shell quoting (never wrap bash/sh in argv). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\") instead of using heredocs (cat << EOF) or writing temporary scripts under /tmp or the workspace. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Piping cargo test/nextest, pytest, or unittest through head/tail is rejected (allow_suite_pipe=true overrides): exec distills suite summaries automatically, and the pipe would truncate the aggregate lines; other cargo subcommands piped into head stay allowed.";
+    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by /bin/sh with chains, pipes, redirections, ~, and globs). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\"). Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Piping cargo test/nextest, pytest, or unittest through head/tail is rejected: exec distills suite summaries automatically, and the pipe would truncate the aggregate lines; other cargo subcommands piped into head stay allowed.";
     let mut definitions = vec![
         // `read` leads: inspection is the first step of nearly every task, and
         // the order the tools are offered in nudges that choice.
-        definition("read", "Read a live file with exact line numbers and line endings (lf/crlf) before edit (workspace path or absolute external path), batch up to 32 known files via paths (optionally sharing start_line/end_line/line_count/force), inspect a local image (.png/.jpg/.webp) visually, read a saved result_ref, or pass history=true to view checkpoints, snapshots, edits, and exec/validate/rollback receipts. Unchanged live reads already in context return a compact pointer unless force=true. Also supports directory listing (path=\".\") and text search (pattern, regex, ignore_case, context_lines, glob).",
+        definition("read", "Read a live file with exact line numbers and line endings (lf/crlf) before edit (workspace path or absolute external path), batch up to 32 known files via paths (each entry may append :start-end for its own line range, e.g. paths=[\"src/a.rs:10-20\",\"src/b.rs:30-40\"]; shared start_line/end_line/force apply as defaults), inspect a local image (.png/.jpg/.webp) visually, read a saved result_ref, or pass history=true to view checkpoints, snapshots, edits, and exec/validate/rollback receipts. Unchanged live reads already in context return a compact pointer unless force=true. Also supports directory listing (path=\".\") and text search (pattern, regex, ignore_case, context_lines).",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
-                "context_lines":{"type":"integer","minimum":0,"maximum":5},"glob":text,"force":{"type":"boolean"},
-                "history":{"type":"boolean"},"start_line":line,"end_line":line,"line_count":line,"start_byte":byte,"end_byte":byte}), &[]),
+                "context_lines":{"type":"integer","minimum":0,"maximum":5},"force":{"type":"boolean"},
+                "history":{"type":"boolean"},"start_line":line,"end_line":line,"start_byte":byte,"end_byte":byte}), &[]),
         definition("exec", exec_desc,
             json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
-                "argv":{"type":"array","items":text,"minItems":1},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
                 "allow_large_scan":{"type":"boolean"},
-                "allow_suite_pipe":{"type":"boolean"},
                 "background":{"type":"boolean"},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
-        definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes|content}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
+        definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
             json!({"path":text,
                 "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
                 "files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":text,
                     "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
-                    "content":text},"required":["path"]}}}), &[]),
+                    },"required":["path","changes"]}}}), &[]),
         definition("write", "Create a new workspace UTF-8 file or replace a file completely. Prefer edit for targeted updates to existing files.",
             json!({"path":text,"content":text}), &["path","content"]),
         definition("rollback", "Undo edits and exec changes recorded in this session, including earlier runs, back to the latest passing validate or run start (or optional to_event). Optional paths restricts rollback to specific files; dry_run=true previews diffs without modifying files.",
@@ -103,9 +101,26 @@ struct ReadPaths { paths: Vec<String> }
 
 /// Options a batch read shares across every path. Byte offsets, search
 /// patterns, and history are single-target concerns and stay rejected.
-const BATCH_SHARED_OPTIONS: [&str; 4] = ["force", "start_line", "end_line", "line_count"];
+const BATCH_SHARED_OPTIONS: [&str; 3] = ["force", "start_line", "end_line"];
+
+/// Parse an optional `:start-end` suffix on a batch `paths` entry. Returns
+/// `None` when the suffix is absent or not a numeric line range so paths such
+/// as Windows drive paths stay intact.
+fn batch_line_suffix(raw: &str) -> Option<(&str, usize, usize)> {
+    let (path, suffix) = raw.rsplit_once(':')?;
+    if path.is_empty() { return None; }
+    let (start, end) = suffix.split_once('-')?;
+    if start.is_empty() || end.is_empty()
+        || !start.bytes().all(|b| b.is_ascii_digit())
+        || !end.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((path, start.parse().ok()?, end.parse().ok()?))
+}
 
 pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Value) -> Reply {
+    if let Some(error) = tools::miswritten_read_arg(args) { return Ok(error); }
     if args["paths"].is_null() {
         if !args["history"].is_null() && args["history"].as_bool().is_none() {
             return Ok(rejected("INVALID_ARGUMENT", "history must be a boolean."));
@@ -115,18 +130,26 @@ pub(super) fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ar
         }
         return read_one(ctx, journal, run, args);
     }
-    if ["path", "result_ref", "pattern", "regex", "ignore_case", "context_lines", "glob", "history", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
-        return Ok(rejected("INVALID_ARGUMENT", "Use paths with only force and line bounds (start_line, end_line, line_count) shared across files; other read options apply to a single path."));
+    if ["path", "result_ref", "pattern", "regex", "ignore_case", "context_lines", "history", "start_byte", "end_byte"].iter().any(|k| !args[*k].is_null()) {
+        return Ok(rejected("INVALID_ARGUMENT", "Use paths with only force and start_line/end_line shared across files; other read options apply to a single path."));
     }
     let batch: ReadPaths = match parse(args) { Ok(b) => b, Err(e) => return Ok(e) };
     if !(1..=MAX_READ_PATHS).contains(&batch.paths.len()) {
         return Ok(rejected("INVALID_ARGUMENT", &format!("Use paths with 1 to {MAX_READ_PATHS} workspace-relative paths.")));
     }
     let mut files = Vec::with_capacity(batch.paths.len());
-    for path in batch.paths {
+    for raw in batch.paths {
+        let (path, range) = match batch_line_suffix(&raw) {
+            Some((path, start, end)) => (path, Some((start, end))),
+            None => (raw.as_str(), None),
+        };
         let mut file_args = json!({"path": path});
         for key in BATCH_SHARED_OPTIONS {
             if !args[key].is_null() { file_args[key] = args[key].clone(); }
+        }
+        if let Some((start, end)) = range {
+            file_args["start_line"] = json!(start);
+            file_args["end_line"] = json!(end);
         }
         files.push(read_one(ctx, journal, run, &file_args)?);
     }
@@ -202,7 +225,7 @@ pub(super) fn validate(ctx: &WorkspaceContext, journal: &mut Journal, run: usize
 #[derive(Deserialize)]
 struct EditArgs { path: String, changes: Vec<TextChange> }
 #[derive(Deserialize)]
-struct FileEditArg { path: String, changes: Option<Vec<TextChange>>, content: Option<String> }
+struct FileEditArg { path: String, changes: Option<Vec<TextChange>> }
 #[derive(Deserialize)]
 struct MultiEditArgs { files: Vec<FileEditArg> }
 #[derive(Deserialize)]
@@ -217,11 +240,10 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
         let multi: MultiEditArgs = match parse(args) { Ok(a) => a, Err(e) => return Ok(e) };
         let mut items = Vec::with_capacity(multi.files.len());
         for entry in multi.files {
-            let edit = match (entry.changes, entry.content) {
-                (Some(changes), None) => Edit::Text(changes),
-                (None, Some(content)) => Edit::Write(content),
-                _ => return Ok(rejected("INVALID_ARGUMENT", "Each file entry in files must specify exactly one of changes or content.")),
+            let Some(changes) = entry.changes else {
+                return Ok(rejected("INVALID_ARGUMENT", "Each files entry needs a changes array, for example: {\"path\":\"...\",\"changes\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}."));
             };
+            let edit = Edit::Text(changes);
             let (target, rel) = match tools::workspace_path(ctx, &entry.path, ResolvePath::MissingParents) { Ok(v) => v, Err(e) => return Ok(e) };
             let expected = observed_revision(journal, &rel);
             items.push(ChangesetItem { target, path: rel, expected, edit });
@@ -726,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn read_respects_gitignore_and_glob_filter_in_directory_search() {
+    fn read_respects_gitignore_in_directory_search() {
         let (dir, ctx, mut journal) = test_ctx_and_journal();
         fs::write(dir.path().join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
         fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
@@ -746,18 +768,22 @@ mod tests {
         assert_eq!(searched["total_matches"], 2, "{searched}");
         assert!(!searched["content"].as_str().unwrap().contains("ignored_dir"));
 
-        let filtered = read(&ctx, &mut journal, 1, &json!({"path": ".", "pattern": "needle", "glob": "*.rs"})).unwrap();
-        assert_eq!(filtered["total_matches"], 1, "{filtered}");
-        assert!(filtered["content"].as_str().unwrap().contains("src/lib.rs"));
     }
 
     #[test]
-    fn definitions_include_line_count_and_glob_on_read() {
+    fn read_schema_omits_removed_parameters() {
         let defs = definitions(false, &RuntimeLimits::default());
         let read_def = defs.iter().find(|d| d["name"] == "read").unwrap();
         let props = &read_def["parameters"]["properties"];
-        assert!(props.get("line_count").is_some());
-        assert!(props.get("glob").is_some());
+        assert!(props.get("line_count").is_none());
+        assert!(props.get("glob").is_none());
+        let exec_def = defs.iter().find(|d| d["name"] == "exec").unwrap();
+        let exec_props = &exec_def["parameters"]["properties"];
+        assert!(exec_props.get("argv").is_none());
+        assert!(exec_props.get("allow_suite_pipe").is_none());
+        let edit_def = defs.iter().find(|d| d["name"] == "edit").unwrap();
+        let files_item = &edit_def["parameters"]["properties"]["files"]["items"];
+        assert!(files_item["properties"].get("content").is_none());
     }
 
     /// `read(path="r1023")` is a receipt reference, not a file. Telling the
@@ -907,7 +933,7 @@ mod tests {
         fs::write(dir.path().join("a.txt"), "a1\na2\na3\na4\n").unwrap();
         fs::write(dir.path().join("b.txt"), "b1\nb2\nb3\nb4\n").unwrap();
         let batch = read(&ctx, &mut journal, 1, &json!({
-            "paths": ["a.txt", "b.txt"], "start_line": 2, "line_count": 2
+            "paths": ["a.txt", "b.txt"], "start_line": 2, "end_line": 3
         })).unwrap();
         assert_eq!(batch["status"], "ok", "{batch}");
         let files = batch["files"].as_array().unwrap();
@@ -921,6 +947,65 @@ mod tests {
             "paths": ["a.txt"], "pattern": "a2"
         })).unwrap();
         assert_eq!(rejected["code"], "INVALID_ARGUMENT", "{rejected}");
+    }
+
+    #[test]
+    fn batch_read_supports_per_path_line_ranges() {
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::write(dir.path().join("a.txt"), "a1\na2\na3\na4\na5\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "b1\nb2\nb3\nb4\nb5\nb6\n").unwrap();
+        let batch = read(&ctx, &mut journal, 1, &json!({
+            "paths": ["a.txt:2-3", "b.txt:4-5"]
+        })).unwrap();
+        assert_eq!(batch["status"], "ok", "{batch}");
+        let files = batch["files"].as_array().unwrap();
+        assert_eq!(files[0]["source"]["path"], "a.txt", "{files:?}");
+        assert_eq!(files[0]["range"]["start_line"], 2, "{files:?}");
+        assert_eq!(files[0]["range"]["end_line"], 3, "{files:?}");
+        assert!(files[0]["revision"].is_string(), "{files:?}");
+        let a_text = files[0]["content"].as_str().unwrap();
+        assert!(a_text.contains("a2") && a_text.contains("a3"), "{a_text}");
+        assert!(!a_text.contains("a1") && !a_text.contains("a4"), "{a_text}");
+
+        assert_eq!(files[1]["source"]["path"], "b.txt", "{files:?}");
+        assert_eq!(files[1]["range"]["start_line"], 4, "{files:?}");
+        assert_eq!(files[1]["range"]["end_line"], 5, "{files:?}");
+        let b_text = files[1]["content"].as_str().unwrap();
+        assert!(b_text.contains("b4") && b_text.contains("b5"), "{b_text}");
+        assert!(!b_text.contains("b1") && !b_text.contains("b6"), "{b_text}");
+
+        // A per-path suffix overrides shared bounds only for that entry.
+        let mixed = read(&ctx, &mut journal, 1, &json!({
+            "paths": ["a.txt:4-5", "b.txt"], "start_line": 1, "end_line": 2
+        })).unwrap();
+        let mixed_files = mixed["files"].as_array().unwrap();
+        assert_eq!(mixed_files[0]["range"]["start_line"], 4, "{mixed}");
+        assert_eq!(mixed_files[0]["range"]["end_line"], 5, "{mixed}");
+        assert_eq!(mixed_files[1]["range"]["start_line"], 1, "{mixed}");
+        assert_eq!(mixed_files[1]["range"]["end_line"], 2, "{mixed}");
+        let rendered = present("read", &mixed, None);
+        let rendered = rendered.as_str().unwrap();
+        assert!(rendered.contains("a4") && rendered.contains("b1"), "{rendered}");
+    }
+
+    #[test]
+    fn batch_path_suffix_parser_handles_drive_paths_and_invalid_ranges() {
+        assert_eq!(super::batch_line_suffix("a.txt:2-5"), Some(("a.txt", 2, 5)));
+        assert_eq!(super::batch_line_suffix("C:\\src\\a.rs:10-20"), Some(("C:\\src\\a.rs", 10, 20)));
+        assert_eq!(super::batch_line_suffix("C:\\src\\a.rs"), None);
+        assert_eq!(super::batch_line_suffix("name:part.rs"), None);
+        assert_eq!(super::batch_line_suffix("a.txt:1-2-3"), None);
+
+        let (dir, ctx, mut journal) = test_ctx_and_journal();
+        fs::write(dir.path().join("a.txt"), "a1\na2\na3\n").unwrap();
+        for spec in ["a.txt:0-2", "a.txt:3-2"] {
+            let result = read(&ctx, &mut journal, 1, &json!({"paths": [spec]})).unwrap();
+            assert_eq!(result["code"], "READ_BATCH_FAILED", "{result}");
+            assert_eq!(result["files"][0]["code"], "INVALID_RANGE", "{result}");
+        }
+        let missing = read(&ctx, &mut journal, 1, &json!({"paths": ["missing.txt:1-2"]})).unwrap();
+        assert_eq!(missing["files"][0]["code"], "FILE_NOT_FOUND", "{missing}");
+        assert_eq!(missing["files"][0]["path"], "missing.txt", "{missing}");
     }
 
     #[test]
@@ -1191,9 +1276,10 @@ mod tests {
     fn instructions_prefer_read_for_inspection_and_scope_exec() {
         assert!(INSTRUCTIONS.contains("Prefer read for reading live files"));
         assert!(INSTRUCTIONS.contains("paths=[...]"));
-        assert!(INSTRUCTIONS.contains("pattern/glob"));
+        assert!(INSTRUCTIONS.contains("workspace search (pattern)"));
         assert!(INSTRUCTIONS.contains("result_ref/history"));
-        assert!(INSTRUCTIONS.contains("avoid cat/sed substitutes for read"));
+        assert!(!INSTRUCTIONS.contains("avoid cat/sed substitutes for read"));
+        assert!(!INSTRUCTIONS.contains("prefer stdin over heredocs"));
         assert!(INSTRUCTIONS.contains("GUI/window/cursor manipulation"));
     }
 }

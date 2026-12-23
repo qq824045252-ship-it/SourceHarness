@@ -76,7 +76,7 @@ fn excluded_directory_reply(scan: &IgnoredScan) -> Value {
         "status": "error",
         "code": "EXEC_IGNORED_DIRECTORY",
         "reason": format!(
-            "Recursive scan hits excluded directories ({listed}: VCS, build, vendor, or output) that workspace snapshots skip; scanning them can time out. Narrow the target path to source subdirectories (e.g. `src/ tests/`), {action}, or use `read(pattern=..., glob=...)`."
+            "Recursive scan hits excluded directories ({listed}: VCS, build, vendor, or output) that workspace snapshots skip; scanning them can time out. Narrow the target path to source subdirectories (e.g. `src/ tests/`), {action}, or use `read(pattern=...)`."
         ),
         "directory": first,
         "directories": scan.directories.clone(),
@@ -249,9 +249,25 @@ struct Args {
     #[serde(default)]
     allow_large_scan: bool,
     #[serde(default)]
-    allow_suite_pipe: bool,
-    #[serde(default)]
     background: bool,
+}
+
+/// Catch the two field names models actually type instead of the schema's
+/// `timeout_seconds` / `command`; permissive unknown fields stay ignored otherwise.
+fn miswritten_exec_arg(args: &Value) -> Option<Value> {
+    if !args["timeout_ms"].is_null() && args["timeout_seconds"].is_null() {
+        return Some(rejected(
+            "INVALID_ARGUMENT",
+            "Use `timeout_seconds` (not `timeout_ms`); `timeout_ms` was ignored and the default timeout would apply.",
+        ));
+    }
+    if !args["input"].is_null() && args["command"].is_null() && args["argv"].is_null() {
+        return Some(rejected(
+            "INVALID_ARGUMENT",
+            "Use `command` (shell string) instead of `input`.",
+        ));
+    }
+    None
 }
 
 /// True for a command segment that runs a test suite with aggregate summary
@@ -353,7 +369,7 @@ fn suite_pipe_reply(shape: &str) -> Value {
         "status": "error",
         "code": "EXEC_SUITE_PIPE",
         "reason": format!(
-            "`{shape}` truncates the suite summary before exec can distill it: aggregate `test result:` lines are lost and the suite usually gets rerun in full. Remove the head/tail pipe — exec distills cargo/pytest/unittest summaries automatically and keeps the full log behind result_ref — or pass allow_suite_pipe=true if the truncation is intentional. Split compound commands into separate exec calls so each suite keeps its own summary."
+            "`{shape}` truncates the suite summary before exec can distill it: aggregate `test result:` lines are lost and the suite usually gets rerun in full. Remove the head/tail pipe — exec distills cargo/pytest/unittest summaries automatically and keeps the full log behind result_ref. Split compound commands into separate exec calls so each suite keeps its own summary."
         ),
     })
 }
@@ -482,10 +498,8 @@ fn preflight_command(ctx: &WorkspaceContext, args: &Args) -> Option<Value> {
             return Some(excluded_directory_reply(&scan));
         }
     }
-    if !args.allow_suite_pipe {
-        if let Some(shape) = suite_pipe_truncation(args) {
-            return Some(suite_pipe_reply(&shape));
-        }
+    if let Some(shape) = suite_pipe_truncation(args) {
+        return Some(suite_pipe_reply(&shape));
     }
     if let Some(delimiter) = args.command.as_deref().and_then(unterminated_heredoc) {
         return Some(unterminated_heredoc_reply(&delimiter));
@@ -1304,6 +1318,7 @@ fn recursive_ignored_scan(ctx: &WorkspaceContext, args: &Args) -> Option<Ignored
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, args: &Value, observer: &mut dyn RunObserver, cancel: Option<&AtomicBool>, limits: &RuntimeLimits) -> Reply {
+    if let Some(error) = miswritten_exec_arg(args) { return Ok(error); }
     let args: Args = match parse(args) { Ok(args) => args, Err(error) => return Ok(error) };
     if args.background {
         return Ok(rejected("INVALID_ARGUMENT", "Background exec is started through the session job dispatcher."));
@@ -1559,6 +1574,7 @@ pub(super) struct ParallelExec {
 }
 
 pub(super) fn prepare_parallel(ctx: &WorkspaceContext, args: &Value, limits: &RuntimeLimits) -> Result<Option<ParallelExec>, Value> {
+    if let Some(error) = miswritten_exec_arg(args) { return Err(error); }
     let args: Args = parse(args)?;
     if args.background { return Ok(None); }
     if let Some(rejection) = preflight_command(ctx, &args) {
@@ -1627,6 +1643,7 @@ pub(super) fn run_parallel(
 pub(super) fn prepare_background(
     ctx: &WorkspaceContext, args: &Value, limits: &RuntimeLimits,
 ) -> Result<PreparedBackground, Value> {
+    if let Some(error) = miswritten_exec_arg(args) { return Err(error); }
     let args: Args = parse(args)?;
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
@@ -1841,13 +1858,13 @@ mod tests {
         let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
         let cmd = |s: &str| Args {
             command: Some(s.to_owned()), argv: None, timeout_seconds: None,
-            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+            stdin: None, allow_large_scan: false, background: false,
         };
 
         let argv_args = Args {
             command: None,
             argv: Some(vec!["du".to_owned(), "-sh".to_owned(), "out".to_owned()]),
-            timeout_seconds: None, stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+            timeout_seconds: None, stdin: None, allow_large_scan: false, background: false,
         };
         assert_eq!(scan_dirs(&ctx, &argv_args), dirs(&["out"]));
 
@@ -1926,7 +1943,7 @@ mod tests {
         let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
         let cmd = |s: &str| Args {
             command: Some(s.to_owned()), argv: None, timeout_seconds: None,
-            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+            stdin: None, allow_large_scan: false, background: false,
         };
 
         assert_eq!(
@@ -1946,14 +1963,14 @@ mod tests {
 
         let blocked = Args {
             command: Some("find / -name '*.go'".to_owned()), argv: None, timeout_seconds: None,
-            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+            stdin: None, allow_large_scan: false, background: false,
         };
         let reply = preflight_command(&ctx, &blocked).unwrap();
         assert_eq!(reply["code"], "EXEC_BROAD_SCAN", "{reply}");
 
         let allowed = Args {
             command: Some("find / -name '*.go'".to_owned()), argv: None, timeout_seconds: None,
-            stdin: None, allow_large_scan: true, allow_suite_pipe: false, background: false,
+            stdin: None, allow_large_scan: true, background: false,
         };
         assert!(preflight_command(&ctx, &allowed).is_none());
     }
@@ -1967,7 +1984,7 @@ mod tests {
         let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
         let cmd = |s: &str| Args {
             command: Some(s.to_owned()), argv: None, timeout_seconds: None,
-            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+            stdin: None, allow_large_scan: false, background: false,
         };
 
         // Quoted regexes are one token, not paths.
@@ -2069,6 +2086,8 @@ mod tests {
         let reason = err["reason"].as_str().unwrap();
         assert!(reason.contains("VCS"), "a VCS directory must not be called a build directory: {reason}");
         assert!(!reason.contains("build/vendor/output"), "{reason}");
+        assert!(reason.contains("read(pattern=...)"), "{reason}");
+        assert!(!reason.contains("glob="), "{reason}");
 
         let err = prepare_background(&ctx, &json!({"command": "du -sh out", "background": true}), &limits).unwrap_err();
         assert_eq!(err["code"], "EXEC_IGNORED_DIRECTORY", "{err}");
@@ -2083,7 +2102,7 @@ mod tests {
     fn suite_pipe_truncation_detection_is_narrow() {
         let cmd = |s: &str| Args {
             command: Some(s.to_owned()), argv: None, timeout_seconds: None,
-            stdin: None, allow_large_scan: false, allow_suite_pipe: false, background: false,
+            stdin: None, allow_large_scan: false, background: false,
         };
         // The 12-11 trace shapes: suite piped straight into tail/head.
         assert!(suite_pipe_truncation(&cmd("cargo test --workspace --all-targets 2>&1 | tail -35")).is_some());
@@ -2115,24 +2134,20 @@ mod tests {
         assert!(suite_pipe_truncation(&cmd("cargo test")).is_none());
         assert!(suite_pipe_truncation(&Args {
             command: None, argv: Some(vec!["cargo".to_owned(), "test".to_owned()]),
-            timeout_seconds: None, stdin: None, allow_large_scan: false,
-            allow_suite_pipe: false, background: false,
+            timeout_seconds: None, stdin: None, allow_large_scan: false, background: false,
         }).is_none());
     }
 
     #[test]
-    fn background_suite_pipe_is_rejected_before_spawn_unless_overridden() {
+    fn background_suite_pipe_is_rejected_before_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(dir.path())).unwrap();
         let limits = RuntimeLimits::default();
         let args = json!({"command": "cargo test 2>&1 | tail -40", "background": true});
         let err = prepare_background(&ctx, &args, &limits).unwrap_err();
         assert_eq!(err["code"], "EXEC_SUITE_PIPE", "{err}");
-        assert!(err["reason"].as_str().unwrap().contains("allow_suite_pipe=true"), "{err}");
-
-        let overridden = json!({"command": "cargo test 2>&1 | tail -40", "background": true, "allow_suite_pipe": true});
-        let prepared = prepare_background(&ctx, &overridden, &limits).unwrap();
-        assert_eq!(prepared.family, output::ToolFamily::Cargo);
+        assert!(err["reason"].as_str().unwrap().contains("Remove the head/tail pipe"), "{err}");
+        assert!(!err["reason"].as_str().unwrap().contains("allow_suite_pipe"), "{err}");
     }
 
     #[test]

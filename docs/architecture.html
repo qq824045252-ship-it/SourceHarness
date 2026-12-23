@@ -247,7 +247,7 @@
         <td>回滚：按 <code>to_event</code>（user / edit_receipt / changeset_receipt / exec_receipt /
             validation_receipt / rollback_receipt）定位、<code>paths</code> 作用域、<code>dry_run</code> 差异预览</td></tr>
     <tr><td class="file">session/exec.rs</td>
-        <td><code>exec</code> 工具包装：超时、stdin、套件管道预检（<code>cargo/pytest/unittest | tail/head</code> 拒绝，<code>allow_suite_pipe</code> 逃生）、<code>pipeline_stage_failures</code> 透出被末段 exit 0 掩盖的失败段、<code>before_workspace_revision</code> 记录</td></tr>
+        <td><code>exec</code> 工具包装：超时、stdin、套件管道预检（<code>cargo/pytest/unittest | tail/head</code> 拒绝）、<code>pipeline_stage_failures</code> 透出被末段 exit 0 掩盖的失败段、<code>before_workspace_revision</code> 记录</td></tr>
     <tr><td class="file">session/mini_shell/</td>
         <td>Windows 上的内置 POSIX mini-shell：<code>parser</code> 负责分词/展开，<code>eval</code> 负责内建、管道与回退</td></tr>
     <tr><td class="file">session/output.rs</td>
@@ -354,7 +354,7 @@
 <table>
   <thead><tr><th>工具</th><th>关键约束</th></tr></thead>
   <tbody>
-    <tr><td class="file">read</td><td>16 KiB 盲读页（带 outline 14 KiB）/ 48 KiB 指定范围 + 行/字节/行尾/<code>rN</code> 头部；支持 `.png`/`.jpg`/`.webp` 视觉读取（≤4 MiB，非视觉优雅降级）、批量最多 32 文件（可共享行范围）、按 <code>result_ref</code> 翻页、<code>history</code> 查看因果时间线，以及目录列举与文本/正则搜索</td></tr>
+    <tr><td class="file">read</td><td>16 KiB 盲读页（带 outline 14 KiB）/ 48 KiB 指定范围 + 行/字节/行尾/<code>rN</code> 头部；支持 `.png`/`.jpg`/`.webp` 视觉读取（≤4 MiB，非视觉优雅降级）、批量最多 32 文件（可共享行范围，单条路径可加 <code>:start-end</code> 指定独立行段）、按 <code>result_ref</code> 翻页、<code>history</code> 查看因果时间线，以及目录列举与文本/正则搜索</td></tr>
     <tr><td class="file">edit / write</td><td>单文件编辑与多文件原子变更集（全成功或全不生效）；必填锚点唯一匹配；自动保留 CRLF；冲突给统一 diff；空操作显式拒绝</td></tr>
     <tr><td class="file">exec</td><td>128 KiB 命令上限、可选 stdin ≤1 MiB、默认 300 s / 上限 1800 s 超时并清理整棵进程树、双流各 4 MiB 捕获</td></tr>
     <tr><td class="file">validate</td><td>只跑工作区外的 checker 配置；进程组超时清理；同 turn 内并行但日志按调用顺序记录</td></tr>

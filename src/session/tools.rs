@@ -28,11 +28,9 @@ struct ReadArgs {
     regex: Option<bool>,
     ignore_case: Option<bool>,
     context_lines: Option<usize>,
-    glob: Option<String>,
     force: Option<bool>,
     start_line: Option<usize>,
     end_line: Option<usize>,
-    line_count: Option<usize>,
     start_byte: Option<usize>,
     end_byte: Option<usize>,
 }
@@ -67,6 +65,18 @@ pub(super) fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, Value> {
     serde_json::from_value(args.clone()).map_err(|err| rejected("INVALID_ARGUMENT", &err.to_string()))
 }
 
+/// Catch the few field names models actually type instead of the schema's
+/// `end_line`; permissive unknown fields stay ignored otherwise.
+pub(super) fn miswritten_read_arg(args: &Value) -> Option<Value> {
+    if !args["end_line_r"].is_null() {
+        return Some(rejected(
+            "INVALID_ARGUMENT",
+            "Use `end_line` (not `end_line_r`) for a line range; `end_line_r` was ignored and the whole file would be read.",
+        ));
+    }
+    None
+}
+
 fn reserved(part: &str) -> bool {
     super::ignore::is_reserved_name(part)
 }
@@ -89,8 +99,34 @@ pub(crate) fn permitted(path: &Path) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResolvePath { Existing, MissingFile, MissingParents }
 
+fn is_tmp_path(ctx: &WorkspaceContext, path: &Path) -> bool {
+    // Only a direct scratch entry `/tmp/<name>` outside the workspace qualifies;
+    // nested paths such as `/tmp/<other-workspace>/...` are ordinary external paths.
+    if path.starts_with(ctx.root()) { return false; }
+    match path.strip_prefix("/tmp") {
+        Ok(rel) => {
+            let mut components = rel.components();
+            matches!((components.next(), components.next()), (Some(Component::Normal(_)), None))
+        }
+        Err(_) => false,
+    }
+}
+
+fn tmp_path_rejected(ctx: &WorkspaceContext) -> Value {
+    rejected(
+        "INVALID_PATH",
+        &format!(
+            "/tmp is outside the workspace root (`{}`). Write temporary scripts or files inside the workspace instead (for example `scripts/tmp-*`) and clean them up when done.",
+            ctx.root().display()
+        ),
+    )
+}
+
 fn outside_workspace_rejected(ctx: &WorkspaceContext, requested: &Path) -> Value {
     let root = ctx.root().display();
+    if is_tmp_path(ctx, requested) {
+        return tmp_path_rejected(ctx);
+    }
     let message = if !requested.is_absolute() || requested.starts_with(ctx.root()) {
         format!(
             "Symlink target leaves the workspace root (`{root}`); edit/write only modify files inside the workspace root; use exec for external paths."
@@ -105,6 +141,7 @@ fn outside_workspace_rejected(ctx: &WorkspaceContext, requested: &Path) -> Value
 
 pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePath) -> Result<(PathBuf, String), Value> {
     let requested = Path::new(path);
+    if is_tmp_path(ctx, requested) { return Err(tmp_path_rejected(ctx)); }
     if requested.components().any(|component| matches!(component, Component::ParentDir)) {
         return Err(rejected(
             "INVALID_PATH",
@@ -251,20 +288,6 @@ fn walk_in(
     }
     files.sort();
     Ok((files, WalkStop::Complete))
-}
-
-fn glob_filter_matches(pattern: &str, rel: &str) -> bool {
-    let target = if pattern.contains('/') { rel } else { rel.rsplit('/').next().unwrap_or(rel) };
-    let (pat, txt): (Vec<char>, Vec<char>) = (pattern.chars().collect(), target.chars().collect());
-    let (mut p, mut t, mut star, mut mt) = (0usize, 0usize, None, 0usize);
-    while t < txt.len() {
-        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) { p += 1; t += 1; }
-        else if p < pat.len() && pat[p] == '*' { star = Some(p); mt = t; p += 1; }
-        else if let Some(s) = star { p = s + 1; mt += 1; t = mt; }
-        else { return false; }
-    }
-    while p < pat.len() && pat[p] == '*' { p += 1; }
-    p == pat.len()
 }
 
 fn file_bytes_raw(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Value> {
@@ -692,11 +715,11 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs, journal: &Journal
     };
     let lines = line_offsets(text);
     let count = lines.len() - 1;
-    let user = match (args.start_line, args.end_line, args.line_count, args.start_byte, args.end_byte) {
-        (None, None, None, start, end) => Some((start.unwrap_or(0), end.unwrap_or(text.len()))),
-        (start, end, page, None, None) if end.is_none() || page.is_none() => {
+    let user = match (args.start_line, args.end_line, args.start_byte, args.end_byte) {
+        (None, None, start, end) => Some((start.unwrap_or(0), end.unwrap_or(text.len()))),
+        (start, end, None, None) => {
             let start = start.unwrap_or(1);
-            let end = end.unwrap_or_else(|| page.map_or(count, |n| start.saturating_sub(1).saturating_add(n))).min(count);
+            let end = end.unwrap_or(count).min(count);
             (start > 0 && end >= start).then(|| lines.get(start - 1).zip(lines.get(end)).map(|(&a, &b)| (a, b))).flatten()
         }
         _ => None,
@@ -705,7 +728,7 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs, journal: &Journal
         let mut error = rejected("INVALID_RANGE", if args.end_byte.is_some_and(|byte| byte > text.len()) {
             "end_byte is beyond the file. Use total_bytes or omit end_byte to read to the end."
         } else {
-            "Use valid source bounds. Choose end_line or line_count for line reads, or use byte offsets."
+            "Use valid source bounds. Choose end_line for line reads, or use byte offsets."
         });
         error["result_ref"] = json!(artifact.result_ref);
         error["revision"] = json!(artifact.revision);
@@ -716,7 +739,6 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs, journal: &Journal
     let (eol, trailing_newline) = (detect_eol(text), text.ends_with('\n'));
     let has_explicit_range = args.start_line.is_some()
         || args.end_line.is_some()
-        || args.line_count.is_some()
         || args.start_byte.is_some()
         || args.end_byte.is_some();
     let is_full_workspace_read = artifact.source["kind"] == "workspace"
@@ -847,6 +869,7 @@ fn format_directory_listing(ctx: &WorkspaceContext, dir: &Path, entries: &[PathB
 }
 
 pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Value) -> Reply {
+    if let Some(error) = miswritten_read_arg(args) { return Ok(error); }
     let args: ReadArgs = match parse(args) { Ok(v) => v, Err(err) => return Ok(err) };
     if args.pattern.is_some() { return read_search(ctx, journal, run, &args); }
     let mut dir_meta = None;
@@ -854,7 +877,6 @@ pub fn read(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
     let mut lossy_replacements = None;
     let has_text_range = args.start_line.is_some()
         || args.end_line.is_some()
-        || args.line_count.is_some()
         || args.start_byte.is_some()
         || args.end_byte.is_some();
     let artifact = match (&args.path, &args.result_ref) {
@@ -1009,12 +1031,8 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
             if file.is_dir() {
                 let ignore = super::ignore::Ignore::read(ctx.root());
                 let (files, _) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore, None)?;
-                let glob_pat = args.glob.as_deref().map(str::trim).filter(|g| !g.is_empty());
                 for f in files {
                     let disp = ctx.relative_display(&f);
-                    if let Some(gp) = glob_pat {
-                        if !glob_filter_matches(gp, &disp) { continue; }
-                    }
                     if let Ok(Some(bytes)) = file_bytes(&f, ctx.config().max_file_bytes) {
                         if let Ok(s) = std::str::from_utf8(&bytes) {
                             scan_text(&disp, s, MAX_HITS_PER_FILE_IN_DIR);
@@ -1092,8 +1110,8 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
     let art = journal.artifact(run, json!({"kind": "search", "path": label, "pattern": pat}), body.as_bytes())?;
     let mut res = read_page(body.as_bytes(), &art, &ReadArgs {
         path: None, result_ref: None, pattern: None, regex: None, ignore_case: None,
-        context_lines: None, glob: None, force: None,
-        start_line: None, end_line: None, line_count: None, start_byte: None, end_byte: None,
+        context_lines: None, force: None,
+        start_line: None, end_line: None, start_byte: None, end_byte: None,
     }, journal)?;
     res["total_matches"] = json!(total);
     res["files_matched"] = json!(file_counts.len());

@@ -1,6 +1,6 @@
 # SourceHarness 限制参数修改指南
 
-版本基准：`source_harness 3.1.1`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
+版本基准：`source_harness 3.1.3`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
 
 ## 1. 改哪里
 
@@ -81,7 +81,7 @@
 | 单次工具响应硬预算 | 131072 字节（128 KiB） | `src/budget.rs` `MAX_RESPONSE_BYTES` |
 | 搜索结果单条摘要 | 600 字节 | `src/budget.rs` `MAX_HIT_TEXT_BYTES` |
 | 大响应折叠阈值（skill/mcp 转 artifact + 截断预览） | 65536 字节（64 KiB） | `src/session/mod.rs` `INLINE_LIMIT` |
-| read 单页内容（盲读 16 KiB，带 outline 时 14 KiB；指定范围精准读 48 KiB；批量读总预算 32 KiB，`paths` 可共享 `start_line`/`end_line`/`line_count`/`force`） | 16 / 48 / 32 KiB | `src/session/tools.rs` / `src/session/compact.rs` |
+| read 单页内容（盲读 16 KiB，带 outline 时 14 KiB；指定范围精准读 48 KiB；批量读总预算 32 KiB，`paths` 可共享 `start_line`/`end_line`/`force`，每条路径还可加 `:start-end` 指定独立行段） | 16 / 48 / 32 KiB | `src/session/tools.rs` / `src/session/compact.rs` |
 | exec / validate 输出预览上限（成功 8 KiB + cargo/pytest 摘要；失败 >6 KiB 触发 L2 提炼，上限 16 KiB） | 8 / 6 / 16 KiB | `src/session/output.rs` |
 | exec 命令字符串上限 | 131072 字节（128 KiB） | `src/session/exec.rs` `MAX_COMMAND_BYTES` |
 | exec stdin 上限 | 1048576 字节（1 MiB） | `src/session/exec.rs` `MAX_STDIN_BYTES` |

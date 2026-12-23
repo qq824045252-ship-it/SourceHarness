@@ -85,7 +85,7 @@ fn pages_an_oversized_utf8_line_after_the_live_file_changes() {
     fs::write(&path, format!("start\r\n{long}end\r\n")).unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
-    let mut reply = read(&ctx, &mut journal, 1, &json!({"path":"output.txt","start_line":2,"line_count":1})).unwrap();
+    let mut reply = read(&ctx, &mut journal, 1, &json!({"path":"output.txt","start_line":2,"end_line":2})).unwrap();
     assert_eq!(reply["delivery"], "folded");
     fs::write(path, "new version").unwrap();
     let rev = reply["revision"].clone();
@@ -259,18 +259,19 @@ fn atomic_multi_file_edit_preflight_and_arbitrary_event_rollback() {
     assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=1\n");
 
     // Atomic 3-file changeset succeeds and commits all files together.
+    fs::write(root.path().join("c.txt"), "c=1\n").unwrap();
     let ok = compact::modify(&ctx, &mut journal, 1, "1.2.1", "edit", &json!({
         "files": [
             {"path": "a.txt", "changes": [{"old_text": "a=1", "new_text": "a=2"}]},
             {"path": "b.txt", "changes": [{"old_text": "b=1", "new_text": "b=2"}]},
-            {"path": "c.txt", "content": "c=1\n"}
+            {"path": "c.txt", "changes": [{"old_text": "c=1", "new_text": "c=2"}]}
         ]
     })).unwrap();
     assert_eq!(ok["status"], "ok", "{ok}");
     let tx_seq = journal.events.iter().rev().find(|e| e.kind == "changeset_receipt").unwrap().seq;
     let presented = compact::present("edit", &ok, None).as_str().unwrap().to_owned();
     assert!(presented.starts_with("Edited 3 files (tx 1.2.1):"), "{presented}");
-    assert_eq!(fs::read_to_string(root.path().join("c.txt")).unwrap(), "c=1\n");
+    assert_eq!(fs::read_to_string(root.path().join("c.txt")).unwrap(), "c=2\n");
 
     // Follow-up single edit on a.txt, then rollback specifically to before that edit_receipt.
     let e2 = compact::modify(&ctx, &mut journal, 1, "1.3.1", "edit", &json!({
@@ -284,14 +285,14 @@ fn atomic_multi_file_edit_preflight_and_arbitrary_event_rollback() {
     assert_eq!(rb_edit["status"], "ok", "{rb_edit}");
     assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=2\n");
     assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "b=2\n");
-    assert!(root.path().join("c.txt").exists());
+    assert_eq!(fs::read_to_string(root.path().join("c.txt")).unwrap(), "c=2\n");
 
     // Rollback to before the entire changeset_receipt atomically reverts all 3 files.
     let rb_tx = super::rollback::run(&ctx, &mut journal, 1, "1.5.1", &json!({"to_event": tx_seq})).unwrap();
     assert_eq!(rb_tx["status"], "ok", "{rb_tx}");
     assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=1\n");
     assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "b=1\n");
-    assert!(!root.path().join("c.txt").exists());
+    assert_eq!(fs::read_to_string(root.path().join("c.txt")).unwrap(), "c=1\n");
 }
 
 #[test]
@@ -570,7 +571,7 @@ fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
     assert!(rendered.contains("HiddenState"), "{rendered}");
 
     // Narrow range read must not attach outline.
-    let narrow = read(&ctx, &mut journal, 1, &json!({"path": "big.rs", "start_line": 1, "line_count": 5})).unwrap();
+    let narrow = read(&ctx, &mut journal, 1, &json!({"path": "big.rs", "start_line": 1, "end_line": 5})).unwrap();
     assert!(narrow.get("outline").is_none(), "{narrow}");
 }
 
@@ -740,7 +741,7 @@ fn exec_suite_pipe_is_rejected_before_any_intent_or_snapshot() {
         &mut crate::transport::NoopRunObserver, None, &limits,
     ).unwrap();
     assert_eq!(res["code"], "EXEC_SUITE_PIPE", "{res}");
-    assert!(res["reason"].as_str().unwrap().contains("allow_suite_pipe=true"), "{res}");
+    assert!(res["reason"].as_str().unwrap().contains("Remove the head/tail pipe"), "{res}");
     assert!(!journal.events.iter().any(|e| e.kind == "exec_intent" || e.kind == "exec_receipt"),
         "the rejection must precede any disk work");
 }
@@ -1284,26 +1285,6 @@ fn rollback_succeeds_after_read_only_exec_receipt() {
 }
 
 #[test]
-fn read_absolute_path_inside_workspace_stays_workspace_scoped() {
-    let root = tempfile::tempdir().unwrap();
-    fs::create_dir_all(root.path().join("sub")).unwrap();
-    fs::write(root.path().join("sub/file.txt"), "inside\n").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/abs")).unwrap();
-
-    let abs_file = ctx.root().join("sub/file.txt").display().to_string();
-    let res = compact::read(&ctx, &mut journal, 1, &json!({"path": abs_file})).unwrap();
-    assert_eq!(res["status"], "ok", "{res}");
-    assert_eq!(res["source"]["kind"], "workspace", "{res}");
-    assert_eq!(res["source"]["path"], "sub/file.txt", "{res}");
-
-    let abs_dir = ctx.root().join("sub").display().to_string();
-    let dir_res = compact::read(&ctx, &mut journal, 1, &json!({"path": abs_dir})).unwrap();
-    assert_eq!(dir_res["status"], "ok", "{dir_res}");
-    assert_eq!(dir_res["source"]["kind"], "directory", "{dir_res}");
-}
-
-#[test]
 fn progress_nudge_fires_after_a_read_only_streak_even_after_earlier_edit() {
     let root = tempfile::tempdir().unwrap();
     let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
@@ -1354,7 +1335,7 @@ fn unranged_read_folds_with_cfg_test_outline_while_ranged_read_and_batch_respect
     assert!(outline_text.contains("#[cfg(test)]"), "{outline_text}");
 
     // Explicit line range read returns the full ~20 KiB inline without folding.
-    let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "line_count": 400})).unwrap();
+    let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "end_line": 400})).unwrap();
     assert_eq!(ranged["delivery"], "inline");
 
     // Batch read presentation can use up to MAX_RESPONSE_BYTES (128 KiB) instead of the old 32 KiB cap.
@@ -1418,7 +1399,7 @@ fn single_read_journals_rendered_bytes_when_the_page_is_budget_truncated() {
         name: "read".to_owned(), raw_args: args.to_string(),
     };
     let page = call("1.1.1", json!({
-        "path": "short-lines.txt", "start_line": 1, "line_count": 60000
+        "path": "short-lines.txt", "start_line": 1, "end_line": 60000
     }));
     let (output, _) = session.execute(1, 1, &page, &mut crate::transport::NoopRunObserver).unwrap();
     let text = output["output"].as_str().unwrap();

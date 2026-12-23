@@ -349,7 +349,7 @@ def edit_changeset():
             {"a.txt": "alpha\n", "b.txt": "beta\n"},
             [{"name": "edit", "args": {"files": [
                 {"path": "a.txt", "changes": [{"old_text": "alpha", "new_text": f"A{i}"}]},
-                {"path": "b.txt", "content": f"B{i}\n"}]}}],
+                {"path": "b.txt", "changes": [{"old_text": "beta", "new_text": f"B{i}"}]}]}}],
             [call("edit", OK, workspace_changed=True)],
             ["run_start", "edit"],
             files={"a.txt": f"A{i}\n", "b.txt": f"B{i}\n"},
@@ -492,8 +492,8 @@ def rollback_group():
             f"rollback restricted to one path ({i})",
             {"a.txt": f"alpha {i}\n", "b.txt": "beta\n"},
             [{"name": "edit", "args": {"files": [
-                {"path": "a.txt", "content": f"A{i}\n"},
-                {"path": "b.txt", "content": f"B{i}\n"}]}},
+                {"path": "a.txt", "changes": [{"old_text": f"alpha {i}", "new_text": f"A{i}"}]},
+                {"path": "b.txt", "changes": [{"old_text": "beta", "new_text": f"B{i}"}]}]}},
              {"name": "rollback", "args": {"paths": ["a.txt"]}}],
             [call("edit", OK, workspace_changed=True),
              call("rollback", OK, workspace_changed=True, checkpoint=True)],
