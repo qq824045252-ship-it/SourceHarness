@@ -17,7 +17,6 @@ macro_rules! instructions_with_host {
             "Prefer read for reading live files (workspace or absolute external paths), batch-reading known files (paths=[...]), directory listing, workspace search (pattern), inspecting result_ref/history, and checking exact line numbers, line endings, and revisions before edit. ",
             "Use exec for builds, tests, git, CLI tools, and scripts, and avoid unsolicited live-desktop GUI/window/cursor manipulation or full-screen screenshots unless requested by the user. ",
             "Use edit for targeted changes to existing files and write for new files or full rewrites; clean up any temporary files you create. ",
-            "Workspace files (including binary documents such as .xlsx/.docx) are checkpointed automatically—use rollback(paths=[...]) to undo bad edits instead of creating manual _bak copies. ",
             "If the user requests a strict output format, match it exactly; otherwise respond concisely with what changed and what was verified.",
             $host
         )
@@ -46,7 +45,7 @@ const MAX_INLINE_IMAGE_BYTES_PER_CALL: usize = 8 * 1024 * 1024;
 /// hard-coded limit text drifting from the kernel).
 pub(super) const JOB_WAIT_MAX_SECONDS: u64 = 300;
 
-pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value> {
+pub(super) fn definitions(limits: &RuntimeLimits) -> Vec<Value> {
     let text = json!({"type":"string"});
     let line = json!({"type":"integer","minimum":1});
     let byte = json!({"type":"integer","minimum":0});
@@ -59,7 +58,7 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
     let mut definitions = vec![
         // `read` leads: inspection is the first step of nearly every task, and
         // the order the tools are offered in nudges that choice.
-        definition("read", "Read a live file with exact line numbers and line endings (lf/crlf) before edit (workspace path or absolute external path), batch up to 32 known files via paths (each entry may append :start-end for its own line range, e.g. paths=[\"src/a.rs:10-20\",\"src/b.rs:30-40\"]; shared start_line/end_line/force apply as defaults), inspect a local image (.png/.jpg/.webp) visually, read a saved result_ref, or pass history=true to view checkpoints, snapshots, edits, and exec/validate/rollback receipts. Unchanged live reads already in context return a compact pointer unless force=true. Also supports directory listing (path=\".\") and text search (pattern, regex, ignore_case, context_lines).",
+        definition("read", "Read a live file with exact line numbers and line endings (lf/crlf) before edit (workspace path or absolute external path), batch up to 32 known files via paths (each entry may append :start-end for its own line range, e.g. paths=[\"src/a.rs:10-20\",\"src/b.rs:30-40\"]; shared start_line/end_line/force apply as defaults), inspect a local image (.png/.jpg/.webp) visually, read a saved result_ref, or pass history=true to view recorded edits and exec receipts. Unchanged live reads already in context return a compact pointer unless force=true. Also supports directory listing (path=\".\") and text search (pattern, regex, ignore_case, context_lines).",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
                 "context_lines":{"type":"integer","minimum":0,"maximum":5},"force":{"type":"boolean"},
@@ -78,16 +77,7 @@ pub(super) fn definitions(has_checks: bool, limits: &RuntimeLimits) -> Vec<Value
                     },"required":["path","changes"]}}}), &[]),
         definition("write", "Create a new workspace UTF-8 file or replace a file completely. Prefer edit for targeted updates to existing files.",
             json!({"path":text,"content":text}), &["path","content"]),
-        definition("rollback", "Undo edits and exec changes recorded in this session, including earlier runs, back to the latest passing validate or run start (or optional to_event). Optional paths restricts rollback to specific files; dry_run=true previews diffs without modifying files.",
-            json!({"paths":{"type":"array","items":text,"minItems":1},"to_event":line,"dry_run":{"type":"boolean"}}), &[]),
     ];
-    if has_checks {
-        definitions.insert(
-            4,
-            definition("validate", "Run a configured external check against the current workspace snapshot. Omit check when only one is configured.",
-                json!({"check":text}), &[]),
-        );
-    }
     definitions.push(definition("job", &format!("Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max {JOB_WAIT_MAX_SECONDS}); action=kill terminates the process tree; action=list shows running jobs. A finished job returns its full receipt once; later poll/wait calls replay an idempotent summary that points at the same result_ref, across session restarts too."),
         json!({"id":text,"action":{"type":"string","enum":["poll","wait","kill","list"]},"timeout_seconds":{"type":"integer","minimum":1,"maximum":JOB_WAIT_MAX_SECONDS}}), &["action"]));
     for tool in &mut definitions {
@@ -191,37 +181,6 @@ pub(super) fn batch_observations(files: &[Value], shown_ranges: &[Option<(usize,
     }).collect()
 }
 
-pub(super) fn resolve_check_name<'a>(commands: &'a super::Commands, args: &'a Value) -> Option<&'a str> {
-    if commands.0.is_empty() { return None; }
-    match args.get("check") {
-        None | Some(Value::Null) if commands.0.len() == 1 => commands.0.keys().next().map(String::as_str),
-        Some(Value::String(s)) if commands.0.contains_key(s) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-pub(super) fn validate(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, commands: &super::Commands, args: &Value) -> Reply {
-    if commands.0.is_empty() {
-        return Ok(rejected("NO_CHECKS", "No external checks were configured. Use exec for workspace-local tests."));
-    }
-    #[derive(Deserialize)]
-    struct Check { check: Option<String> }
-    let args: Check = match parse(args) { Ok(a) => a, Err(e) => return Ok(e) };
-    let check = match args.check.as_deref() {
-        None if commands.0.len() == 1 => commands.0.keys().next().map(String::as_str),
-        c => c,
-    };
-    if let Some(check) = check.filter(|c| commands.0.contains_key(*c)) {
-        super::validation::run(ctx, journal, run, operation, commands, &json!({"check":check}))
-    } else {
-        let checks = commands.0.iter()
-            .map(|(name, cmd)| if cmd.description.is_empty() { name.clone() } else { format!("{name} ({})", cmd.description) })
-            .collect::<Vec<_>>()
-            .join(", ");
-        Ok(rejected("UNKNOWN_CHECK", &format!("Choose a configured check from {checks}.")))
-    }
-}
-
 #[derive(Deserialize)]
 struct EditArgs { path: String, changes: Vec<TextChange> }
 #[derive(Deserialize)]
@@ -273,9 +232,6 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
 pub(super) fn observed_revision(journal: &Journal, path: &str) -> Option<Option<String>> {
     for event in journal.events.iter().rev() {
         if event.kind == "handoff" { break; }
-        if event.kind == "rollback_receipt" && event.data["paths"].as_array().is_some_and(|p| p.iter().any(|s| s == path)) {
-            break;
-        }
         if event.kind == "exec_receipt"
             && event.data["changed"].as_array().is_some_and(|p| p.iter().any(|s| s == path))
         {
@@ -321,14 +277,11 @@ pub(super) fn present_with_vision(tool: &str, result: &Value, warning: Option<&V
         let kind = w["kind"].as_str().unwrap_or("LOOP_WARNING");
         let rounds = &w["count"];
         match kind {
-            "VALIDATION_OSCILLATION" => {
-                let _ = write!(footer, "\nVALIDATION_OSCILLATION: Repeated check failure ({rounds} rounds; one more repeated failure will pause the run). Stop retrying now—if blocked or checks conflict, call rollback to restore starting files before replying.");
-            }
             "EXEC_WITHOUT_PROGRESS" => {
-                let _ = write!(footer, "\nEXEC_WITHOUT_PROGRESS: Shell probes made no progress ({rounds} rounds). Stop probing and edit, validate, or conclude.");
+                let _ = write!(footer, "\nEXEC_WITHOUT_PROGRESS: Shell probes made no progress ({rounds} rounds). Stop probing and edit or conclude.");
             }
             _ => {
-                let _ = write!(footer, "\n{kind}: Repeated failure ({rounds} rounds). Inspect fresh evidence or use rollback.");
+                let _ = write!(footer, "\n{kind}: Repeated failure ({rounds} rounds). Inspect fresh evidence or try a different approach.");
             }
         }
     }
@@ -492,32 +445,6 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usi
             } else {
                 (format!("{verb} {target}."), None)
             }
-        }
-        ("rollback", "ok") if result["dry_run"] == true => (format!(
-            "Dry-run rollback to event {} ({} files):\n{}",
-            result["checkpoint_event"], result["paths"].as_array().map_or(0, Vec::len), preview
-        ), None),
-        ("rollback", "ok") => (format!("Restored {} files to the checkpoint.", result["paths"].as_array().map_or(0, Vec::len)), None),
-        ("validate", "ok") => {
-            let check = result["check"].as_str().unwrap_or("check");
-            let text = if result["passed"] == true && result["workspace_changed_during_check"] == false {
-                format!("PASS {check}. This revision is verified. Re-run validate after any edit.")
-            } else if result["passed"] == true {
-                format!("PASS {check} on the tested snapshot. Workspace changed during validation. Run the check again.")
-            } else {
-                let reason = result["reason"].as_str().unwrap_or(preview);
-                let mut text = format!("FAIL {check} (exit {})\n{reason}", result["exit_code"]);
-                if let Some(changed) = result["changed_since_checkpoint"].as_array().filter(|a| !a.is_empty()) {
-                    let list: Vec<&str> = changed.iter().filter_map(Value::as_str).collect();
-                    let _ = write!(text, "\nChanged since checkpoint: {}", list.join(", "));
-                }
-                let truncated = result["output_truncated"].as_bool().unwrap_or(result["output_complete"] == false);
-                if truncated {
-                    if let Some(r) = result["result_ref"].as_str() { let _ = write!(text, "\nFull output: read(result_ref={r:?})."); }
-                }
-                text
-            };
-            (text, None)
         }
         ("exec", _) | ("job", _) if result.get("exit_code").is_some() => {
             let mut text = if status == "ok" {
@@ -729,9 +656,9 @@ mod tests {
             "live_observation": true,
         })).unwrap();
 
-        // Simulate exec deleting scratch.py and recording workspace_revision + changed.
+        // Simulate exec deleting scratch.py and recording an empty manifest + changed.
         fs::remove_file(dir.path().join("scratch.py")).unwrap();
-        let after_ws = super::super::validation::save_workspace(&ctx, &journal).unwrap();
+        let after_ws = journal.put(b"{}").unwrap();
         journal.append(1, "exec_receipt", json!({
             "status": "ok", "operation": "1.2.1",
             "workspace_revision": after_ws,
@@ -772,7 +699,7 @@ mod tests {
 
     #[test]
     fn read_schema_omits_removed_parameters() {
-        let defs = definitions(false, &RuntimeLimits::default());
+        let defs = definitions(&RuntimeLimits::default());
         let read_def = defs.iter().find(|d| d["name"] == "read").unwrap();
         let props = &read_def["parameters"]["properties"];
         assert!(props.get("line_count").is_none());
@@ -1030,7 +957,7 @@ mod tests {
     /// still promise that a job is reported once and then forgotten.
     #[test]
     fn job_schema_describes_idempotent_replay_instead_of_forgetting() {
-        let defs = definitions(false, &RuntimeLimits::default());
+        let defs = definitions(&RuntimeLimits::default());
         let definition = defs.iter().find(|tool| tool["name"] == "job").expect("job tool definition");
         let description = definition["description"].as_str().unwrap();
         assert!(!description.contains("then forgotten"), "{description}");
@@ -1042,10 +969,10 @@ mod tests {
     /// `tool_attempt` detail it could not find.
     #[test]
     fn read_history_schema_states_its_real_scope() {
-        let defs = definitions(false, &RuntimeLimits::default());
+        let defs = definitions(&RuntimeLimits::default());
         let definition = defs.iter().find(|tool| tool["name"] == "read").expect("read tool definition");
         let description = definition["description"].as_str().unwrap();
-        for needle in ["checkpoints", "snapshots", "edits", "exec/validate/rollback receipts"] {
+        for needle in ["recorded edits", "exec receipts"] {
             assert!(description.contains(needle), "history contract lost `{needle}`: {description}");
         }
         assert!(!description.contains("causal timeline"), "history must not claim the causal timeline: {description}");
@@ -1055,8 +982,7 @@ mod tests {
     fn history_renders_a_read_only_exec_that_recorded_no_revisions() {
         let (dir, ctx, mut journal) = test_ctx_and_journal();
         fs::write(dir.path().join("notes.txt"), "hello\n").unwrap();
-        let start = super::super::validation::save_workspace(&ctx, &journal).unwrap();
-        journal.append(1, "user", json!({"text": "inspect", "workspace_revision_at_start": start})).unwrap();
+        journal.append(1, "user", json!({"text": "inspect"})).unwrap();
         journal.append(1, "exec_receipt", json!({
             "status": "ok", "operation": "1.1.1", "read_only": true,
             "before_workspace_revision": "", "workspace_revision": "",
@@ -1074,8 +1000,7 @@ mod tests {
     fn read_history_treats_dot_paths_as_session_wide_and_includes_exec_cmd_preview() {
         let (dir, ctx, mut journal) = test_ctx_and_journal();
         fs::write(dir.path().join("notes.txt"), "hello\n").unwrap();
-        let start = super::super::validation::save_workspace(&ctx, &journal).unwrap();
-        journal.append(1, "user", json!({"text": "inspect", "workspace_revision_at_start": start})).unwrap();
+        journal.append(1, "user", json!({"text": "inspect"})).unwrap();
         journal.append(1, "exec_intent", json!({
             "operation": "1.1.1",
             "command": "echo   one\n  &&   echo   two",
@@ -1123,8 +1048,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("src/components")).unwrap();
         fs::write(dir.path().join("src/App.tsx"), "export function App() {}\n").unwrap();
         fs::write(dir.path().join("src/components/Stage.tsx"), "export function Stage() {}\n").unwrap();
-        let start = super::super::validation::save_workspace(&ctx, &journal).unwrap();
-        journal.append(1, "user", json!({"text": "check", "workspace_revision_at_start": start})).unwrap();
+        journal.append(1, "user", json!({"text": "check"})).unwrap();
         let _ = read(&ctx, &mut journal, 1, &json!({"path": "src/App.tsx"})).unwrap();
 
         // Missing `src/` prefix suggests the exact recorded workspace path.

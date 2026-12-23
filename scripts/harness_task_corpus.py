@@ -1,4 +1,4 @@
-"""Deterministic 1000-task corpus for tool-call and event-tree testing.
+"""Deterministic 900-task corpus for tool-call and event-tree testing.
 
 Every task drives the real ``source_harness`` binary through a scripted model
 gateway: the gateway replays ``script`` one tool call per turn, so the tool
@@ -10,11 +10,9 @@ Expectations encode behaviour verified against the real binary, not assumed:
 * ``read`` never checkpoints and never adds a timeline node, even on success.
 * ``exec`` with a zero exit keeps its checkpoint; a non-zero exit or timeout
   still checkpoints and adds ``exec_fail``.
-* ``validate`` reports ``status: ok`` for a failing check too -- pass/fail is
-  only visible in the timeline, so it is asserted there.
-* ``rollback`` with ``dry_run`` checkpoints nothing and adds no node; a real
-  rollback records the restored file as an extra ``edit`` node before
-  ``rollback``.
+* ``exec`` never reports ``workspace_changed``: without workspace snapshots the
+  harness has no before/after diff, so the timeline node is ``exec_ok`` even
+  when the command wrote files.
 
 Run ``python -B scripts/harness_task_corpus.py --out scripts/harness_tasks.jsonl``
 to materialise the corpus, or import ``tasks()`` directly.
@@ -23,11 +21,8 @@ to materialise the corpus, or import ``tasks()`` directly.
 import json
 from pathlib import Path
 
-TOTAL = 1000
+TOTAL = 900
 PYTHON = "@python"  # the runner substitutes an absolute interpreter path
-
-PASS_CHECK = {"acceptance": {"program": PYTHON, "args": ["-c", "import sys; sys.exit(0)"]}}
-FAIL_CHECK = {"acceptance": {"program": PYTHON, "args": ["-c", "import sys; sys.exit(1)"]}}
 
 OK = {"status": "ok", "error_code": None}
 
@@ -46,7 +41,7 @@ def call(name, expect, workspace_changed=False, checkpoint=True):
     }
 
 
-def task(tid, group, tool, title, seed, script, calls, timeline, *, checks=None,
+def task(tid, group, tool, title, seed, script, calls, timeline, *,
          files=None, note="", result_contains=(), result_not_contains=()):
     return {
         "id": tid,
@@ -55,7 +50,6 @@ def task(tid, group, tool, title, seed, script, calls, timeline, *, checks=None,
         "title": title,
         "note": note,
         "seed": seed,
-        "checks": checks,
         "script": script,
         "expect": {
             "tool_calls": calls,
@@ -94,7 +88,7 @@ def exec_basic():
             seed, [{"name": "exec", "args": args}],
             [call("exec", OK, workspace_changed=False)],
             ["run_start", "exec_ok"],
-            note="A zero-exit command that rewrites nothing yields exec_ok, not exec_changed.",
+            note="A zero-exit command yields exec_ok whether or not it rewrites files.",
         ))
     mutate = [
         ("python-write", py("open('made.txt','w').write('x')"), "made.txt"),
@@ -104,13 +98,13 @@ def exec_basic():
         label, args, made = mutate[i % len(mutate)]
         out.append(task(
             f"EXEC-MUT-{i:04d}", "exec_basic", "exec",
-            f"exec {label} changes the workspace revision ({i})",
+            f"exec {label} writes a file and still reports exec_ok ({i})",
             {"a.txt": f"alpha {i}\n"},
             [{"name": "exec", "args": {"argv": args}}],
-            [call("exec", OK, workspace_changed=True)],
-            ["run_start", "exec_changed"],
+            [call("exec", OK, workspace_changed=False)],
+            ["run_start", "exec_ok"],
             files={made: "x"} if made.endswith(".txt") and "write" in label else {},
-            note="A revision change is what separates exec_changed from exec_ok.",
+            note="Without snapshots exec never claims workspace_changed; the file result is asserted instead.",
         ))
     return out
 
@@ -407,102 +401,6 @@ def write_group():
     return out
 
 
-# ---------------------------------------------------------------- validate / rollback
-
-def validate_group():
-    out = []
-    for i in range(25):
-        out.append(task(
-            f"VALID-PASS-{i:04d}", "validate", "validate",
-            f"passing configured check adds valid_pass ({i})",
-            {"a.txt": f"alpha {i}\n"},
-            [{"name": "validate", "args": {}}],
-            [call("validate", OK, workspace_changed=False, checkpoint=True)],
-            ["run_start", "valid_pass"],
-            checks=PASS_CHECK,
-            note="A passing validate reports status ok and a valid_pass node.",
-        ))
-    for i in range(15):
-        out.append(task(
-            f"VALID-FAIL-{i:04d}", "validate", "validate",
-            f"failing check stays status ok but adds valid_fail ({i})",
-            {"a.txt": f"alpha {i}\n"},
-            [{"name": "validate", "args": {}}],
-            [call("validate", OK, workspace_changed=False, checkpoint=True)],
-            ["run_start", "valid_fail"],
-            checks=FAIL_CHECK,
-            note="Pass/fail is only visible in the timeline, not in the tool status.",
-        ))
-    for i in range(5):
-        out.append(task(
-            f"VALID-UNKNOWN-{i:04d}", "validate", "validate",
-            f"validate names a check that is not configured ({i})",
-            {"a.txt": "alpha\n"},
-            [{"name": "validate", "args": {"check": f"nope{i}"}}],
-            [call("validate", err("UNKNOWN_CHECK"), checkpoint=False)],
-            ["run_start"],
-            checks=PASS_CHECK,
-        ))
-    for i in range(5):
-        out.append(task(
-            f"VALID-NONE-{i:04d}", "validate", "validate",
-            f"validate without any configured checks ({i})",
-            {"a.txt": "alpha\n"},
-            [{"name": "validate", "args": {}}],
-            [call("validate", err("NO_CHECKS"), checkpoint=False)],
-            ["run_start"],
-            checks=None,
-        ))
-    return out
-
-
-def rollback_group():
-    out = []
-    for i in range(25):
-        out.append(task(
-            f"ROLLBACK-{i:04d}", "rollback", "rollback",
-            f"real rollback restores the file and records its own edit node ({i})",
-            {"a.txt": f"alpha {i}\n"},
-            [{"name": "edit", "args": {"path": "a.txt", "changes": [
-                {"old_text": f"alpha {i}", "new_text": f"BETA {i}"}]}},
-             {"name": "rollback", "args": {}}],
-            [call("edit", OK, workspace_changed=True),
-             call("rollback", OK, workspace_changed=True, checkpoint=True)],
-            ["run_start", "edit", "edit", "rollback"],
-            files={"a.txt": f"alpha {i}\n"},
-            note="The restore is recorded as an edit receipt, then the rollback node.",
-        ))
-    for i in range(15):
-        out.append(task(
-            f"ROLLBACK-DRY-{i:04d}", "rollback", "rollback",
-            f"dry-run rollback previews without touching anything ({i})",
-            {"a.txt": f"alpha {i}\n"},
-            [{"name": "edit", "args": {"path": "a.txt", "changes": [
-                {"old_text": f"alpha {i}", "new_text": f"BETA {i}"}]}},
-             {"name": "rollback", "args": {"dry_run": True}}],
-            [call("edit", OK, workspace_changed=True),
-             call("rollback", OK, workspace_changed=False, checkpoint=False)],
-            ["run_start", "edit"],
-            files={"a.txt": f"BETA {i}\n"},
-            note="dry_run leaves no receipt, no node, and no checkpoint.",
-        ))
-    for i in range(10):
-        out.append(task(
-            f"ROLLBACK-PATH-{i:04d}", "rollback", "rollback",
-            f"rollback restricted to one path ({i})",
-            {"a.txt": f"alpha {i}\n", "b.txt": "beta\n"},
-            [{"name": "edit", "args": {"files": [
-                {"path": "a.txt", "changes": [{"old_text": f"alpha {i}", "new_text": f"A{i}"}]},
-                {"path": "b.txt", "changes": [{"old_text": "beta", "new_text": f"B{i}"}]}]}},
-             {"name": "rollback", "args": {"paths": ["a.txt"]}}],
-            [call("edit", OK, workspace_changed=True),
-             call("rollback", OK, workspace_changed=True, checkpoint=True)],
-            ["run_start", "edit", "edit", "rollback"],
-            note="A scoped rollback restores just that path and still checkpoints.",
-        ))
-    return out
-
-
 # ---------------------------------------------------------------- chains / protocol
 
 def chains():
@@ -518,8 +416,8 @@ def chains():
          [call("edit", OK, workspace_changed=True), call("exec", OK, workspace_changed=False)]),
         ([("write", {"path": "n.txt", "content": "x\n"}),
           ("exec", {"argv": py("open('m.txt','w').write('y')")})],
-         ["run_start", "edit", "exec_changed"],
-         [call("write", OK, workspace_changed=True), call("exec", OK, workspace_changed=True)]),
+         ["run_start", "edit", "exec_ok"],
+         [call("write", OK, workspace_changed=True), call("exec", OK, workspace_changed=False)]),
         ([("read", {"path": "a.txt"}),
           ("edit", {"path": "a.txt", "changes": [{"old_text": "alpha", "new_text": "A"}]}),
           ("read", {"path": "a.txt"})],
@@ -549,12 +447,12 @@ def chains():
 
 
 def tool_feedback():
-    """An exec that writes without being asked must say so in its result.
+    """Exec results after snapshots were removed.
 
-    The model cannot tell a silent overwrite from the file's real content: in
-    the live run it dumped a.txt onto b.txt with ``xxd a.txt b.txt``, then
-    treated the dump as b.txt's original bytes. The result text is therefore
-    asserted, not just the workspace revision.
+    Without workspace snapshots exec can no longer diff a command's before/after
+    tree, so it never claims ``Workspace changed`` or ``workspace_changed``.
+    These tasks pin that contract: files the command writes still land on disk
+    and checkpoint normally, while the result text stays free of stale claims.
     """
     out = []
     for i in range(3):
@@ -565,22 +463,22 @@ def tool_feedback():
             [{"name": "exec", "args": {"argv": [PYTHON, "-c",
                 "import pathlib;pathlib.Path('b.txt').write_bytes("
                 "pathlib.Path('a.txt').read_bytes())"]}}],
-            [call("exec", OK, workspace_changed=True)],
-            ["run_start", "exec_changed"],
+            [call("exec", OK, workspace_changed=False)],
+            ["run_start", "exec_ok"],
             files={"a.txt": f"alpha {i}\n", "b.txt": f"alpha {i}\n"},
-            result_contains=["Workspace changed: b.txt"],
-            note="Without the line, the overwrite reads as the file's real content.",
+            result_not_contains=["Workspace changed"],
+            note="Without workspace snapshots exec cannot name the overwritten file.",
         ))
     out.append(task(
         "FEEDBACK-CREATE-000", "tool_feedback", "exec",
-        "exec creating a file names that file in the result",
+        "exec creating a file lands it without claiming workspace changes",
         {"seed.txt": "seed\n"},
         [{"name": "exec", "args": {"argv": [PYTHON, "-c",
             "import pathlib;pathlib.Path('generated.txt').write_bytes(b'x\\n')"]}}],
-        [call("exec", OK, workspace_changed=True)],
-        ["run_start", "exec_changed"],
+        [call("exec", OK, workspace_changed=False)],
+        ["run_start", "exec_ok"],
         files={"seed.txt": "seed\n", "generated.txt": "x\n"},
-        result_contains=["Workspace changed: generated.txt"],
+        result_not_contains=["Workspace changed"],
     ))
     out.append(task(
         "FEEDBACK-QUIET-000", "tool_feedback", "exec",
@@ -595,16 +493,16 @@ def tool_feedback():
     ))
     out.append(task(
         "FEEDBACK-OVERFLOW-000", "tool_feedback", "exec",
-        "an exec touching many files reports how many were hidden",
+        "an exec touching many files lands them without enumerating changes",
         {"seed.txt": "seed\n"},
         [{"name": "exec", "args": {"argv": [PYTHON, "-c",
             "import pathlib;[pathlib.Path(f'f{n}.txt').write_bytes(b'x\\n') "
             "for n in range(8)]"]}}],
-        [call("exec", OK, workspace_changed=True)],
-        ["run_start", "exec_changed"],
+        [call("exec", OK, workspace_changed=False)],
+        ["run_start", "exec_ok"],
         files={"seed.txt": "seed\n", **{f"f{n}.txt": "x\n" for n in range(8)}},
-        result_contains=["(+2 more)"],
-        note="Truncating silently would hide that 2 more files also changed.",
+        result_not_contains=["Workspace changed"],
+        note="Without snapshots exec does not enumerate touched files.",
     ))
     return out
 
@@ -650,8 +548,6 @@ GROUPS = [
     ("edit_changeset", edit_changeset, 50),
     ("edit_errors", edit_errors, 60),
     ("write", write_group, 60),
-    ("validate", validate_group, 50),
-    ("rollback", rollback_group, 50),
     ("chains", chains, 84),
     ("tool_feedback", tool_feedback, 6),
     ("protocol_events", protocol_events, 80),

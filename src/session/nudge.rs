@@ -88,32 +88,6 @@ impl Session {
                         &mut calls_since_new_path,
                     );
                 }
-                "rollback_receipt" if event.data["status"] == "ok" && event.data["dry_run"] != true => {
-                    reset_progress_window(
-                        cur_round,
-                        &mut last_progress,
-                        &mut calls_since_progress,
-                        &mut last_nudge,
-                        &mut calls_since_nudge,
-                        &mut distinct_paths,
-                        &mut paths_at_last_nudge,
-                        &mut last_new_path_round,
-                        &mut calls_since_new_path,
-                    );
-                }
-                "validation_receipt" if event.data["passed"] == true => {
-                    reset_progress_window(
-                        cur_round,
-                        &mut last_progress,
-                        &mut calls_since_progress,
-                        &mut last_nudge,
-                        &mut calls_since_nudge,
-                        &mut distinct_paths,
-                        &mut paths_at_last_nudge,
-                        &mut last_new_path_round,
-                        &mut calls_since_new_path,
-                    );
-                }
                 "exec_receipt" if event.data["changed"].as_array().is_some_and(|a| !a.is_empty()) => {
                     reset_progress_window(
                         cur_round,

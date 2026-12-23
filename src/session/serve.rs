@@ -1,15 +1,13 @@
-use super::branch::{branch_session, read_branch_info};
 use super::events_out::{EventSink, JsonlObserver};
 use super::handoff;
 use super::inbox::InputInbox;
 use super::journal::{self, Event};
 use super::manage::{
-    self, child_branch_summaries_by_event, child_branches_by_event, create_session,
-    delete_session, generate_branch_name, list_sessions, read_meta_file, rename_session,
-    update_session_meta, validate_session_name, write_last_session, BranchSummary, MetaPatch,
+    self, create_session,
+    delete_session, list_sessions, read_meta_file, rename_session,
+    update_session_meta, validate_session_name, write_last_session, MetaPatch,
 };
-use super::rollback;
-use super::{inspect, Commands, Options, Session};
+use super::{inspect, Options, Session};
 use crate::budget::truncate_utf8_bytes;
 use crate::transport::{GatewayConfig, ResponsesClient};
 use serde::Deserialize;
@@ -29,21 +27,6 @@ enum ServeCommand {
     Steer { text: String },
     Resume,
     Handoff { note: Option<String> },
-    Rollback {
-        to_event: usize,
-        #[serde(default)]
-        dry_run: bool,
-    },
-    Branch {
-        from_event: usize,
-        name: String,
-        #[serde(default)]
-        lesson: Option<String>,
-        #[serde(default)]
-        no_restore: bool,
-        #[serde(default)]
-        switch: bool,
-    },
     Inspect { result_ref: String },
     ListSessions {
         #[serde(default)]
@@ -93,17 +76,6 @@ enum LoopSignal {
     Correction,
     Resume,
     Handoff(Option<String>),
-    Rollback {
-        to_event: usize,
-        dry_run: bool,
-    },
-    Branch {
-        from_event: usize,
-        name: String,
-        lesson: Option<String>,
-        restore: bool,
-        switch: bool,
-    },
     ListSessions {
         include_archived: bool,
     },
@@ -208,31 +180,6 @@ impl InProcessHandle {
             .map_err(|_| "Session worker is closed".to_owned())
     }
 
-    pub fn send_rollback(&self, to_event: usize, dry_run: bool) -> Result<(), String> {
-        self.sender
-            .send(Ok(LoopSignal::Rollback { to_event, dry_run }))
-            .map_err(|_| "Session worker is closed".to_owned())
-    }
-
-    pub fn send_branch(
-        &self,
-        from_event: usize,
-        name: &str,
-        lesson: Option<&str>,
-        no_restore: bool,
-        switch: bool,
-    ) -> Result<(), String> {
-        self.sender
-            .send(Ok(LoopSignal::Branch {
-                from_event,
-                name: name.to_owned(),
-                lesson: lesson.map(str::to_owned),
-                restore: !no_restore,
-                switch,
-            }))
-            .map_err(|_| "Session worker is closed".to_owned())
-    }
-
     pub fn send_list_sessions(&self, include_archived: bool) -> Result<(), String> {
         self.sender
             .send(Ok(LoopSignal::ListSessions { include_archived }))
@@ -332,7 +279,6 @@ fn emit_session_ready_rich(
 ) {
     let cwd_display = session.ctx.root().to_string_lossy().into_owned();
     let meta = read_meta_file(session.journal.dir());
-    let branch = read_branch_info(session.journal.dir());
     observer.emit_event(
         "session_ready",
         json!({
@@ -343,7 +289,7 @@ fn emit_session_ready_rich(
             "max_turns": cfg.max_turns,
             "rot_gc_pct": cfg.rot_gc_pct,
             "title": meta.title,
-            "parent_session": branch.map(|b| b.parent_session),
+            "parent_session": Value::Null,
             "renamed_from": renamed_from,
         }),
     );
@@ -377,7 +323,7 @@ fn emit_session_action(observer: &JsonlObserver, action: &str, status: &str, det
 }
 
 fn emit_initial_session_state(
-    root: &Path,
+    _root: &Path,
     session: &Session,
     name: &str,
     cfg: &GatewayConfig,
@@ -385,7 +331,7 @@ fn emit_initial_session_state(
 ) {
     emit_session_ready_rich(observer, session, name, cfg, None);
     if !session.journal.events.is_empty() {
-        observer.emit_timeline_snapshot(project_timeline_epochs(root, name, session));
+        observer.emit_timeline_snapshot(project_timeline_epochs(session));
         let replay = project_conversation_replay(session);
         if !replay.is_empty() {
             observer.emit_history_replay(Value::Array(replay));
@@ -401,11 +347,10 @@ fn emit_initial_session_state(
 pub fn spawn_in_process(
     root: PathBuf,
     name: String,
-    commands: Commands,
     cfg: GatewayConfig,
     sink: EventSink,
 ) -> Result<InProcessHandle, String> {
-    let session = Session::open(&root, &name, Options { commands: commands.clone() })?;
+    let session = Session::open(&root, &name, Options::default())?;
     let worker_root = session.ctx.root().to_path_buf();
     let _ = write_last_session(&worker_root, &name);
     let client = ResponsesClient::new(cfg.clone());
@@ -427,7 +372,6 @@ pub fn spawn_in_process(
             &client,
             &worker_root,
             name,
-            commands,
             &cfg,
             &worker_slot,
             &input,
@@ -448,10 +392,9 @@ pub fn spawn_in_process(
 pub fn serve_stdio(
     root: &Path,
     name: &str,
-    commands: Commands,
     cfg: &GatewayConfig,
 ) -> Result<(), String> {
-    let session = Session::open(root, name, Options { commands: commands.clone() })?;
+    let session = Session::open(root, name, Options::default())?;
     let worker_root = session.ctx.root().to_path_buf();
     let _ = write_last_session(&worker_root, name);
     let client = ResponsesClient::new(cfg.clone());
@@ -562,22 +505,6 @@ pub fn serve_stdio(
                 }
                 ServeCommand::Resume => LoopSignal::Resume,
                 ServeCommand::Handoff { note } => LoopSignal::Handoff(note),
-                ServeCommand::Rollback { to_event, dry_run } => {
-                    LoopSignal::Rollback { to_event, dry_run }
-                }
-                ServeCommand::Branch {
-                    from_event,
-                    name,
-                    lesson,
-                    no_restore,
-                    switch,
-                } => LoopSignal::Branch {
-                    from_event,
-                    name,
-                    lesson,
-                    restore: !no_restore,
-                    switch,
-                },
                 ServeCommand::ListSessions { include_archived } => {
                     LoopSignal::ListSessions { include_archived }
                 }
@@ -629,7 +556,6 @@ pub fn serve_stdio(
         &client,
         &worker_root,
         name.to_owned(),
-        commands,
         cfg,
         &slot,
         &input,
@@ -669,7 +595,6 @@ fn hot_switch_session(
     current_name: &mut String,
     target_name: &str,
     root: &Path,
-    commands: &Commands,
     cfg: &GatewayConfig,
     slot: &Arc<Mutex<ActiveSlot>>,
     observer: &JsonlObserver,
@@ -678,7 +603,7 @@ fn hot_switch_session(
     validate_session_name(target_name)?;
     let prev_name = current_name.clone();
     release_active_session(session_slot, slot);
-    match Session::open(root, target_name, Options { commands: commands.clone() }) {
+    match Session::open(root, target_name, Options::default()) {
         Ok(new_session) => {
             *current_name = target_name.to_owned();
             let _ = write_last_session(root, current_name);
@@ -690,7 +615,7 @@ fn hot_switch_session(
             Ok(())
         }
         Err(err) => {
-            if let Ok(restored) = Session::open(root, &prev_name, Options { commands: commands.clone() }) {
+            if let Ok(restored) = Session::open(root, &prev_name, Options::default()) {
                 install_active_session(session_slot, slot, restored, &prev_name);
             }
             Err(err)
@@ -704,7 +629,6 @@ fn run_session_loop(
     client: &ResponsesClient,
     root: &Path,
     initial_name: String,
-    commands: Commands,
     cfg: &GatewayConfig,
     slot: &Arc<Mutex<ActiveSlot>>,
     input: &mpsc::Receiver<Result<LoopSignal, String>>,
@@ -790,123 +714,6 @@ fn run_session_loop(
                     }
                 }
             }
-            LoopSignal::Rollback { to_event, dry_run } => {
-                if let Some(session) = session_slot.as_mut() {
-                    let run = session.checkpoint().map(|cp| cp.run.max(1)).unwrap_or(1);
-                    let op = if dry_run {
-                        format!("{run}.0.rb{to_event}.dry")
-                    } else {
-                        format!("{run}.0.rb{to_event}")
-                    };
-                    let action = if dry_run { "rollback_preview" } else { "rollback" };
-                    let _workspace_guard = if dry_run {
-                        None
-                    } else {
-                        match super::lock::acquire(
-                            &session.ctx.root().join(".sourceharness/workspace.lock"),
-                            super::lock::RUN_WAIT,
-                        ) {
-                            Ok(guard) => Some(guard),
-                            Err(err) => {
-                                observer.emit_timeline_action(
-                                    action,
-                                    "error",
-                                    json!({"error": format!("Workspace already has an active SourceHarness run: {}", err.describe())}),
-                                );
-                                continue;
-                            }
-                        }
-                    };
-                    match rollback::run(
-                        &session.ctx,
-                        &mut session.journal,
-                        run,
-                        &op,
-                        // `initiated_by` is the marker the next `checkpoint()` reads to tell
-                        // this user-triggered rollback apart from the model's own tool call.
-                        &json!({"to_event": to_event, "dry_run": dry_run, "initiated_by": "user"}),
-                    ) {
-                        Ok(mut res) => {
-                            let status = if res["status"] == "ok" { "ok" } else { "error" };
-                            if !dry_run && status == "ok" {
-                                if let Some(receipt) = session.journal.events.iter().rev().find(|e| {
-                                    e.kind == "rollback_receipt"
-                                        && e.data["operation"].as_str() == Some(op.as_str())
-                                }) {
-                                    res["receipt_seq"] = json!(receipt.seq);
-                                }
-                            }
-                            observer.emit_timeline_action(action, status, res);
-                        }
-                        Err(err) => {
-                            observer.emit_timeline_action(action, "error", json!({"error": err}));
-                        }
-                    }
-                }
-            }
-            LoopSignal::Branch {
-                from_event,
-                name: requested_name,
-                lesson,
-                restore,
-                switch,
-            } => {
-                let actual_name = match generate_branch_name(root, &requested_name) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        observer.emit_timeline_action("branch", "error", json!({"error": err}));
-                        continue;
-                    }
-                };
-                match branch_session(
-                    root,
-                    &name,
-                    &actual_name,
-                    from_event,
-                    lesson.as_deref(),
-                    restore,
-                ) {
-                    Ok(info) => {
-                        observer.emit_timeline_action(
-                            "branch",
-                            "ok",
-                            serde_json::to_value(&info).unwrap_or_else(|_| json!({})),
-                        );
-                        if switch {
-                            paused_on_error = false;
-                            match hot_switch_session(
-                                &mut session_slot,
-                                &mut name,
-                                &actual_name,
-                                root,
-                                &commands,
-                                cfg,
-                                slot,
-                                observer,
-                                last_include_archived,
-                            ) {
-                                Ok(()) => emit_session_action(
-                                    observer,
-                                    "switch",
-                                    "ok",
-                                    json!({"session": name, "from_branch": true}),
-                                ),
-                                Err(err) => emit_session_action(
-                                    observer,
-                                    "switch",
-                                    "error",
-                                    json!({"error": err}),
-                                ),
-                            }
-                        } else {
-                            emit_session_list(observer, root, &name, last_include_archived);
-                        }
-                    }
-                    Err(err) => {
-                        observer.emit_timeline_action("branch", "error", json!({"error": err}));
-                    }
-                }
-            }
             LoopSignal::ListSessions { include_archived } => {
                 last_include_archived = include_archived;
                 emit_session_list(observer, root, &name, include_archived);
@@ -944,7 +751,6 @@ fn run_session_loop(
                     &mut name,
                     &target,
                     root,
-                    &commands,
                     cfg,
                     slot,
                     observer,
@@ -983,8 +789,7 @@ fn run_session_loop(
                             &mut name,
                             &summary.name,
                             root,
-                            &commands,
-                            cfg,
+                                    cfg,
                             slot,
                             observer,
                             last_include_archived,
@@ -1014,7 +819,7 @@ fn run_session_loop(
                     release_active_session(&mut session_slot, slot);
                     match rename_session(root, &target_old, &new_name) {
                         Ok(summary) => {
-                            match Session::open(root, &summary.name, Options { commands: commands.clone() }) {
+                            match Session::open(root, &summary.name, Options::default()) {
                                 Ok(reopened) => {
                                     name = summary.name.clone();
                                     let _ = write_last_session(root, &name);
@@ -1042,7 +847,7 @@ fn run_session_loop(
                         }
                         Err(err) => {
                             if let Ok(restored) =
-                                Session::open(root, &target_old, Options { commands: commands.clone() })
+                                Session::open(root, &target_old, Options::default())
                             {
                                 install_active_session(&mut session_slot, slot, restored, &target_old);
                             }
@@ -1092,7 +897,6 @@ fn run_session_loop(
                                 &mut name,
                                 &next,
                                 root,
-                                &commands,
                                 cfg,
                                 slot,
                                 observer,
@@ -1131,7 +935,7 @@ fn run_session_loop(
                                 .clone()
                                 .unwrap_or_else(|| "default".to_owned());
                             paused_on_error = false;
-                            match Session::open(root, &fallback, Options { commands: commands.clone() }) {
+                            match Session::open(root, &fallback, Options::default()) {
                                 Ok(new_session) => {
                                     name = fallback;
                                     let _ = write_last_session(root, &name);
@@ -1159,7 +963,7 @@ fn run_session_loop(
                         }
                         Err(err) => {
                             if let Ok(restored) =
-                                Session::open(root, &target, Options { commands: commands.clone() })
+                                Session::open(root, &target, Options::default())
                             {
                                 install_active_session(&mut session_slot, slot, restored, &target);
                             }
@@ -1229,13 +1033,10 @@ fn project_conversation_replay(session: &Session) -> Vec<Value> {
     entries
 }
 
-/// Projects durable causal checkpoints from `session.journal.events` into a TUI-ready
-/// epoch tree so cold starts hydrate the full timeline from disk (including sibling
-/// child branch badges).
-fn project_timeline_epochs(root: &Path, name: &str, session: &Session) -> Value {
-    let branches = child_branches_by_event(root, name);
-    let branch_meta = child_branch_summaries_by_event(root, name);
-    project_timeline_from_events(&session.journal.events, &branches, &branch_meta)
+/// Projects durable checkpoints from `session.journal.events` into a TUI-ready
+/// epoch tree so cold starts hydrate the full timeline from disk.
+fn project_timeline_epochs(session: &Session) -> Value {
+    project_timeline_from_events(&session.journal.events)
 }
 
 /// Reads a finished session's journal straight off disk and projects the same epoch
@@ -1244,20 +1045,10 @@ pub fn project_timeline_on_disk(root: &Path, name: &str) -> Result<Value, String
     let ctx = crate::workspace::WorkspaceContext::new(crate::workspace::WorkspaceConfig::with_root(root))?;
     let dir = super::session_path(ctx.root(), name)?;
     let (events, _) = journal::read_events(&dir)?;
-    let branches = child_branches_by_event(ctx.root(), name);
-    let branch_meta = child_branch_summaries_by_event(ctx.root(), name);
-    Ok(project_timeline_from_events(
-        &events,
-        &branches,
-        &branch_meta,
-    ))
+    Ok(project_timeline_from_events(&events))
 }
 
-fn project_timeline_from_events(
-    events: &[Event],
-    child_branches: &BTreeMap<usize, Vec<String>>,
-    child_branch_meta: &BTreeMap<usize, Vec<BranchSummary>>,
-) -> Value {
+fn project_timeline_from_events(events: &[Event]) -> Value {
     struct EpProj {
         epoch: usize,
         icon: &'static str,
@@ -1267,13 +1058,6 @@ fn project_timeline_from_events(
         active: bool,
         children: Vec<Value>,
     }
-
-    let branches_for = |seq: usize| -> Vec<String> {
-        child_branches.get(&seq).cloned().unwrap_or_default()
-    };
-    let branch_meta_for = |seq: usize| -> Vec<BranchSummary> {
-        child_branch_meta.get(&seq).cloned().unwrap_or_default()
-    };
 
     let mut epochs = vec![EpProj {
         epoch: 0,
@@ -1335,8 +1119,6 @@ fn project_timeline_from_events(
                         "seq": e.seq,
                         "target_seq": null,
                         "detail": format!("Run #{run_idx} start checkpoint (#{})", e.seq),
-                        "branches": branches_for(e.seq),
-                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
@@ -1349,8 +1131,6 @@ fn project_timeline_from_events(
                         "seq": e.seq,
                         "target_seq": null,
                         "detail": format!("Edit {path} (#{})", e.seq),
-                        "branches": branches_for(e.seq),
-                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
@@ -1378,21 +1158,22 @@ fn project_timeline_from_events(
                         "seq": e.seq,
                         "target_seq": null,
                         "detail": detail,
-                        "branches": branches_for(e.seq),
-                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
             }
             "exec_receipt" => {
                 let op = e.data["operation"].as_str().unwrap_or("");
                 let cmd = exec_cmds.get(op).map(String::as_str).unwrap_or("exec");
-                let changed = matches!(
-                    (
-                        e.data["before_workspace_revision"].as_str(),
-                        e.data["workspace_revision"].as_str()
-                    ),
-                    (Some(b), Some(a)) if b != a
-                );
+                let changed = e.data["changed"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+                    || matches!(
+                        (
+                            e.data["before_workspace_revision"].as_str(),
+                            e.data["workspace_revision"].as_str()
+                        ),
+                        (Some(b), Some(a)) if b != a
+                    );
                 let ok = e.data["exit_code"].as_i64() == Some(0);
                 let (kind, glyph) = if changed {
                     ("exec_changed", "⚡")
@@ -1416,59 +1197,8 @@ fn project_timeline_from_events(
                             if changed { " [changed files]" } else { "" },
                             e.seq
                         ),
-                        "branches": branches_for(e.seq),
-                        "branch_meta": branch_meta_for(e.seq),
                     }));
                 }
-            }
-            "validation_receipt" => {
-                let check = e.data["check"].as_str().unwrap_or("check");
-                let passed = e.data["passed"] == true;
-                if let Some(ep) = epochs.last_mut() {
-                    ep.children.push(json!({
-                        "kind": if passed { "valid_pass" } else { "valid_fail" },
-                        "label": format!("{} {check}", if passed { "✓" } else { "✗" }),
-                        "seq": e.seq,
-                        "target_seq": null,
-                        "detail": format!("validate {check} {} (#{})", if passed { "PASS" } else { "FAIL" }, e.seq),
-                        "branches": branches_for(e.seq),
-                        "branch_meta": branch_meta_for(e.seq),
-                    }));
-                }
-            }
-            "rollback_receipt" => {
-                let target = e.data["checkpoint_event"].as_u64();
-                if let Some(ep) = epochs.last_mut() {
-                    ep.children.push(json!({
-                        "kind": "rollback",
-                        "label": "↺ rollback",
-                        "seq": e.seq,
-                        "target_seq": target,
-                        "detail": format!("Restored workspace to #{} (#{})", target.unwrap_or(0), e.seq),
-                        "branches": branches_for(e.seq),
-                        "branch_meta": branch_meta_for(e.seq),
-                    }));
-                }
-            }
-            "handoff" => {
-                if let Some(prev) = epochs.last_mut() {
-                    prev.active = false;
-                    if prev.icon == "◉" {
-                        prev.icon = "●";
-                    }
-                }
-                let epoch = e.data["epoch"].as_u64().unwrap_or(epochs.len() as u64) as usize;
-                let ledger_entries = e.data["ledger_entries"].as_u64().unwrap_or(0);
-                let ledger_tag = (ledger_entries > 0).then(|| format!("L{ledger_entries}"));
-                epochs.push(EpProj {
-                    epoch,
-                    icon: "✂",
-                    turns: 0,
-                    steps: 0,
-                    ledger_tag,
-                    active: true,
-                    children: Vec::new(),
-                });
             }
             _ => {}
         }
@@ -1571,56 +1301,23 @@ mod tests {
         assert_eq!(replay[2], json!({"role": "assistant", "text": "done!"}));
     }
 
-    /// A cold start with no live session must still project the timeline from disk
-    /// including sibling child branch badges.
     #[test]
-    fn projects_timeline_from_a_finished_journal_on_disk_with_branches() {
+    fn projects_timeline_from_a_finished_journal_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("x.txt"), "hello\n").unwrap();
         {
             let mut session = Session::open(dir.path(), "cold", Options::default()).unwrap();
-            let ws_rev = super::super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
             session
                 .journal
-                .append(1, "user", json!({"text": "do the thing", "workspace_revision_at_start": ws_rev}))
+                .append(1, "user", json!({"text": "do the thing"}))
                 .unwrap();
         }
-        super::super::branch_session(
-            dir.path(),
-            "cold",
-            "cold-branch",
-            1,
-            Some("keep the narrow path"),
-            false,
-        )
-        .unwrap();
-        // Reading the list populates the child's read-only meta cache, which is the source
-        // for branch_meta steps; the projection itself must never need to open the child DB.
-        manage::list_sessions(dir.path(), false).unwrap();
-
         let epochs = project_timeline_on_disk(dir.path(), "cold").unwrap();
         let epochs = epochs.as_array().expect("epoch array");
         assert_eq!(epochs.len(), 1);
         let children = epochs[0]["children"].as_array().expect("children");
         assert_eq!(children[0]["kind"], json!("run_start"));
         assert_eq!(children[0]["seq"], json!(1));
-        assert_eq!(children[0]["branches"], json!(["cold-branch"]));
-        assert_eq!(
-            children[0]["branch_meta"][0]["name"],
-            json!("cold-branch")
-        );
-        assert_eq!(
-            children[0]["branch_meta"][0]["lesson"],
-            json!("keep the narrow path")
-        );
-        assert!(
-            children[0]["branch_meta"][0]["steps"]
-                .as_u64()
-                .unwrap_or(0)
-                >= 1,
-            "cached child event count must be projected as steps: {}",
-            children[0]["branch_meta"]
-        );
     }
 
     #[test]
@@ -1639,7 +1336,6 @@ mod tests {
         let handle = spawn_in_process(
             dir.path().to_path_buf(),
             "alpha".to_owned(),
-            Commands::default(),
             cfg,
             sink,
         )
@@ -1679,10 +1375,9 @@ mod tests {
         std::fs::write(dir.path().join("app.txt"), "v1\n").unwrap();
         {
             let mut session = Session::open(dir.path(), "steps", Options::default()).unwrap();
-            let start_ws = super::super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
             session
                 .journal
-                .append(1, "user", json!({"text": "check steps", "workspace_revision_at_start": start_ws}))
+                .append(1, "user", json!({"text": "check steps"}))
                 .unwrap();
             let edit = super::super::compact::modify(
                 &session.ctx,
@@ -1694,7 +1389,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(edit["status"], "ok");
-            let after_ws = super::super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
             session
                 .journal
                 .append(
@@ -1704,8 +1398,6 @@ mod tests {
                         "status": "ok",
                         "operation": "1.2.1",
                         "exit_code": 0,
-                        "before_workspace_revision": start_ws,
-                        "workspace_revision": after_ws,
                         "changed": ["app.txt"],
                     }),
                 )

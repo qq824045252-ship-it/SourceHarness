@@ -96,7 +96,6 @@ pub(crate) fn handle_key(
             state.toggle_sidebar();
         }
         state.focus = if state.focus == FocusPane::Timeline {
-            state.pending_rollback = None;
             FocusPane::Input
         } else {
             FocusPane::Timeline
@@ -154,53 +153,11 @@ pub(crate) fn handle_key(
     if state.focus == FocusPane::Timeline {
         match key.code {
             KeyCode::Esc => {
-                if state.pending_rollback.is_some() {
-                    state.pending_rollback = None;
-                } else {
-                    state.focus = FocusPane::Input;
-                }
+                state.focus = FocusPane::Input;
             }
             KeyCode::Up => state.move_timeline_selection(-1),
             KeyCode::Down => state.move_timeline_selection(1),
             KeyCode::Enter | KeyCode::Char(' ') => state.toggle_selected_timeline_node_expanded(),
-            KeyCode::Char('r') => {
-                if let Some((_, node)) = state.selected_timeline_node() {
-                    if let Some(target) = node.target_seq.or(node.seq) {
-                        let confirmed = state
-                            .pending_rollback
-                            .as_ref()
-                            .is_some_and(|p| p.to_event == target);
-                        if confirmed {
-                            state.pending_rollback = None;
-                            if let Err(err) = backend.send_rollback(target) {
-                                state.push_system(format!("✗ rollback failed: {err}"));
-                            }
-                        } else if let Err(err) = backend.send_rollback_preview(target) {
-                            state.push_system(format!("✗ rollback preview failed: {err}"));
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('b') => {
-                if let Some((_, node)) = state.selected_timeline_node() {
-                    if let Some(seq) = node.seq {
-                        let branch_name = format!("exp-from-{seq}");
-                        if let Err(err) = backend.send_branch(seq, &branch_name, true, true) {
-                            state.push_system(format!("✗ branch failed: {err}"));
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('B') => {
-                if let Some((_, node)) = state.selected_timeline_node() {
-                    if let Some(seq) = node.seq {
-                        let branch_name = format!("exp-from-{seq}");
-                        if let Err(err) = backend.send_branch(seq, &branch_name, false, false) {
-                            state.push_system(format!("✗ branch failed: {err}"));
-                        }
-                    }
-                }
-            }
             KeyCode::Char('h') => {
                 if let Err(err) = backend.send_handoff(Some("Manual checkpoint from TUI")) {
                     state.push_system(format!("✗ handoff failed: {err}"));
@@ -455,21 +412,6 @@ pub(crate) fn handle_mouse(
                         Some(HitTarget::TimelineNode(flat_idx)) => {
                             state.click_timeline_node(flat_idx);
                         }
-                        Some(HitTarget::TimelineDiscardedGroup(rollback_seq)) => {
-                            state.focus = FocusPane::Timeline;
-                            state.toggle_discarded_group(rollback_seq);
-                        }
-                        Some(HitTarget::TimelineBranch {
-                            flat_idx,
-                            branch_idx,
-                        }) => {
-                            if let Some(branch_name) = state.branch_name_at(flat_idx, branch_idx) {
-                                state.focus = FocusPane::Input;
-                                if let Err(err) = backend.send_switch_session(&branch_name, false) {
-                                    state.push_system(format!("✗ branch switch failed: {err}"));
-                                }
-                            }
-                        }
                         _ => {
                             state.focus = FocusPane::Timeline;
                         }
@@ -477,7 +419,6 @@ pub(crate) fn handle_mouse(
                 }
                 PointerPane::Conversation => {
                     state.focus = FocusPane::Input;
-                    state.pending_rollback = None;
                     if let Some(pos) = state.convo_doc_pos(m.column, m.row) {
                         state.selection = Some(TextSelection {
                             anchor: pos,
@@ -489,7 +430,6 @@ pub(crate) fn handle_mouse(
                 PointerPane::Input => {
                     state.selection = None;
                     state.focus = FocusPane::Input;
-                    state.pending_rollback = None;
                     let byte = state.input_byte_at(m.column, m.row);
                     state.cursor_byte = byte;
                     state.input_sel_anchor = Some(byte);
@@ -499,7 +439,6 @@ pub(crate) fn handle_mouse(
                     state.selection = None;
                     state.input_dragging = false;
                     state.focus = FocusPane::Input;
-                    state.pending_rollback = None;
                 }
             }
         }
@@ -595,12 +534,10 @@ fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent)
             // Every fresh press starts a new interaction.
             if state.begin_convo_scrollbar_drag(m.column, m.row) {
                 state.focus = FocusPane::Input;
-                state.pending_rollback = None;
                 return true;
             }
             if state.begin_timeline_scrollbar_drag(m.column, m.row) {
-                // Dragging the sidebar is a scrolling gesture; it leaves focus and any pending
-                // rollback confirmation alone.
+                // Dragging the sidebar is a scrolling gesture; it leaves focus alone.
                 return true;
             }
             // A release that happened outside the terminal can leave a drag behind; every
@@ -637,7 +574,6 @@ fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent)
 
 fn open_session_picker(state: &mut AppState, backend: &mut BackendClient) {
     state.focus = FocusPane::Sessions;
-    state.pending_rollback = None;
     state.convo_scrollbar_drag = None;
     state.timeline_scrollbar_drag = None;
     state.session_picker.mode = SessionModalMode::Browse;

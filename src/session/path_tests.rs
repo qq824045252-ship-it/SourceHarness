@@ -180,7 +180,7 @@ fn absolute_edit_rejects_a_symlink_that_leaves_the_workspace() {
 #[cfg(not(windows))]
 #[test]
 fn non_windows_exec_description_is_posix_sh() {
-    let defs = compact::definitions(false, &crate::config::RuntimeLimits::default());
+    let defs = compact::definitions(&crate::config::RuntimeLimits::default());
     let exec = defs.iter().find(|def| def["name"] == "exec").unwrap();
     let desc = exec["description"].as_str().unwrap();
     assert!(desc.contains("/bin/sh"), "{desc}");

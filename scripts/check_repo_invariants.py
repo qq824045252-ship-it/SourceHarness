@@ -69,7 +69,6 @@ MODEL_FACING_TOOL_FILES = (
     "src/session/compact.rs",
     "src/session/exec.rs",
     "src/session/tools.rs",
-    "src/session/rollback.rs",
     "src/skills.rs",
     "src/mcp.rs",
 )

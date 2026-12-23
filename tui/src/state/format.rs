@@ -18,7 +18,6 @@ pub fn summarize_tool_counts<'a>(
     // What the group actually did, in the order it did it: the collapsed row is the only thing a
     // reader sees, so file names and the last verification beat a bare tally of tool names.
     let mut edited: Vec<String> = Vec::new();
-    let mut last_valid: Option<&str> = None;
     for t in tools {
         *counts.entry(t.tool.as_str()).or_insert(0) += 1;
         total_ms = total_ms.saturating_add(t.duration_ms);
@@ -33,9 +32,6 @@ pub fn summarize_tool_counts<'a>(
                     edited.push(name);
                 }
             }
-        }
-        if t.tool == "valid" {
-            last_valid = Some(t.status.as_str());
         }
     }
     let mut parts = Vec::new();
@@ -52,15 +48,8 @@ pub fn summarize_tool_counts<'a>(
     if let Some(&execs) = counts.get("exec") {
         parts.push(format!("{execs} exec"));
     }
-    if let Some(status) = last_valid {
-        parts.push(format!(
-            "valid {}",
-            if status == "fail" { "FAIL" } else { "PASS" }
-        ));
-    }
     if parts.is_empty() {
-        // A group of only rollbacks (or anything unrecognised) still needs a label.
-        for key in ["read", "edit", "write", "exec", "valid", "rb"] {
+        for key in ["read", "edit", "write", "exec", "job", "skill"] {
             if let Some(&n) = counts.get(key) {
                 parts.push(format!("{n} {key}"));
             }
@@ -142,11 +131,7 @@ pub(super) fn compact_cwd(cwd: &str) -> String {
 }
 
 pub(super) fn short_tool_name(name: &str) -> &str {
-    match name {
-        "validate" => "valid",
-        "rollback" => "rb",
-        other => other,
-    }
+    name
 }
 
 pub(super) fn extract_tool_target(name: &str, raw_args: &str) -> String {
@@ -176,7 +161,7 @@ pub(super) fn extract_tool_target(name: &str, raw_args: &str) -> String {
 }
 
 pub(super) fn summarize_tool_call(
-    name: &str,
+    _name: &str,
     status: &str,
     delivery: Option<&str>,
     error_code: Option<&str>,
@@ -187,9 +172,6 @@ pub(super) fn summarize_tool_call(
             "fail".to_owned(),
             error_code.unwrap_or("ERR").to_owned(),
         );
-    }
-    if name == "validate" {
-        return ("pass".to_owned(), "PASS".to_owned());
     }
     if delivery == Some("folded") {
         return ("folded".to_owned(), format!("folded {}B", response_bytes));

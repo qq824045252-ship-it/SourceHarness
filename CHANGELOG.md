@@ -1,5 +1,38 @@
 # Changelog
 
+## v4.0.0 — 2026-12-23
+
+### Removed (Breaking)
+
+- **Workspace snapshots & `validate` tool**: removed `src/session/validation.rs`,
+  `src/session/validation_input_tests.rs`, `save_workspace*`, `workspace_version`,
+  `snapshots_disabled`, `checkpoint_notice`, `Commands` / `--checks`, and the `fork`
+  subcommand. Sessions no longer walk or snapshot the workspace tree on open,
+  per-turn, or around `exec`.
+- **`rollback` tool & timeline rollback**: removed `src/session/rollback.rs`,
+  `src/session/rollback_notice_tests.rs`, `LoopSignal::Rollback`, and TUI
+  timeline rollback preview/execution (`Ctrl+T` rollback).
+- **Session branching (`branch`)**: removed `src/session/branch.rs`, CLI `branch`,
+  `LoopSignal::Branch`, `branch.json` / `BranchInfo` / `BranchSummary`, and TUI
+  branch tree / branch creation controls.
+- **Multi-worker `orchestrate` & `merge`**: removed `src/session/orchestrate.rs`,
+  `src/session/merge.rs`, `tests/orchestrate_flow.rs`, CLI `orchestrate`, and
+  `worker` (`spawn`/`rebase`/`merge`) subcommands.
+- **Exec change detection**: without workspace snapshots `exec_receipt.changed`
+  is always empty and `exec` never reports `workspace_changed` / `Workspace
+  changed: ...`; timeline nodes use `exec_ok` even when the command writes files.
+  The deterministic corpus shrank from 1000 to 900 tasks (validate/rollback
+  groups and `checks` fields removed).
+
+### Preserved
+
+- Core 5-tool model surface (`read` with `paths=["path:start-end"]`, `edit` with
+  single-file hash `revision()` & `REVISION_CONFLICT`, `write`, `exec`, `job`)
+  plus conditional `skill`.
+- Per-session `session.lock`, run-scoped `.sourceharness/workspace.lock`,
+  `session.db` logging, `result_ref` folding, and `handoff` conversation
+  compression (deriving touched files from `edit_receipt`/`changeset_receipt`).
+
 ## v3.1.3 — 2026-12-23
 
 ### Added

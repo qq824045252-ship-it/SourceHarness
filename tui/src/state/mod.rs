@@ -129,10 +129,6 @@ pub enum TimelineNodeKind {
     ExecChanged,
     ExecOk,
     ExecFail,
-    ValidPass,
-    ValidFail,
-    Rollback,
-    Merge,
 }
 
 #[derive(Debug, Clone)]
@@ -140,26 +136,10 @@ pub struct TimelineChildNode {
     pub kind: TimelineNodeKind,
     pub label: String,
     pub seq: Option<usize>,
-    pub target_seq: Option<usize>,
     pub detail: String,
-    pub branches: Vec<String>,
     pub expanded: bool,
     /// Conversation entry this node describes, so selecting the node can scroll the log to it.
     pub entry_idx: Option<usize>,
-}
-
-/// Optional read-only summary of a child branch, projected from its `branch.json` / `meta.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BranchMeta {
-    pub name: String,
-    pub steps: usize,
-    pub lesson: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RollbackPreview {
-    pub to_event: usize,
-    pub paths: Vec<String>,
 }
 
 /// Every `:` command the input line understands, with the argument rule the completion uses.
@@ -231,10 +211,7 @@ pub struct TimelineEpoch {
     pub collapsed: bool,
 }
 
-/// One rendered row of the right-hand branch exploration tree.
-///
-/// The projection keeps `flat_idx` values pointing at the original `epochs` storage: only the
-/// visible shape changes when a discarded rollback attempt folds or unfolds.
+/// One rendered row of the right-hand timeline tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineTreeRow {
     EpochHeader {
@@ -245,30 +222,6 @@ pub enum TimelineTreeRow {
         epoch_idx: usize,
         flat_idx: usize,
         is_last_in_epoch: bool,
-        has_forks_below: bool,
-    },
-    /// Collapsed/expanded header for an abandoned attempt folded by a rollback.
-    DiscardedGroupHeader {
-        rollback_seq: usize,
-        rollback_flat_idx: usize,
-        target_seq: usize,
-        step_count: usize,
-        expanded: bool,
-        continues_trunk: bool,
-    },
-    /// Individual step inside an expanded discarded attempt.
-    DiscardedChildNode {
-        flat_idx: usize,
-        is_last_in_group: bool,
-        continues_trunk: bool,
-    },
-    /// Child session forked via `b` / `B` from `parent_flat_idx`.
-    BranchLeaf {
-        parent_flat_idx: usize,
-        branch_idx: usize,
-        name: String,
-        is_last_branch: bool,
-        continues_trunk: bool,
     },
 }
 
@@ -306,8 +259,6 @@ pub enum HitTarget {
     ToolItem { entry_idx: usize, tool_idx: usize },
     TimelineEpoch(usize),
     TimelineNode(usize),
-    TimelineDiscardedGroup(usize),
-    TimelineBranch { flat_idx: usize, branch_idx: usize },
 }
 
 /// Which pane owns a pointer position, in screen coordinates.
@@ -452,7 +403,6 @@ pub struct AppState {
     pub cursor_byte: usize,
     pub input_sel_anchor: Option<usize>,
     pub selected_timeline_idx: usize,
-    pub pending_rollback: Option<RollbackPreview>,
     pub inspect_cache: BTreeMap<String, Vec<String>>,
     pub step_in_turn: usize,
     pub convo_area: PaneRect,
@@ -485,10 +435,6 @@ pub struct AppState {
     pub pending_convo_entry: Option<usize>,
     /// Start entry indices of the process groups the reader has opened. Absent means folded.
     pub expanded_process_groups: HashSet<usize>,
-    /// Rollback event `seq`s whose discarded-attempt branch is currently expanded.
-    pub expanded_discarded_rollbacks: HashSet<usize>,
-    /// Child branch summaries keyed by branch session name, shown beside branch leaves.
-    pub branch_meta: BTreeMap<String, BranchMeta>,
     /// The `?` cheat sheet, which swallows keys while it is up.
     pub help_open: bool,
     /// Command completion derived from the input line, recomputed after every edit.
@@ -554,7 +500,6 @@ impl AppState {
             cursor_byte: 0,
             input_sel_anchor: None,
             selected_timeline_idx: 0,
-            pending_rollback: None,
             inspect_cache: BTreeMap::new(),
             step_in_turn: 0,
             convo_area: PaneRect::default(),
@@ -577,8 +522,6 @@ impl AppState {
             convo_row_flash: None,
             pending_convo_entry: None,
             expanded_process_groups: HashSet::new(),
-            expanded_discarded_rollbacks: HashSet::new(),
-            branch_meta: BTreeMap::new(),
             help_open: false,
             completion: None,
             workspace_files: Vec::new(),
@@ -615,7 +558,6 @@ impl AppState {
             collapsed: false,
         }];
         self.inspect_cache.clear();
-        self.pending_rollback = None;
         self.selection = None;
         self.last_run_outcome = None;
         self.activity = ActivityMode::Idle;
@@ -632,8 +574,6 @@ impl AppState {
         self.convo_row_flash = None;
         self.pending_convo_entry = None;
         self.expanded_process_groups.clear();
-        self.expanded_discarded_rollbacks.clear();
-        self.branch_meta.clear();
         self.help_open = false;
         self.completion = None;
         self.workspace_files.clear();
@@ -693,12 +633,6 @@ impl AppState {
         self.session_picker.selected_idx = (cur + delta).clamp(0, count as isize - 1) as usize;
     }
 
-    pub fn branch_name_at(&self, flat_idx: usize, branch_idx: usize) -> Option<String> {
-        let nodes = self.flat_timeline_nodes();
-        let (_, node) = nodes.get(flat_idx)?;
-        node.branches.get(branch_idx).cloned()
-    }
-
     pub fn is_running(&self) -> bool {
         matches!(
             self.activity,
@@ -731,7 +665,6 @@ impl AppState {
         self.timeline_scrollbar_drag = None;
         if !self.sidebar_open && self.focus == FocusPane::Timeline {
             self.focus = FocusPane::Input;
-            self.pending_rollback = None;
         }
     }
 

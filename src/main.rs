@@ -7,7 +7,7 @@ use source_harness::config::{
     init_config_dir, init_global_config, load_gateway_config_with_profile, GatewayOverrides,
 };
 use source_harness::session::{
-    self, Commands, EventSink, ExportFormat, JsonlObserver, MetaPatch, Options, OrchestratePlan,
+    self, EventSink, ExportFormat, JsonlObserver, MetaPatch, Options,
     PruneOptions, Session, SessionSummary,
 };
 use source_harness::transport::{GatewayConfig, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
@@ -78,8 +78,6 @@ fn classify_error_exit_code(msg: &str) -> i32 {
     if msg.starts_with("Invalid `")
         || msg.starts_with("Model profile `")
         || msg.starts_with("Multiple models defined")
-        || msg.starts_with("Place the checks file outside")
-        || msg.contains("requires an absolute path to a validation executable")
         || msg.starts_with("Environment variable `")
     {
         return EXIT_CONFIG;
@@ -179,11 +177,7 @@ fn open_session(args: &[String]) -> Result<(PathBuf, String, Session), CliError>
         create_new.as_ref().map(|o| o.as_deref()),
         false,
     )?;
-    let commands = match parse_flag(args, "--checks")? {
-        Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
-        None => Commands::default(),
-    };
-    let session = Session::open(&root, &name, Options { commands })?;
+    let session = Session::open(&root, &name, Options::default())?;
     for warning in session.startup_warnings() {
         eprintln!("[warn] {warning}");
     }
@@ -203,7 +197,7 @@ fn run_cli() -> Result<(), CliError> {
             Ok(())
         }
         "agent" => {
-            let vflags = with_gateway_flags(&["--root", "--session", "--checks", "--prompt", "--events", "--event-log"]);
+            let vflags = with_gateway_flags(&["--root", "--session", "--prompt", "--events", "--event-log"]);
             validate_flags(&args[1..], &vflags, &["--resume", "--continue"], &["--new"], false)?;
             let (root, name, mut session) = open_session(&args[1..])?;
             let cfg = load_cli_gateway_config(&root, &args[1..])?;
@@ -239,14 +233,14 @@ fn run_cli() -> Result<(), CliError> {
             Ok(())
         }
         "chat" => {
-            let vflags = with_gateway_flags(&["--root", "--session", "--checks"]);
+            let vflags = with_gateway_flags(&["--root", "--session"]);
             validate_flags(&args[1..], &vflags, &[], &["--new"], false)?;
             let (root, _, session) = open_session(&args[1..])?;
             let cfg = load_cli_gateway_config(&root, &args[1..])?;
             run_session_chat(session, ResponsesClient::new(cfg)).map_err(CliError::from)
         }
         "serve" => {
-            let vflags = with_gateway_flags(&["--root", "--session", "--checks"]);
+            let vflags = with_gateway_flags(&["--root", "--session"]);
             validate_flags(&args[1..], &vflags, &["--stdio"], &["--new"], false)?;
             if !args[1..].iter().any(|a| a == "--stdio") {
                 return Err(CliError::usage("Use `source_harness serve --stdio --root <dir> [--session <name> | --new [<prefix>]] ...` for headless JSONL piping, or launch `source_harness-tui` directly."));
@@ -260,12 +254,8 @@ fn run_cli() -> Result<(), CliError> {
                 create_new.as_ref().map(|o| o.as_deref()),
                 false,
             )?;
-            let commands = match parse_flag(&args[1..], "--checks")? {
-                Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
-                None => Commands::default(),
-            };
             let cfg = load_cli_gateway_config(&root, &args[1..])?;
-            session::serve_stdio(&root, &name, commands, &cfg).map_err(CliError::from)
+            session::serve_stdio(&root, &name, &cfg).map_err(CliError::from)
         }
         "acp" => {
             let vflags = with_gateway_flags(&["--api-key"]);
@@ -295,33 +285,6 @@ fn run_cli() -> Result<(), CliError> {
             print!("{}", session::inspect(&root, &name, reference.as_deref(), event)?);
             Ok(())
         }
-        "fork" => {
-            validate_flags(&args[1..], &["--root", "--session", "--revision", "--to"], &[], &[], false)?;
-            let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let explicit = parse_flag(&args[1..], "--session")?;
-            let name = session::resolve_session_target(&root, explicit.as_deref(), None, true)?;
-            let manifest = parse_flag(&args[1..], "--revision")?.ok_or_else(|| CliError::usage("Missing --revision <workspace_revision>"))?;
-            let dest = parse_flag(&args[1..], "--to")?.ok_or_else(|| CliError::usage("Missing --to <new-directory>"))?;
-            session::fork_snapshot(&root, &name, &manifest, &PathBuf::from(&dest))?;
-            println!("Restored snapshot {manifest} to {dest}");
-            Ok(())
-        }
-        "branch" => {
-            validate_flags(&args[1..], &["--root", "--from", "--to", "--event", "--lesson"], &["--no-restore"], &[], false)?;
-            let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let explicit_from = parse_flag(&args[1..], "--from")?;
-            let from = session::resolve_session_target(&root, explicit_from.as_deref(), None, true)?;
-            let to = parse_flag(&args[1..], "--to")?.ok_or_else(|| CliError::usage("Missing --to <new-session>"))?;
-            let event: usize = parse_flag(&args[1..], "--event")?
-                .ok_or_else(|| CliError::usage("Missing --event <seq>"))?
-                .parse()
-                .map_err(|_| CliError::usage("Invalid --event number"))?;
-            let lesson = parse_flag(&args[1..], "--lesson")?;
-            let restore = !args[1..].iter().any(|a| a == "--no-restore");
-            let info = session::branch_session(&root, &from, &to, event, lesson.as_deref(), restore)?;
-            println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
-            Ok(())
-        }
         "handoff" => {
             validate_flags(&args[1..], &["--root", "--session", "--note"], &[], &[], false)?;
             let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
@@ -331,85 +294,6 @@ fn run_cli() -> Result<(), CliError> {
             let info = session::handoff_session(&root, &name, note.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
             Ok(())
-        }
-        "orchestrate" => {
-            let vflags = with_gateway_flags(&["--root", "--plan", "--checks", "--session", "--events", "--event-log"]);
-            validate_flags(&args[1..], &vflags, &[], &[], false)?;
-            let root = PathBuf::from(parse_flag(&args[1..], "--root")?.unwrap_or_else(|| ".".to_owned()));
-            let plan_arg = parse_flag(&args[1..], "--plan")?.ok_or_else(|| CliError::usage("Missing --plan <file | ->"))?;
-            let raw_plan = if plan_arg == "-" {
-                let mut buf = String::new();
-                io::Read::read_to_string(&mut io::stdin(), &mut buf).map_err(|e| e.to_string())?;
-                buf
-            } else {
-                std::fs::read_to_string(&plan_arg).map_err(|e| format!("Failed to read plan `{plan_arg}`: {e}"))?
-            };
-            let plan = OrchestratePlan::from_json_str(&raw_plan)?;
-            let commands = match parse_flag(&args[1..], "--checks")? {
-                Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
-                None => Commands::default(),
-            };
-            let main_sess = parse_flag(&args[1..], "--session")?;
-            let cfg = load_cli_gateway_config(&root, &args[1..])?;
-            let sink = parse_events_sink(&args[1..])?;
-            let report = session::orchestrate(&root, &plan, &commands, main_sess.as_deref(), &cfg, sink)?;
-            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
-            if report.status != "ok" {
-                return Err(CliError::from(format!("Orchestrate finished with status `{}`.", report.status)));
-            }
-            Ok(())
-        }
-        "worker" => {
-            let Some((sub, rest)) = extract_subcommand(
-                &args[1..],
-                &["--root", "--name", "--to", "--from", "--session", "--checks", "--worker"],
-            ) else {
-                return Err(CliError::usage("Use `source_harness worker spawn ...`, `source_harness worker rebase ...`, or `source_harness worker merge ...`."));
-            };
-            match sub.as_str() {
-                "spawn" => {
-                    validate_flags(&rest, &["--root", "--name", "--to"], &[], &[], false)?;
-                    let root = PathBuf::from(parse_flag(&rest, "--root")?.unwrap_or_else(|| ".".to_owned()));
-                    let name = parse_flag(&rest, "--name")?.ok_or_else(|| CliError::usage("Missing --name <worker>"))?;
-                    let dest = parse_flag(&rest, "--to")?.ok_or_else(|| CliError::usage("Missing --to <worker-dir>"))?;
-                    let info = session::spawn_worker(&root, &name, &PathBuf::from(&dest))?;
-                    println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
-                    Ok(())
-                }
-                "merge" => {
-                    validate_flags(&rest, &["--root", "--from", "--session", "--checks"], &[], &[], false)?;
-                    let root = PathBuf::from(parse_flag(&rest, "--root")?.unwrap_or_else(|| ".".to_owned()));
-                    let from = parse_flag(&rest, "--from")?.ok_or_else(|| CliError::usage("Missing --from <worker-dir>"))?;
-                    let main_sess = parse_flag(&rest, "--session")?;
-                    let commands = match parse_flag(&rest, "--checks")? {
-                        Some(path) => Commands::from_compact_file(Path::new(&path), &root)?,
-                        None => Commands::default(),
-                    };
-                    let report = session::merge_worker(&root, &PathBuf::from(&from), &commands, main_sess.as_deref())?;
-                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
-                    if report.status != "ok" {
-                        return Err(CliError::from(format!("Merge rejected ({}): {:?}", report.status, report.code)));
-                    }
-                    Ok(())
-                }
-                "rebase" => {
-                    validate_flags(&rest, &["--root", "--worker", "--from"], &[], &[], false)?;
-                    let root = PathBuf::from(parse_flag(&rest, "--root")?.unwrap_or_else(|| ".".to_owned()));
-                    let worker = match parse_flag(&rest, "--worker")? {
-                        Some(w) => w,
-                        None => parse_flag(&rest, "--from")?.ok_or_else(|| CliError::usage("Missing --worker <worker-dir>"))?,
-                    };
-                    let report = session::rebase_worker(&root, &PathBuf::from(&worker))?;
-                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
-                    if report.status != "ok" {
-                        return Err(CliError::from(format!("Rebase rejected ({}): {:?}", report.status, report.code)));
-                    }
-                    Ok(())
-                }
-                other => Err(CliError::usage(format!(
-                    "Unknown worker subcommand: `{other}`. Use `spawn`, `rebase`, or `merge`."
-                ))),
-            }
         }
         "init" => {
             validate_flags(&args[1..], &["--root"], &[], &[], false)?;
@@ -833,15 +717,6 @@ fn run_session_subcommand(args: &[String]) -> Result<(), CliError> {
                 detail.blob_count,
                 format_bytes(detail.blob_bytes),
             );
-            if let Some(branch) = &s.branch {
-                println!(
-                    "Parent:   {} @ event #{}",
-                    branch.parent_session, branch.fork_event
-                );
-            }
-            if !s.children.is_empty() {
-                println!("Branches: {}", s.children.join(", "));
-            }
             for ep in &detail.epochs {
                 let trig = ep.trigger.as_deref().unwrap_or("initial");
                 println!("  E{}: {}T · {}S ({trig})", ep.epoch, ep.turns, ep.steps);
@@ -1060,19 +935,13 @@ fn print_usage() {
     println!(
         "source_harness {}\nUsage:\n  \
          source_harness [--version | -V | --help | -h]\n  \
-         source_harness agent --root <dir> [--session <name> | --new [<prefix>]] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>] [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness chat --root <dir> [--session <name> | --new [<prefix>]] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
-         source_harness serve --stdio --root <dir> [--session <name> | --new [<prefix>]] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness agent --root <dir> [--session <name> | --new [<prefix>]] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--events jsonl] [--event-log <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness chat --root <dir> [--session <name> | --new [<prefix>]] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
+         source_harness serve --stdio --root <dir> [--session <name> | --new [<prefix>]] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness acp [--profile <name>] [--model <m>] [--base-url <url>] [--api-key <key>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]\n  \
          source_harness session <list|new|show|switch|rename|title|pin|unpin|archive|unarchive|delete|prune|export> [args...]\n  \
          source_harness history --root <dir> [--session <name>] [--ref <result_ref> | --event <seq> | --timeline]\n  \
-         source_harness fork --root <dir> [--session <name>] --revision <workspace_revision> --to <new-directory>\n  \
-         source_harness branch --root <dir> [--from <session>] --to <new-session> --event <seq> [--lesson <text>] [--no-restore]\n  \
          source_harness handoff --root <dir> [--session <name>] [--note <text>]\n  \
-         source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>\n  \
-         source_harness worker rebase --root <main-dir> --worker <worker-dir>\n  \
-         source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]\n  \
          source_harness skills check [--root <dir>]\n  \
          source_harness init [--root <dir>]",
         env!("CARGO_PKG_VERSION")
@@ -1114,7 +983,6 @@ mod tests {
         assert_eq!(classify_error_exit_code("IO error: connection reset"), EXIT_TRANSPORT);
         assert_eq!(classify_error_exit_code("Model turn limit reached. The run can be resumed."), EXIT_PAUSED);
         assert_eq!(classify_error_exit_code("Loop guard paused this run."), EXIT_PAUSED);
-        assert_eq!(classify_error_exit_code("Place the checks file outside the workspace."), EXIT_CONFIG);
         assert_eq!(classify_error_exit_code("Something else"), EXIT_RUNTIME);
     }
 }

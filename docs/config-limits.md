@@ -1,6 +1,6 @@
 # SourceHarness 限制参数修改指南
 
-版本基准：`source_harness 3.1.3`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
+版本基准：`source_harness 4.0.0`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
 
 ## 1. 改哪里
 
@@ -8,7 +8,7 @@
 
 | 顺序 | 位置 | 说明 |
 | --- | --- | --- |
-| 1 | CLI 参数 | 只在启动 `agent` / `chat` / `serve` / `orchestrate` 时生效 |
+| 1 | CLI 参数 | 只在启动 `agent` / `chat` / `serve` / `acp` 时生效 |
 | 2 | 环境变量 | 优先于所有配置文件 |
 | 3 | `<workspace>/.sourceharness/model.json` | 只覆盖 `context_window`、`timeout_secs` 两项限制，其余字段属连接配置 |
 | 4 | `<workspace>/.sourceharness/config.json` | 工作区级限制 |
@@ -31,7 +31,7 @@
 | `max_turns` | 0 | 单次 run 最多模型轮次，`0` = 不限 | `SOURCE_HARNESS_MAX_TURNS` | `--max-turns` |
 | `timeout_secs` | 600 | 单次 HTTP 请求超时（秒） | `OPENAI_TIMEOUT_SECS`（>0） | `--timeout-secs`（≥1） |
 | `context_window` | 160000 | 自动 handoff 判定用的上下文窗口，`0` = 关闭自动 handoff | `OPENAI_CONTEXT_WINDOW` | `--context-window` |
-| `handoff_soft_pct` | 70 | 软 handoff 阈值（窗口百分比，支持 `validate` 及 `cargo`/`pytest`/`npm` 等通过里程碑） | `SOURCE_HARNESS_HANDOFF_SOFT_PCT`（≤100） | 无 |
+| `handoff_soft_pct` | 70 | 软 handoff 阈值（窗口百分比，支持 `cargo`/`pytest`/`npm` 等通过里程碑） | `SOURCE_HARNESS_HANDOFF_SOFT_PCT`（≤100） | 无 |
 | `handoff_hard_pct` | 85 | 硬 handoff 阈值（窗口百分比） | `SOURCE_HARNESS_HANDOFF_HARD_PCT`（≤100） | 无 |
 | `max_handoffs_per_run` | 0 | 单次 run 自动 handoff 上限，`0` = 不限 | `SOURCE_HARNESS_MAX_HANDOFFS` | `--max-handoffs` |
 | `rot_gc_pct` | 0 | ContextRotGc 触发比例，`0` = 关闭，有效区间 1–100 | `SOURCE_HARNESS_ROT_GC_PCT`（≤100） | `--rot-gc-pct`（0–100） |
@@ -82,7 +82,7 @@
 | 搜索结果单条摘要 | 600 字节 | `src/budget.rs` `MAX_HIT_TEXT_BYTES` |
 | 大响应折叠阈值（skill/mcp 转 artifact + 截断预览） | 65536 字节（64 KiB） | `src/session/mod.rs` `INLINE_LIMIT` |
 | read 单页内容（盲读 16 KiB，带 outline 时 14 KiB；指定范围精准读 48 KiB；批量读总预算 32 KiB，`paths` 可共享 `start_line`/`end_line`/`force`，每条路径还可加 `:start-end` 指定独立行段） | 16 / 48 / 32 KiB | `src/session/tools.rs` / `src/session/compact.rs` |
-| exec / validate 输出预览上限（成功 8 KiB + cargo/pytest 摘要；失败 >6 KiB 触发 L2 提炼，上限 16 KiB） | 8 / 6 / 16 KiB | `src/session/output.rs` |
+| exec 输出预览上限（成功 8 KiB + cargo/pytest 摘要；失败 >6 KiB 触发 L2 提炼，上限 16 KiB） | 8 / 6 / 16 KiB | `src/session/output.rs` |
 | exec 命令字符串上限 | 131072 字节（128 KiB） | `src/session/exec.rs` `MAX_COMMAND_BYTES` |
 | exec stdin 上限 | 1048576 字节（1 MiB） | `src/session/exec.rs` `MAX_STDIN_BYTES` |
 | 单次 read 批量文件数 | 32 | `src/session/compact.rs` `MAX_READ_PATHS` |
@@ -90,7 +90,7 @@
 | 搜索命中总数 / 单文件命中 / 目录分布文件数 | 500 / 100 / 100 | `src/session/tools.rs` |
 | handoff 种子上限 / 触碰文件数 / 最小间隔轮数 | 64 KiB / 150 / 3 | `src/session/handoff/` |
 | handoff ledger / 工作集 / 单文件 / 工作文件数 / 失败预览 | 6 KiB / 16 KiB / 6 KiB / 4 / 6 KiB | `src/session/handoff/` |
-| RotGC 触发下限（输入占比 / 工具输出字节 / 单次回滚字节） | 35% / 1024 / 4096 | `src/session/handoff/` |
+| RotGC 触发下限（输入占比 / 工具输出字节） | 35% / 1024 | `src/session/handoff/` |
 | HTTP 重试次数 / 退避毫秒 | 6 次 / `[1000, 2000, 4000, 8000, 15000]` | `src/transport/mod.rs` |
 | MCP 默认请求超时 | 180 秒 | `src/mcp.rs` `DEFAULT_MCP_TIMEOUT_SECS` |
 | `read` 本地图片内联上限（`.png`/`.jpg`/`.webp`） | 4 MiB | `src/session/tools.rs` `MAX_IMAGE_BYTES` |

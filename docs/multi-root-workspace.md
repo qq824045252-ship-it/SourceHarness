@@ -1,6 +1,6 @@
 # 多根工作区（Additional Directories）方案
 
-> 状态：设计稿，尚未实现。
+> 状态：历史设计稿。v4.0.0 已移除全工作区快照、`validate`、`rollback`、`branch`/`fork` 与 `worker`/`orchestrate`，文中相关章节仅作存档；多根读写与自身 `edit` 哈希校验仍可按此推进。
 > 背景：`acp-08` 的跨仓库任务里，`../mygo` 的 read/edit/write 全部报 `INVALID_PATH`，模型只能改用 `exec` + Python 修改外部仓库，绕过快照、rollback 和乐观锁。
 > 目标读者：SourceHarness 内核、ACP 传输层、MyBuddy 外部 Agent 接线。
 

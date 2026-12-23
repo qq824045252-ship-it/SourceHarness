@@ -1,7 +1,7 @@
 use crossterm::event::{KeyEvent, MouseEvent};
 use serde_json::Value;
 use source_harness::session::{
-    spawn_in_process, Commands, EventSink, InProcessHandle, MetaPatch, SessionSummary,
+    spawn_in_process, EventSink, InProcessHandle, MetaPatch, SessionSummary,
 };
 use source_harness::transport::GatewayConfig;
 use std::io::{self, Write};
@@ -99,11 +99,6 @@ pub enum WireEvent {
     Notice {
         level: String,
         text: String,
-    },
-    WorkerMerge {
-        worker: String,
-        status: String,
-        code: Option<String>,
     },
     RunEnd {
         status: String,
@@ -220,11 +215,6 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
             reason: val["reason"].as_str().unwrap_or("PAUSED").to_owned(),
             round: val["round"].as_u64().unwrap_or(0) as usize,
         }),
-        "worker_merge" => Some(WireEvent::WorkerMerge {
-            worker: val["worker"].as_str().unwrap_or("worker").to_owned(),
-            status: val["status"].as_str().unwrap_or("ok").to_owned(),
-            code: val["code"].as_str().map(str::to_owned),
-        }),
         "notice" => Some(WireEvent::Notice {
             level: val["level"].as_str().unwrap_or("warn").to_owned(),
             text: val["text"].as_str().unwrap_or("").to_owned(),
@@ -301,7 +291,6 @@ impl BackendClient {
     pub fn start(
         root: PathBuf,
         session: String,
-        commands: Commands,
         cfg: GatewayConfig,
         tx: Sender<AppEvent>,
     ) -> Result<Self, String> {
@@ -309,7 +298,7 @@ impl BackendClient {
             tx,
             buf: String::new(),
         });
-        let handle = spawn_in_process(root, session, commands, cfg, sink)?;
+        let handle = spawn_in_process(root, session, cfg, sink)?;
         Ok(Self { handle })
     }
 
@@ -332,25 +321,6 @@ impl BackendClient {
 
     pub fn send_handoff(&mut self, note: Option<&str>) -> Result<(), String> {
         self.handle.send_handoff(note)
-    }
-
-    pub fn send_rollback_preview(&mut self, to_event: usize) -> Result<(), String> {
-        self.handle.send_rollback(to_event, true)
-    }
-
-    pub fn send_rollback(&mut self, to_event: usize) -> Result<(), String> {
-        self.handle.send_rollback(to_event, false)
-    }
-
-    pub fn send_branch(
-        &mut self,
-        from_event: usize,
-        name: &str,
-        restore: bool,
-        switch: bool,
-    ) -> Result<(), String> {
-        self.handle
-            .send_branch(from_event, name, None, !restore, switch)
     }
 
     pub fn send_list_sessions(&mut self, include_archived: bool) -> Result<(), String> {

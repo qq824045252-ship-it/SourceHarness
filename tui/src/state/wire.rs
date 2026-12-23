@@ -2,8 +2,8 @@ use super::format::{
     compact_cwd, estimate_tokens, extract_tool_target, short_tool_name, summarize_tool_call,
 };
 use super::{
-    ActivityMode, AppState, BranchMeta, ConversationEntry, RollbackPreview, RunOutcome,
-    TimelineChildNode, TimelineEpoch, TimelineNodeKind, ToolCardItem,
+    ActivityMode, AppState, ConversationEntry, RunOutcome, TimelineChildNode, TimelineEpoch,
+    TimelineNodeKind, ToolCardItem,
 };
 use crate::protocol::WireEvent;
 use std::time::Instant;
@@ -167,9 +167,7 @@ impl AppState {
                         kind: TimelineNodeKind::RunStart,
                         label,
                         seq: Some(checkpoint_seq),
-                        target_seq: None,
                         detail: format!("Run #{run_num} (id {run}) start checkpoint (#{checkpoint_seq})"),
-                        branches: Vec::new(),
                         expanded: false,
                         entry_idx: None,
                     });
@@ -346,30 +344,6 @@ impl AppState {
                 let glyph = if level == "warn" { "⚠" } else { "·" };
                 self.push_system(format!("{glyph} {text}"));
             }
-            WireEvent::WorkerMerge {
-                worker,
-                status,
-                code,
-            } => {
-                let label = format!("⚡ merge {worker} {status}");
-                let detail = match code {
-                    Some(c) => format!("Worker {worker} merge {status} ({c})"),
-                    None => format!("Worker {worker} merge {status}"),
-                };
-                if let Some(ep) = self.epochs.iter_mut().find(|e| e.active) {
-                    ep.children.push(TimelineChildNode {
-                        kind: TimelineNodeKind::Merge,
-                        label,
-                        seq: None,
-                        target_seq: None,
-                        detail,
-                        branches: Vec::new(),
-                        expanded: false,
-                        entry_idx: None,
-                    });
-                }
-                self.select_latest_timeline_if_unfocused();
-            }
             WireEvent::RunEnd {
                 status,
                 reason,
@@ -441,89 +415,18 @@ impl AppState {
                 detail,
             } => {
                 if status == "ok" {
-                    match action.as_str() {
-                        "handoff" => {
-                            let epoch = detail["epoch"].as_u64().unwrap_or(self.metrics.epoch as u64 + 1) as usize;
-                            let seed_bytes = detail["seed_bytes"].as_u64().unwrap_or(0) as usize;
-                            self.apply_wire(WireEvent::Handoff {
-                                epoch,
-                                trigger: "manual".to_owned(),
-                                degraded: false,
-                                seed_bytes,
-                                ledger_tag: self.metrics.active_ledger.clone(),
-                            });
-                        }
-                        "rollback_preview" => {
-                            let to_event = detail["checkpoint_event"].as_u64().unwrap_or(0) as usize;
-                            let paths: Vec<String> = detail["paths"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|v| v.as_str().map(str::to_owned))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            self.pending_rollback = Some(RollbackPreview { to_event, paths });
-                        }
-                        "rollback" => {
-                            self.pending_rollback = None;
-                            let target = detail["checkpoint_event"].as_u64().map(|n| n as usize);
-                            let receipt_seq = detail["receipt_seq"].as_u64().map(|n| n as usize);
-                            let dup = receipt_seq.is_some_and(|s| self.has_timeline_seq(s));
-                            if !dup {
-                                // The system line below is the entry this node points at.
-                                let entry_idx = self.entries.len();
-                                if let Some(ep) = self.epochs.iter_mut().find(|e| e.active) {
-                                    ep.children.push(TimelineChildNode {
-                                        kind: TimelineNodeKind::Rollback,
-                                        label: "↺ rollback".to_owned(),
-                                        seq: receipt_seq,
-                                        target_seq: target,
-                                        detail: format!("Restored workspace to #{}.", target.unwrap_or(0)),
-                                        branches: Vec::new(),
-                                        expanded: false,
-                                        entry_idx: Some(entry_idx),
-                                    });
-                                }
-                                self.select_latest_timeline_if_unfocused();
-                            }
-                            self.push_system(format!(
-                                "↺ Rolled back workspace to #{}",
-                                target.unwrap_or(0)
-                            ));
-                        }
-                        "branch" => {
-                            let bname = detail["session"].as_str().unwrap_or("branch");
-                            let fork_seq = detail["fork_event"].as_u64().map(|n| n as usize);
-                            self.branch_meta.insert(
-                                bname.to_owned(),
-                                BranchMeta {
-                                    name: bname.to_owned(),
-                                    steps: 0,
-                                    lesson: detail["lesson"].as_str().map(str::to_owned),
-                                },
-                            );
-                            if let Some(seq) = fork_seq {
-                                for ep in &mut self.epochs {
-                                    for node in &mut ep.children {
-                                        if node.seq == Some(seq)
-                                            && !node.branches.iter().any(|b| b == bname)
-                                        {
-                                            node.branches.push(bname.to_owned());
-                                        }
-                                    }
-                                }
-                            }
-                            self.push_system(format!(
-                                "⎇ Forked branch `{bname}` (resume: source_harness-tui --session {bname})"
-                            ));
-                        }
-                        _ => {}
+                    if action.as_str() == "handoff" {
+                        let epoch = detail["epoch"].as_u64().unwrap_or(self.metrics.epoch as u64 + 1) as usize;
+                        let seed_bytes = detail["seed_bytes"].as_u64().unwrap_or(0) as usize;
+                        self.apply_wire(WireEvent::Handoff {
+                            epoch,
+                            trigger: "manual".to_owned(),
+                            degraded: false,
+                            seed_bytes,
+                            ledger_tag: self.metrics.active_ledger.clone(),
+                        });
                     }
                 } else {
-                    if action == "rollback_preview" || action == "rollback" {
-                        self.pending_rollback = None;
-                    }
                     let err = detail["error"]
                         .as_str()
                         .or_else(|| detail["reason"].as_str())

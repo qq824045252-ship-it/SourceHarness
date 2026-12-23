@@ -1028,8 +1028,6 @@ fn tool_title(name: &str, args: Option<&Value>) -> String {
             let summary = summarize_exec_command(command);
             format!("Run: {}", truncate_utf8_bytes(summary, 80).0)
         }
-        ("validate", Some(check)) => format!("Validate {check}"),
-        ("rollback", Some(path)) => format!("Rollback {path}"),
         (_, Some(detail)) => format!("{name}: {}", truncate_utf8_bytes(detail, 80).0),
         (_, None) => name.to_owned(),
     }
@@ -1039,8 +1037,8 @@ fn tool_kind(name: &str, args: Option<&Value>) -> &'static str {
     match name {
         "read" if args.is_some_and(|args| args.get("pattern").is_some()) => "search",
         "read" => "read",
-        "edit" | "write" | "rollback" => "edit",
-        "exec" | "job" | "validate" => "execute",
+        "edit" | "write" => "edit",
+        "exec" | "job" => "execute",
         _ if name.starts_with("mcp__") => "fetch",
         _ => "other",
     }

@@ -2,7 +2,7 @@ use super::text::*;
 use super::*;
 use crate::protocol::WireEvent;
 use crate::state::{
-    BranchMeta, ConversationEntry, ConvoRowFlash, FocusPane, HitTarget, TextSelection,
+    ConversationEntry, ConvoRowFlash, FocusPane, HitTarget, TextSelection,
     TimelineChildNode, TimelineEpoch, TimelineNodeKind, ToolCardItem,
 };
 use ratatui::backend::TestBackend;
@@ -46,8 +46,8 @@ fn sample_state() -> AppState {
         event_seq: 12,
         checkpoint_seq: Some(11),
         workspace_changed: false,
-        name: "validate".to_owned(),
-        arguments: r#"{"check":"unit"}"#.to_owned(),
+        name: "exec".to_owned(),
+        arguments: r#"{"command":"cargo test"}"#.to_owned(),
         status: "failed".to_owned(),
         delivery: None,
         result_ref: Some("r2".to_owned()),
@@ -330,7 +330,7 @@ fn mouse_hit_maps_cover_tool_groups_timeline_nodes_and_selection_copy() {
     };
     state.click_timeline_node(flat_idx);
     let expanded_view = render_at(120, 36, &mut state);
-    assert!(expanded_view.contains("[r] rollback"), "clicked timeline node must expand inline");
+    assert!(expanded_view.contains("exec `cargo test`"), "clicked timeline node must expand inline");
 
     // Selection over a rendered conversation line must extract exact text.
     let answer_row = state
@@ -498,8 +498,6 @@ fn renders_session_picker_modal_and_top_bar_session_pill() {
                 epoch_count: 1,
                 last_model: Some("stub-model".to_owned()),
                 disk_bytes: 4096,
-                branch: None,
-                children: vec!["render-test".to_owned()],
             },
             SessionSummary {
                 name: "render-test".to_owned(),
@@ -519,8 +517,6 @@ fn renders_session_picker_modal_and_top_bar_session_pill() {
                 epoch_count: 1,
                 last_model: Some("stub-model".to_owned()),
                 disk_bytes: 2048,
-                branch: None,
-                children: Vec::new(),
             },
         ],
     });
@@ -790,8 +786,8 @@ fn overflowing_state() -> AppState {
             event_seq: 10 + turn,
             checkpoint_seq: Some(11 + turn),
             workspace_changed: false,
-            name: "validate".to_owned(),
-            arguments: r#"{"check":"unit"}"#.to_owned(),
+            name: "exec".to_owned(),
+            arguments: r#"{"command":"cargo test"}"#.to_owned(),
             status: "failed".to_owned(),
             delivery: None,
             result_ref: Some(format!("r{turn}")),
@@ -1065,9 +1061,7 @@ fn clicking_timeline_node_auto_expands_enclosing_process_group() {
         kind: TimelineNodeKind::Edit,
         label: "✎ writer".to_owned(),
         seq: Some(2),
-        target_seq: None,
         detail: "edit of src/writer.rs".to_owned(),
-        branches: Vec::new(),
         expanded: false,
         entry_idx: Some(3),
     };
@@ -1085,9 +1079,7 @@ fn clicking_timeline_node_auto_expands_enclosing_process_group() {
                 kind: TimelineNodeKind::RunStart,
                 label: "▶ R1".to_owned(),
                 seq: Some(1),
-                target_seq: None,
                 detail: "run start".to_owned(),
-                branches: Vec::new(),
                 expanded: false,
                 entry_idx: Some(0),
             },
@@ -1220,236 +1212,4 @@ fn flashed_conversation_row_gets_a_visible_highlight() {
         cell.bg, BG_TOP,
         "the flashed row must carry a visible highlight background"
     );
-}
-
-fn render_tree_node(
-    kind: TimelineNodeKind,
-    label: &str,
-    seq: usize,
-    target_seq: Option<usize>,
-    branches: Vec<String>,
-) -> TimelineChildNode {
-    TimelineChildNode {
-        kind,
-        label: label.to_owned(),
-        seq: Some(seq),
-        target_seq,
-        detail: format!("detail for {label}"),
-        branches,
-        expanded: false,
-        entry_idx: None,
-    }
-}
-
-#[test]
-fn branch_tree_rendering_respects_narrow_sidebar_width() {
-    let mut state = sample_state();
-    let mut children = vec![
-        render_tree_node(
-            TimelineNodeKind::RunStart,
-            "▶ 中文分支起点，带着很长的中文标签",
-            1,
-            None,
-            vec!["exp-from-1".to_owned(), "另一条中文支线".to_owned()],
-        ),
-        render_tree_node(
-            TimelineNodeKind::Edit,
-            "✎ 被回滚的第一次尝试",
-            2,
-            None,
-            vec!["exp-from-2".to_owned()],
-        ),
-        render_tree_node(
-            TimelineNodeKind::Rollback,
-            "↺ rollback",
-            3,
-            Some(1),
-            Vec::new(),
-        ),
-        render_tree_node(
-            TimelineNodeKind::Edit,
-            "✎ 被回滚的第二次尝试",
-            4,
-            None,
-            vec!["exp-from-4".to_owned()],
-        ),
-        render_tree_node(
-            TimelineNodeKind::Rollback,
-            "↺ rollback",
-            5,
-            Some(1),
-            Vec::new(),
-        ),
-    ];
-    for seq in 6..40 {
-        let mut branches = Vec::new();
-        if seq % 7 == 0 {
-            branches.push(format!("exp-from-{seq}"));
-        }
-        children.push(render_tree_node(
-            TimelineNodeKind::Edit,
-            &format!("✎ 中文编辑文件_{seq:02}"),
-            seq,
-            None,
-            branches,
-        ));
-    }
-    state.epochs = vec![TimelineEpoch {
-        epoch: 0,
-        icon: "◉",
-        turns: 1,
-        steps: children.len(),
-        ledger_tag: None,
-        active: true,
-        children,
-        collapsed: false,
-    }];
-    state.sidebar_open = true;
-    state.focus = FocusPane::Input;
-
-    let _ = render_at(120, 28, &mut state);
-    state.scroll_timeline(1000);
-    let top = render_at(120, 28, &mut state);
-    assert!(top.contains("Timeline"));
-    assert!(
-        top.contains("discarded"),
-        "the folded rollback group must be visible at the top:\n{top}"
-    );
-    assert!(
-        top.contains("1 branch"),
-        "the folded group must keep its branch count visible in the narrow sidebar:\n{top}"
-    );
-    assert!(
-        top.replace(' ', "").contains("中文分支起点"),
-        "CJK labels must render without panic or overflow:\n{top}"
-    );
-
-    let sidebar = state.sidebar_area;
-    assert_eq!(
-        sidebar.width + 1,
-        30,
-        "a 120-column screen gives the sidebar 30 columns (one is its left border)"
-    );
-    let geometry = state
-        .timeline_scrollbar
-        .expect("the long branch tree must overflow and draw a scroll column");
-    assert_eq!(
-        geometry.track.x,
-        sidebar.x + sidebar.width - 1,
-        "the scroll column must sit in the reserved last column"
-    );
-    assert_eq!(geometry.track.y, sidebar.y);
-    assert_eq!(geometry.track.height, sidebar.height);
-
-    let buffer = render_buffer(120, 28, &mut state);
-    for y in sidebar.y..sidebar.y + sidebar.height {
-        let symbol = buffer[(geometry.track.x, y)].symbol();
-        assert!(
-            matches!(symbol, "│" | "█"),
-            "the reserved scroll lane must not be overwritten by tree content: {symbol:?} at row {y}"
-        );
-    }
-}
-
-#[test]
-fn discarded_group_header_is_a_hit_target_and_expands() {
-    let mut state = sample_state();
-    state.epochs = vec![TimelineEpoch {
-        epoch: 0,
-        icon: "◉",
-        turns: 1,
-        steps: 4,
-        ledger_tag: None,
-        active: true,
-        children: vec![
-            render_tree_node(
-                TimelineNodeKind::RunStart,
-                "▶ R1",
-                1,
-                None,
-                Vec::new(),
-            ),
-            render_tree_node(
-                TimelineNodeKind::Edit,
-                "discarded step",
-                2,
-                None,
-                Vec::new(),
-            ),
-            render_tree_node(
-                TimelineNodeKind::Rollback,
-                "↺ rollback",
-                3,
-                Some(1),
-                Vec::new(),
-            ),
-            render_tree_node(
-                TimelineNodeKind::Edit,
-                "▶ trunk continues",
-                4,
-                None,
-                Vec::new(),
-            ),
-        ],
-        collapsed: false,
-    }];
-    state.focus = FocusPane::Input;
-    let _ = render_at(120, 36, &mut state);
-    let rollback_seq = state
-        .sidebar_hits
-        .iter()
-        .flatten()
-        .find_map(|hit| match hit {
-            HitTarget::TimelineDiscardedGroup(seq) => Some(*seq),
-            _ => None,
-        })
-        .expect("the folded rollback header must be clickable");
-    assert!(!state
-        .sidebar_hits
-        .iter()
-        .flatten()
-        .any(|hit| matches!(hit, HitTarget::TimelineNode(1))));
-
-    state.toggle_discarded_group(rollback_seq);
-    let expanded = render_at(120, 36, &mut state);
-    assert!(expanded.contains("discarded step"));
-    assert!(state
-        .sidebar_hits
-        .iter()
-        .flatten()
-        .any(|hit| matches!(hit, HitTarget::TimelineNode(1))));
-}
-
-#[test]
-fn branch_leaf_shows_optional_steps_and_lesson() {
-    let mut state = sample_state();
-    state.epochs = vec![TimelineEpoch {
-        epoch: 0,
-        icon: "◉",
-        turns: 1,
-        steps: 1,
-        ledger_tag: None,
-        active: true,
-        children: vec![render_tree_node(
-            TimelineNodeKind::RunStart,
-            "▶ R1",
-            1,
-            None,
-            vec!["exp-from-1".to_owned()],
-        )],
-        collapsed: false,
-    }];
-    state.branch_meta.insert(
-        "exp-from-1".to_owned(),
-        BranchMeta {
-            name: "exp-from-1".to_owned(),
-            steps: 5,
-            lesson: Some("ok".to_owned()),
-        },
-    );
-    state.focus = FocusPane::Input;
-    let view = render_at(120, 36, &mut state);
-    assert!(view.contains("exp-from-1"), "branch name must stay visible");
-    assert!(view.contains("5S"), "branch steps must be shown:\n{view}");
-    assert!(view.contains("ok"), "branch lesson must be shown:\n{view}");
 }

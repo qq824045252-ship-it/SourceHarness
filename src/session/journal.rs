@@ -235,20 +235,6 @@ impl Journal {
         delete_blobs_in_conn(&mut self.conn, hashes)
     }
 
-    #[cfg(test)]
-    pub(super) fn delete_blob_for_test(&self, hash: &str) {
-        let _ = self.conn.execute("DELETE FROM blobs WHERE hash = ?1", params![hash]);
-    }
-
-    #[cfg(test)]
-    pub(super) fn put_raw_blob_for_test(&self, hash: &str, bytes: &[u8]) {
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO blobs (hash, bytes) VALUES (?1, ?2)",
-                params![hash, bytes],
-            )
-            .unwrap();
-    }
 }
 
 fn is_valid_hash(hash: &str) -> bool {
@@ -420,74 +406,6 @@ pub fn delete_blobs_in_db(dir: &Path, hashes: &[String], dry_run: bool) -> Resul
         return Ok((count, freed));
     }
     delete_blobs_in_conn(&mut conn, hashes)
-}
-
-/// Copies events `1..=to_event` and all blobs from `from_dir/session.db` into a
-/// new `to_dir/session.db` together with any `extra_blobs` in a single atomic transaction.
-pub fn clone_prefix(
-    from_dir: &Path,
-    to_dir: &Path,
-    to_event: usize,
-    extra_blobs: &[(&str, &[u8])],
-) -> Result<(), String> {
-    fs::create_dir_all(to_dir).map_err(|e| e.to_string())?;
-    let src = open_ro_conn(&db_path(from_dir))?;
-    let mut dst = open_rw_conn(&db_path(to_dir))?;
-    let tx = dst
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-
-    {
-        let mut src_blobs = src
-            .prepare("SELECT hash, bytes FROM blobs")
-            .map_err(|e| e.to_string())?;
-        let mut dst_blobs = tx
-            .prepare("INSERT OR IGNORE INTO blobs (hash, bytes) VALUES (?1, ?2)")
-            .map_err(|e| e.to_string())?;
-        let rows = src_blobs
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (hash, bytes) = row.map_err(|e| e.to_string())?;
-            dst_blobs
-                .execute(params![hash, bytes])
-                .map_err(|e| e.to_string())?;
-        }
-        for (hash, bytes) in extra_blobs {
-            dst_blobs
-                .execute(params![hash, bytes])
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    {
-        let mut src_events = src
-            .prepare("SELECT seq, run, kind, ts_ms, data FROM events WHERE seq <= ?1 ORDER BY seq ASC")
-            .map_err(|e| e.to_string())?;
-        let mut dst_events = tx
-            .prepare("INSERT INTO events (seq, run, kind, ts_ms, data) VALUES (?1, ?2, ?3, ?4, ?5)")
-            .map_err(|e| e.to_string())?;
-        let rows = src_events
-            .query_map(params![to_event as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (seq, run, kind, ts_ms, data) = row.map_err(|e| e.to_string())?;
-            dst_events
-                .execute(params![seq, run, kind, ts_ms, data])
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// Test hook: the next append to this exact journal DB fails once. Scoping it to

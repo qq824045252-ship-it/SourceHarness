@@ -5,18 +5,14 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
 ## Architecture
 
 - **Compact Tool Kernel (`src/session/`)**:
-  - `read`: Read numbered UTF-8 text (16 KiB browse pages, 14 KiB when an outline is attached, 48 KiB for explicit ranges; headers report line/byte/EOL/`rN` refs), visually inspect local images (`.png`/`.jpg`/`.webp`, up to 4 MiB, returning multimodal `input_image` blocks for vision-capable models and gracefully degrading otherwise), batch up to 32 live files (`paths`, with shared `start_line`/`end_line`/`force` and optional per-path `:start-end` line ranges such as `paths=["src/session/compact.rs:10-20","src/session/tools.rs:30-40"]`), page stored outputs (`result_ref`), inspect the causal session timeline (`history=true`, or `history=true` + `path` incl. run-start snapshots), or list directories (`path="."`, respecting root `.gitignore`) and search text/regex (`pattern`, `regex=true`). Absolute directories outside the workspace are listed one level deep (max 500 entries) instead of being rejected. A single tool response is capped at 128 KiB (`MAX_RESPONSE_BYTES`), with `result_ref` pointers for oversized payloads.
-  - `edit` & `write`: Workspace-contained mutations supporting single-file edits and atomic multi-file changesets (`files=[{path, changes}]` with all-or-nothing preflight), implicit optimistic revision locking (`observed_revision`, synchronized across `exec` workspace mutations), auto-CRLF preservation, trailing-newline drop warnings, `REVISION_CONFLICT` unified diffs (`diffy`), `TEXT_NOT_FOUND` anchor diagnostics, and `NO_OP_EDIT` protection.
-  - `exec`: Cross-platform shell execution anchored with `cwd` at the workspace root (`/bin/sh -c` on Unix, built-in `mini_shell` delegating to Git Bash or `cmd.exe` on Windows) with a 128 KiB command limit, optional `stdin` up to 1 MiB (avoiding temporary helper scripts), configurable timeout (built-in default 300s, max 1800s; see `RuntimeLimits`) with full process-tree cleanup on timeout, 4 MiB per-stream capture, tiered output previews (8 KiB success / 16 KiB failure), and `before_workspace_revision`/`workspace_revision` tracking. Suite output piped through `head`/`tail` (`cargo`/`pytest`/`unittest`) is rejected before any disk work (`EXEC_SUITE_PIPE`) because the kernel distills suite summaries automatically; receipts expose `pipeline_stage_failures` when a pipeline stage failed behind a final exit 0 (synchronous mini_shell backend only — not background jobs or shell fallbacks; informational, status and guard semantics unchanged). Suite rejection covers `cargo test`/`nextest`, pytest, and unittest — other cargo subcommands piped into `head` stay allowed. Background `job` starts carry non-blocking hints for stream-buffering pipes and `target/` build-artifact contention (Windows os error 32).
+  - `read`: Read numbered UTF-8 text (16 KiB browse pages, 14 KiB when an outline is attached, 48 KiB for explicit ranges; headers report line/byte/EOL/`rN` refs), visually inspect local images (`.png`/`.jpg`/`.webp`, up to 4 MiB, returning multimodal `input_image` blocks for vision-capable models and gracefully degrading otherwise), batch up to 32 live files (`paths`, with shared `start_line`/`end_line`/`force` and optional per-path `:start-end` line ranges such as `paths=["src/session/compact.rs:10-20","src/session/tools.rs:30-40"]`), page stored outputs (`result_ref`), inspect recorded edits and exec receipts (`history=true`, or `history=true` + `path`), or list directories (`path="."`, respecting root `.gitignore`) and search text/regex (`pattern`, `regex=true`). Absolute directories outside the workspace are listed one level deep (max 500 entries) instead of being rejected. A single tool response is capped at 128 KiB (`MAX_RESPONSE_BYTES`), with `result_ref` pointers for oversized payloads.
+  - `edit` & `write`: Workspace-contained mutations supporting single-file edits and atomic multi-file changesets (`files=[{path, changes}]` with all-or-nothing preflight), implicit optimistic revision locking (`observed_revision`), auto-CRLF preservation, trailing-newline drop warnings, `REVISION_CONFLICT` unified diffs (`diffy`), `TEXT_NOT_FOUND` anchor diagnostics, and `NO_OP_EDIT` protection.
+  - `exec`: Cross-platform shell execution anchored with `cwd` at the workspace root (`/bin/sh -c` on Unix, built-in `mini_shell` delegating to Git Bash or `cmd.exe` on Windows) with a 128 KiB command limit, optional `stdin` up to 1 MiB (avoiding temporary helper scripts), configurable timeout (built-in default 300s, max 1800s; see `RuntimeLimits`) with full process-tree cleanup on timeout, 4 MiB per-stream capture, tiered output previews (8 KiB success / 16 KiB failure). Suite output piped through `head`/`tail` (`cargo`/`pytest`/`unittest`) is rejected before any disk work (`EXEC_SUITE_PIPE`) because the kernel distills suite summaries automatically; receipts expose `pipeline_stage_failures` when a pipeline stage failed behind a final exit 0 (synchronous mini_shell backend only — not background jobs or shell fallbacks; informational, status and guard semantics unchanged). Suite rejection covers `cargo test`/`nextest`, pytest, and unittest — other cargo subcommands piped into `head` stay allowed. Background `job` starts carry non-blocking hints for stream-buffering pipes and `target/` build-artifact contention (Windows os error 32).
   - **Workspace Containment & `exec` Boundary**: `read`, `edit`, and `write` strictly enforce relative workspace paths via `permitted()` + canonicalized boundary checks (blocking reserved paths and escaping symlinks). By design, **`exec` is NOT OS-sandboxed**: it runs native toolchain commands under the current user's permissions with `cwd` set to the workspace root (OS-specific sandboxes like `bwrap`/`seccomp`/`landlock` are explicitly disallowed by `scripts/check_repo_invariants.py` so Windows, Linux, and macOS stay uniform). Do not run untrusted prompts on sensitive hosts without external isolation.
-  - `validate`: Runs external configured checkers (`--checks <file>`) against captured workspace snapshots with process-group cleanup on timeout and intra-turn parallel execution (`std::thread::scope`) while preserving deterministic call-order journaling.
-  - `rollback`: Reverts files touched by `edit`, `write`, or `exec` back to the latest passing `validate` snapshot, run start, or any state event (`user`, `edit_receipt`, `changeset_receipt`, `exec_receipt`, `validation_receipt`, `rollback_receipt`) via `to_event`, with optional `paths` scoping and `dry_run=true` diff preview. Checkpoints re-read only files that changed: a persisted `len` + `mtime` → hash map (`.sourceharness/stat-cache.json`) is trusted only outside a 2 s racy window and only while the bytes it names are still stored. When a workspace exceeds `max_list_entries`, needs more than 10 s just to be listed (a user data folder with hundreds of thousands of entries), or cannot finish hashing inside 120 s, ordinary turns disable snapshots once and `rollback` returns `ROLLBACK_UNAVAILABLE`, reported as a `⚠` line in the session; `validate` keeps strict, unbounded snapshot behavior. Entries a checkpoint cannot include (a file Windows cannot stat, an AV-locked or permission-denied file) are skipped by name instead of failing the run.
-- **Timeline Branching & Multi-Worker Merge Gate (`branch.rs`, `merge.rs`)**:
-  - `branch`: Forks a new session from any event `seq=K` with byte-identical `0..=K` prompt prefix preservation (100% KV-cache reuse), optional workspace rewind, and distilled lesson steering without dead-end history noise.
-  - `worker spawn` / `worker merge`: Runs concurrent agents in isolated workspace copies sharing immutable SHA-256 blobs, then merges back through a serial three-way merge (`diffy::merge`) + mandatory `validate` semantic gate (blocking Write Skew / cross-file semantic conflicts before touching mainline).
+  - `job`: Manages background `exec` jobs (`poll` / `wait` / `kill` / `list`).
 - **Durable SQLite WAL & Guard (`journal.rs`, `inbox.rs`, `guard.rs`)**:
   - Single-session SQLite database (`sessions/<name>/session.db` in WAL mode with atomic `events` + SHA-256 content-addressed `blobs` tables) supporting concurrent read-only inspection, crash recovery (`--resume`, `--continue`), and interactive chat steering (`:steer`). The formal event contract (schema, inline text vs blob references, prune/replay boundaries) is documented in `docs/journal-schema.md`.
-  - Loop guard detecting `REPEATED_FAILURE`, `EDIT_ERROR_STREAK`, `EXEC_WITHOUT_PROGRESS`, and `VALIDATION_OSCILLATION` while preserving static `instructions`, `tools`, and append-only `input` prefixes for prompt caching.
+  - Loop guard detecting `REPEATED_FAILURE`, `EDIT_ERROR_STREAK`, and `EXEC_WITHOUT_PROGRESS` while preserving static `instructions`, `tools`, and append-only `input` prefixes for prompt caching.
 - **Responses Transport (`src/transport/`)**:
   - Stateless SSE client over the OpenAI Responses API with `reasoning`, `function_call`, and `function_call_output` replay and incremental terminal streaming.
 
@@ -50,17 +46,11 @@ $env:OPENAI_MODEL    = "gpt-4.1"
 ```powershell
 source_harness --version
 source_harness init [--root <dir>]
-source_harness agent --root <dir> [--session <name> | --new [<prefix>]] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
-source_harness orchestrate --root <dir> --plan <plan.json | -> [--checks <file>] [--session <main-session>]
-source_harness chat --root <dir> [--session <name> | --new [<prefix>]] [--checks <file>] [--model <m>] [--effort <e>] [--max-turns <n>]
+source_harness agent --root <dir> [--session <name> | --new [<prefix>]] (--prompt <text> | --resume | --continue [--prompt <correction>]) [--model <m>] [--effort <e>] [--max-turns <n>]
+source_harness chat --root <dir> [--session <name> | --new [<prefix>]] [--model <m>] [--effort <e>] [--max-turns <n>]
 source_harness session <list|new|show|switch|rename|title|pin|unpin|archive|unarchive|delete|prune|export> [args...]
-source_harness history --root <dir> --session <name> [--ref <result_ref> | --event <seq> | --timeline]
-source_harness fork --root <dir> --session <name> --revision <workspace_revision> --to <new-directory>
-source_harness branch --root <dir> --from <session> --to <new-session> --event <seq> [--lesson <text>] [--no-restore]
+source_harness history --root <dir> [--session <name>] [--ref <result_ref> | --event <seq> | --timeline]
 source_harness handoff --root <dir> [--session <name>] [--note <text>]
-source_harness worker spawn --root <main-dir> --name <worker> --to <worker-dir>
-source_harness worker rebase --root <main-dir> --worker <worker-dir>
-source_harness worker merge --root <main-dir> --from <worker-dir> [--checks <file>] [--session <main-session>]
 source_harness skills check [--root <dir>]
 ```
 
@@ -68,7 +58,6 @@ source_harness skills check [--root <dir>]
 - Exit codes: `0` ok, `1` runtime error, `2` CLI usage/argument error, `3` configuration/check error, `4` upstream transport/HTTP error, `5` paused (turn limit, loop guard, or user cancel).
 - Disk retention: `source_harness session prune [--dry-run]` defaults to `--days 14 --keep 10 --prune-requests` (reclaiming redundant full-prefix `model_request` blobs inside `session.db` while preserving checkpoints, artifacts, and replayability).
 - Interactive `chat` accepts `:steer <instruction>` to redirect an active run, `:resume` to resume a paused run, and `:quit`/`:exit` to leave.
-- Pass `--checks <file>` (placed outside the workspace) mapping check names to `{ "program", "args", "description", "artifacts", "inputs", "timeout_seconds" }`.
 
 ## TUI (single process) & Headless Stdio
 
@@ -86,14 +75,14 @@ Upstream KV-cache reuse depends on that byte-identical prefix plus gateway cache
 not on a resident process.
 
 ```powershell
-source_harness-tui  --root <dir> [--session <name>] [--checks <file>] [--model <m>] [--effort <e>]
+source_harness-tui  --root <dir> [--session <name>] [--model <m>] [--effort <e>]
 ```
 
 The only cross-process transport left is the optional headless JSONL pipe, kept for a
 future Electron/Web/IDE frontend that wants to own the child's lifecycle:
 
 ```powershell
-source_harness serve --stdio --root <dir> [--session <name>] [--checks <file>] [--model <m>]
+source_harness serve --stdio --root <dir> [--session <name>] [--model <m>]
 ```
 
 ## ACP Agent (`source_harness acp`)
@@ -114,8 +103,8 @@ source_harness acp [--profile <name>] [--model <m>] [--base-url <url>] [--api-ke
   flight.
 - Each `session/new` uses the ACP `cwd` as the workspace root, creates a durable
   SourceHarness session there, and merges ACP `mcpServers` over that workspace's
-  `mcp.json`. Tools stay the built-in `read`/`edit`/`write`/`exec`/`job`/
-  `validate`/`rollback` kernel; the agent does not call back into ACP `fs/*` or
+  `mcp.json`. Tools stay the built-in `read`/`edit`/`write`/`exec`/`job`
+  kernel (plus `skill` when skills are discovered); the agent does not call back into ACP `fs/*` or
   `terminal/*` yet.
 - `session/resume` reopens that durable session in a new process without
   replaying the transcript, so clients that start one ACP process per turn
@@ -146,8 +135,7 @@ cd scripts; python -B -m unittest discover -p "test_*.py"
 
 ### Concurrency
 
-The workspace lock (`.sourceharness/workspace.lock`) is held per active run (and
-per workspace-mutating command such as a restoring branch or rollback), not for
+The workspace lock (`.sourceharness/workspace.lock`) is held per active run, not for
 the lifetime of an open session: several ACP/serve sessions can stay open in one
 workspace while two runs never overlap. Every lock goes through
 `src/session/lock.rs`, which polls a bounded wait instead of failing on the first

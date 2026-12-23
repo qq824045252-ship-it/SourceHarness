@@ -141,7 +141,7 @@ fn record(
     let kernel = kernel_facts(session, cp, from_event)?;
     let prev_ledger = previous_ledger(&session.journal, cp.run);
     let ledger = merge_ledger(prev_ledger, semantics.as_ref(), epoch);
-    let working_set = build_working_set(&session.journal, cp.run, &kernel, semantics.as_ref());
+    let working_set = build_working_set(&session.journal, session.ctx.root(), cp.run, &kernel, semantics.as_ref());
     let touched_files = kernel.touched_files.len();
     let workspace_revision = kernel.workspace_revision.clone();
     let packet = HandoffPacket {
@@ -175,7 +175,6 @@ fn record(
         "working_set_files": packet.working_set.files.len(),
         "working_set_failed_check": packet.working_set.failed_check.is_some(),
         "stale_read_bytes": cp.stale_read_bytes,
-        "rolled_back_bytes": cp.rolled_back_bytes,
         "epoch_tool_output_bytes": cp.epoch_tool_output_bytes,
         "rot_pct": rot_pct(cp),
         "rot_gc_pct": rot_gc_pct,
@@ -232,37 +231,6 @@ pub(super) fn account_event(cp: &mut Checkpoint, journal: &Journal, event: &Even
                     }
                 }
             }
-        }
-        "rollback_receipt" if event.data["status"] == "ok" && event.data["dry_run"] != true => {
-            let Some(checkpoint_event) = event.data["checkpoint_event"].as_u64() else { return; };
-            let lo = (checkpoint_event as usize).max(cp.epoch_start_event);
-            let hi = event.seq;
-            if hi <= lo {
-                return;
-            }
-            for reads in cp.epoch_reads.values_mut() {
-                reads.retain(|(seq, _)| *seq <= lo || *seq > hi);
-            }
-            cp.epoch_reads.retain(|_, reads| !reads.is_empty());
-            let mut delta: u64 = 0;
-            for prev in &journal.events {
-                if prev.run != cp.run || prev.seq <= lo || prev.seq > hi {
-                    continue;
-                }
-                if !matches!(prev.kind.as_str(), "tool_result" | "tool_skipped" | "tool_reconciled") {
-                    continue;
-                }
-                if !cp.rolled_back_seqs.insert(prev.seq) {
-                    continue;
-                }
-                let bytes = model_output_bytes(journal, prev);
-                if cp.stale_read_seqs.remove(&prev.seq) {
-                    cp.stale_read_bytes = cp.stale_read_bytes.saturating_sub(bytes);
-                }
-                cp.rolled_back_bytes = cp.rolled_back_bytes.saturating_add(bytes);
-                delta = delta.saturating_add(bytes);
-            }
-            cp.max_rollback_bytes = cp.max_rollback_bytes.max(delta);
         }
         _ => {}
     }
@@ -481,8 +449,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{guard, rollback};
-    use super::super::{compact, validation};
+    use super::super::compact;
     use super::ledger::*;
     use super::seed::*;
     use super::*;
@@ -509,9 +476,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Original task: fix the parser.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Original task: fix the parser.", "profile": {},
         })).unwrap();
         let steer = session.journal.append(1, "steer", json!({"text":"Use the streaming approach."})).unwrap();
         session.journal.append(1, "model_request", json!({"round":1,"steer_events":[steer]})).unwrap();
@@ -524,10 +490,9 @@ mod tests {
         session.journal.append(1, "tool_result", json!({
             "operation":"1.1.1","name":"edit","round":1,"output":receipt,"model_output":receipt,
         })).unwrap();
-        let after = validation::save_workspace(&session.ctx, &session.journal).unwrap();
-        session.journal.append(1, "validation_receipt", json!({
-            "check":"unit","passed":true,"workspace_revision":after,
-            "workspace_changed_during_check":false,"result_ref":"r7",
+        session.journal.append(1, "edit_receipt", json!({
+            "operation":"1.1.1","status":"ok","source":{"path":"a.txt"},
+            "before_revision":"old","revision":"new",
         })).unwrap();
 
         let info = perform(&mut session, Some("Halfway through the parser rewrite.")).unwrap();
@@ -547,8 +512,6 @@ mod tests {
         assert!(seed.contains("Original task: fix the parser."));
         assert!(seed.contains("Use the streaming approach."));
         assert!(seed.contains("a.txt (modified), 1 lines, 3 bytes, lf"));
-        assert!(seed.contains("unit: passed"));
-        assert!(seed.contains("r7"));
         assert!(seed.contains("Halfway through the parser rewrite."));
         let packet = stored_packet(&session);
         assert_eq!(packet["kernel"]["touched_files_complete"], true);
@@ -564,8 +527,7 @@ mod tests {
 
         let finished = tempfile::tempdir().unwrap();
         let mut session = open(finished.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
-        session.journal.append(1, "user", json!({"text":"Task","profile":{},"workspace_revision_at_start":base})).unwrap();
+        session.journal.append(1, "user", json!({"text":"Task","profile":{}})).unwrap();
         let empty_output = session.journal.store_json(&json!([])).unwrap();
         session.journal.append(1, "model_response", json!({"round":1,"output":empty_output,"final_text":"Done."})).unwrap();
         let info = perform(&mut session, Some("checkpoint now")).unwrap();
@@ -578,8 +540,7 @@ mod tests {
 
         let pending = tempfile::tempdir().unwrap();
         let mut session = open(pending.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
-        session.journal.append(1, "user", json!({"text":"Task","profile":{},"workspace_revision_at_start":base})).unwrap();
+        session.journal.append(1, "user", json!({"text":"Task","profile":{}})).unwrap();
         let calls = session.journal.store_json(&json!([
             {"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a.txt\"}"}
         ])).unwrap();
@@ -596,9 +557,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
-        session.journal.append(1, "user", json!({"text":"Keep the exact task.","profile":{},"workspace_revision_at_start":base})).unwrap();
+        session.journal.append(1, "user", json!({"text":"Keep the exact task.","profile":{}})).unwrap();
         fs::write(root.path().join("a.txt"), "v2\n").unwrap();
+        session.journal.append(1, "edit_receipt", json!({
+            "operation": "1.1.1", "status": "ok", "source": {"path": "a.txt"},
+            "before_revision": "r1", "revision": "r2",
+        })).unwrap();
         perform(&mut session, None).unwrap();
         let before = serde_json::to_vec(&session.checkpoint().unwrap().input).unwrap();
         let epoch_after = session.checkpoint().unwrap().epoch;
@@ -618,8 +582,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
-        session.journal.append(1, "user", json!({"text":"Read a.txt","profile":{},"workspace_revision_at_start":base})).unwrap();
+        session.journal.append(1, "user", json!({"text":"Read a.txt","profile":{}})).unwrap();
         let calls = session.journal.store_json(&json!([
             {"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a.txt\"}"}
         ])).unwrap();
@@ -635,71 +598,6 @@ mod tests {
 
         perform(&mut session, None).unwrap();
         assert_eq!(compact::observed_revision(&session.journal, "a.txt"), None);
-    }
-
-    #[test]
-    fn rollback_and_read_ref_cross_handoff_boundary() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("a.txt"), "v1\n").unwrap();
-        let mut session = open(root.path());
-        let v1 = session.journal.put(b"v1\n").unwrap();
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
-        session.journal.append(1, "user", json!({"text":"Edit a.txt","profile":{},"workspace_revision_at_start":base})).unwrap();
-        let snapshot = compact::read(&session.ctx, &mut session.journal, 1, &json!({"path":"a.txt"})).unwrap();
-        let snapshot_ref = snapshot["result_ref"].as_str().unwrap().to_owned();
-        fs::write(root.path().join("a.txt"), "v2\n").unwrap();
-        let v2 = session.journal.put(b"v2\n").unwrap();
-        session.journal.append(1, "edit_receipt", json!({
-            "operation":"1.1.1","status":"ok","source":{"path":"a.txt"},"before_revision":v1,"revision":v2,
-        })).unwrap();
-        let info = perform(&mut session, None).unwrap();
-
-        fs::write(root.path().join("a.txt"), "v3\n").unwrap();
-        let v3 = session.journal.put(b"v3\n").unwrap();
-        session.journal.append(1, "edit_receipt", json!({
-            "operation":"1.1.2","status":"ok","source":{"path":"a.txt"},"before_revision":v2,"revision":v3,
-        })).unwrap();
-
-        let historical = compact::read(&session.ctx, &mut session.journal, 1, &json!({
-            "result_ref": snapshot_ref,
-        })).unwrap();
-        assert_eq!(historical["content"], "v1\n");
-
-        let rollback_result = rollback::run(&session.ctx, &mut session.journal, 1, "1.2.1", &json!({
-            "to_event": info.event_seq,
-        })).unwrap();
-        assert_eq!(rollback_result["status"], "ok");
-        assert_eq!(rollback_result["paths"], json!(["a.txt"]));
-        assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "v2\n");
-    }
-
-    #[test]
-    fn validation_oscillation_persists_across_handoff_on_same_revision() {
-        let root = tempfile::tempdir().unwrap();
-        let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
-        session.journal.append(1, "user", json!({"text":"Make the check pass","profile":{},"workspace_revision_at_start":base})).unwrap();
-        let failed = json!({
-            "check":"test","program_revision":"runner","passed":false,"exit_code":1,
-            "streams":{"stderr":session.journal.put(b"same diagnostic").unwrap()},
-        });
-        for (round, expected) in [(1, "observe"), (2, "observe"), (3, "observe"), (4, "warn")] {
-            let signal = guard::compact_signal(&session.journal, 1, round, "validate", &json!({}), &failed, "ws-a", 5);
-            assert_eq!(signal["state"], expected);
-            session.journal.append(1, "tool_result", json!({
-                "name":"validate","round":round,"guard":signal,
-            })).unwrap();
-        }
-        let seed = session.journal.store_json(&json!([{"role":"user","content":"resume"}])).unwrap();
-        session.journal.append(1, "handoff", json!({
-            "epoch":1,"from_event":session.journal.events.len(),"trigger":"manual",
-            "workspace_revision":base,"packet":"p","seed_input":seed,"seed_bytes":6,
-            "pre_handoff_input_tokens":null,
-        })).unwrap();
-        let fifth = guard::compact_signal(&session.journal, 1, 5, "validate", &json!({}), &failed, "ws-a", 5);
-        assert_eq!(fifth["kind"], "VALIDATION_OSCILLATION");
-        assert_eq!(fifth["count"], 5);
-        assert_eq!(fifth["state"], "pause");
     }
 
     fn gateway_config(context_window: usize) -> GatewayConfig {
@@ -736,9 +634,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Do the task.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Do the task.", "profile": {},
         })).unwrap();
         let mut cfg = gateway_config(1000);
         cfg.max_handoffs_per_run = 4;
@@ -761,13 +658,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Keep working.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Keep working.", "profile": {},
         })).unwrap();
-        session.journal.append(1, "validation_receipt", json!({
-            "check": "unit", "passed": true, "workspace_changed_during_check": false,
-        })).unwrap();
+        session.journal.append(1, "exec_intent", json!({"operation": "1.1.1", "command": "cargo test"})).unwrap();
+        session.journal.append(1, "exec_receipt", json!({"operation": "1.1.1", "status": "ok", "exit_code": 0, "timed_out": false})).unwrap();
         let mut cp = session.checkpoint().unwrap();
         cp.round = 5;
         cp.last_input_tokens = 700;
@@ -786,9 +681,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Refactor parser.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Refactor parser.", "profile": {},
         })).unwrap();
 
         let cp1 = session.checkpoint().unwrap();
@@ -961,19 +855,12 @@ mod tests {
             fs::write(root.path().join(name), format!("pub fn f{}() -> i32 {{ {} }}\n", i + 1, i + 1)).unwrap();
         }
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Fix alpha and f1.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Fix alpha and f1.", "profile": {},
         })).unwrap();
         fs::write(root.path().join("alpha.rs"), "pub fn alpha() -> i32 { 42 }\n").unwrap();
-        let rev_after = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "edit_receipt", json!({
             "operation": "1.1.1", "status": "ok", "source": {"path": "alpha.rs"}, "revision": "r-a",
-        })).unwrap();
-        session.journal.append(1, "validation_receipt", json!({
-            "check": "unit", "passed": false, "exit_code": 1, "workspace_revision": rev_after,
-            "workspace_changed_during_check": false, "result_ref": "r9",
-            "preview": "assertion failed: alpha() == 99",
         })).unwrap();
 
         let cp = session.checkpoint().unwrap();
@@ -986,8 +873,6 @@ mod tests {
         record(&mut session, &cp, HandoffTrigger::HardBudget, Some(note), false, None, Some(40)).unwrap();
         let seed = seed_text(&session);
         assert!(seed.contains("# Working Set"), "{seed}");
-        assert!(seed.contains("## Failed Check: unit (exit 1) [r9]"), "{seed}");
-        assert!(seed.contains("assertion failed: alpha() == 99"), "{seed}");
         assert!(seed.contains("## f1.rs (1 lines, full)"), "{seed}");
         assert!(seed.contains("pub fn f1() -> i32 { 1 }"), "{seed}");
         assert!(seed.contains("## f4.rs (1 lines, full)"), "{seed}");
@@ -995,7 +880,6 @@ mod tests {
         assert!(!seed.contains("## alpha.rs"), "the cap excludes the later touched-file candidate alpha.rs: {seed}");
         let packet = stored_packet(&session);
         assert_eq!(packet["working_set"]["files"].as_array().unwrap().len(), 4);
-        assert_eq!(packet["working_set"]["failed_check"]["check"], "unit");
 
         // Reopen replay stays byte-identical even if disk changes afterward.
         let before = serde_json::to_vec(&session.checkpoint().unwrap().input).unwrap();
@@ -1064,13 +948,12 @@ mod tests {
     }
 
     #[test]
-    fn shadow_accounting_tracks_stale_reads_without_double_counting_rollback() {
+    fn shadow_accounting_tracks_stale_reads_and_resets_on_handoff() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.rs"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Track rot.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Track rot.", "profile": {},
         })).unwrap();
 
         let call_r1 = session.journal.store_json(&json!([
@@ -1106,25 +989,12 @@ mod tests {
 
         let cp = session.checkpoint().unwrap();
         assert_eq!(cp.stale_read_bytes, b1);
-        assert_eq!(cp.rolled_back_bytes, 0);
         assert_eq!(cp.epoch_tool_output_bytes, b1 + b2);
-
-        // Rollback to event 1 transfers the already-stale read (b1) and live read (b2) into rolled_back_bytes without double-counting.
-        session.journal.append(1, "rollback_receipt", json!({
-            "status":"ok","dry_run":false,"checkpoint_event":1,"paths":["a.rs"],
-        })).unwrap();
-        let cp = session.checkpoint().unwrap();
-        assert_eq!(cp.stale_read_bytes, 0, "stale read inside rollback interval must transfer to rolled_back_bytes");
-        assert_eq!(cp.rolled_back_bytes, b1 + b2);
-        assert_eq!(cp.max_rollback_bytes, b1 + b2);
-        assert!(cp.epoch_reads.is_empty());
-        assert_eq!(rot_pct(&cp), 100);
 
         // Handoff resets epoch accounting cleanly.
         perform(&mut session, None).unwrap();
         let cp_after = session.checkpoint().unwrap();
         assert_eq!(cp_after.stale_read_bytes, 0);
-        assert_eq!(cp_after.rolled_back_bytes, 0);
         assert_eq!(cp_after.epoch_tool_output_bytes, 0);
         assert!(cp_after.epoch_reads.is_empty());
     }
@@ -1134,13 +1004,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("big.rs"), "line\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session
             .journal
             .append(
                 1,
                 "user",
-                json!({"text": "Page it.", "profile": {}, "workspace_revision_at_start": base}),
+                json!({"text": "Page it.", "profile": {}}),
             )
             .unwrap();
         for round in 1..=3 {
@@ -1197,9 +1066,8 @@ mod tests {
     fn context_rot_gc_respects_thresholds_precedence_and_zero_disable() {
         let root = tempfile::tempdir().unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Check gc.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Check gc.", "profile": {},
         })).unwrap();
         let mut cfg = gateway_config(10_000);
         let mut cp = Checkpoint {
@@ -1227,9 +1095,8 @@ mod tests {
         cp.epoch_tool_output_bytes = 5_000;
         cp.stale_read_bytes = 2_500;
         cp.last_input_tokens = 7_000; // 70% >= soft(65%)
-        session.journal.append(1, "validation_receipt", json!({
-            "check":"unit","passed":true,"workspace_changed_during_check":false,"workspace_revision":base,
-        })).unwrap();
+        session.journal.append(1, "exec_intent", json!({"operation": "1.1.1", "command": "cargo test"})).unwrap();
+        session.journal.append(1, "exec_receipt", json!({"operation": "1.1.1", "status": "ok", "exit_code": 0, "timed_out": false})).unwrap();
         assert_eq!(should_handoff(&cfg, &cp, &session.journal), Some(HandoffTrigger::SoftMilestone));
 
         cp.last_input_tokens = 8_500; // 85% >= hard(82%)
@@ -1240,9 +1107,8 @@ mod tests {
     fn soft_milestone_triggers_on_passing_verification_exec_without_external_checks() {
         let root = tempfile::tempdir().unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Run tests.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Run tests.", "profile": {},
         })).unwrap();
         session.journal.append(1, "model_request", json!({"round": 4})).unwrap();
         let cfg = gateway_config(10_000);
@@ -1269,16 +1135,18 @@ mod tests {
     fn touched_files_skips_full_read_for_large_files_and_seed_includes_active_jobs() {
         let root = tempfile::tempdir().unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Build artifact.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Build artifact.", "profile": {},
         })).unwrap();
 
-        let large_size = validation::MAX_RETAINED_SNAPSHOT_BYTES + 4096;
+        let large_size = (256 * 1024) + 4096;
         fs::File::create(root.path().join("huge.bin")).unwrap().set_len(large_size).unwrap();
-        let after = validation::save_workspace(&session.ctx, &session.journal).unwrap();
-        let (files, complete, _) = touched_files(
-            &mut session.journal, session.ctx.root(), &base, &after, 1, 1,
+        session.journal.append(1, "edit_receipt", json!({
+            "operation": "1.1.1", "status": "ok", "source": {"path": "huge.bin"},
+            "before_revision": null, "revision": "r-huge",
+        })).unwrap();
+        let (files, complete, _) = touched_files_from_journal(
+            &mut session.journal, session.ctx.root(), 1, 1,
         ).unwrap();
         assert!(complete);
         assert_eq!(files.len(), 1);
@@ -1296,7 +1164,7 @@ mod tests {
             kernel: KernelFacts {
                 original_prompt: "Build and test.".to_owned(),
                 steering_history: vec![],
-                workspace_revision: after,
+                workspace_revision: String::new(),
                 touched_files: files,
                 touched_files_complete: true,
                 check_states: vec![],
@@ -1314,7 +1182,7 @@ mod tests {
         let seed = render_seed(&packet);
         assert!(seed.contains("# Active Background Jobs"), "{seed}");
         assert!(seed.contains("b1: cargo test --workspace (timeout 600s)"), "{seed}");
-        assert!(seed.contains("huge.bin (added), 8392704 bytes"), "{seed}");
+        assert!(seed.contains(&format!("huge.bin (added), {large_size} bytes")), "{seed}");
     }
 
     #[test]
@@ -1480,9 +1348,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Refactor multi-module pipeline.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Refactor multi-module pipeline.", "profile": {},
         })).unwrap();
 
         let raw_summary = format!(
@@ -1497,9 +1364,8 @@ mod tests {
         let client = ResponsesClient::new(cfg);
 
         // SoftMilestone with non-JSON reply stays degraded and skips without forcing fallback.
-        session.journal.append(1, "validation_receipt", json!({
-            "check": "unit", "passed": true, "workspace_changed_during_check": false,
-        })).unwrap();
+        session.journal.append(1, "exec_intent", json!({"operation": "1.1.1", "command": "cargo test"})).unwrap();
+        session.journal.append(1, "exec_receipt", json!({"operation": "1.1.1", "status": "ok", "exit_code": 0, "timed_out": false})).unwrap();
         let mut soft_cp = session.checkpoint().unwrap();
         soft_cp.round = 5;
         soft_cp.last_input_tokens = 700; // >= 65% soft, < 82% hard
@@ -1531,9 +1397,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.txt"), "v1\n").unwrap();
         let mut session = open(root.path());
-        let base = validation::save_workspace(&session.ctx, &session.journal).unwrap();
         session.journal.append(1, "user", json!({
-            "text": "Migrate parser.", "profile": {}, "workspace_revision_at_start": base,
+            "text": "Migrate parser.", "profile": {},
         })).unwrap();
 
         let note_json = json!({

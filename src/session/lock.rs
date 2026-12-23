@@ -31,10 +31,6 @@ pub(super) const LOCK_POLL: Duration = Duration::from_millis(25);
 /// shorter than a human deciding to retype a command.
 pub(super) const RUN_WAIT: Duration = Duration::from_secs(2);
 
-/// Merges hold the workspace lock across a manifest capture, then release it
-/// before running checks, so the wait only has to cover other merges.
-pub(super) const MERGE_WAIT: Duration = Duration::from_secs(5);
-
 /// The journal lock is a backstop behind the workspace lock, never contended on
 /// its own, so it only has to cover that same teardown window.
 pub(super) const JOURNAL_WAIT: Duration = Duration::from_secs(2);

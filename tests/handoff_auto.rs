@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use source_harness::session::{Commands, Options, Session};
+use source_harness::session::{Options, Session};
 use source_harness::transport::{GatewayConfig, ResponsesClient};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,8 +26,8 @@ fn read_call(id: &str) -> Value {
     json!({"type":"function_call","call_id":id,"name":"read","arguments":"{\"path\":\"a.txt\"}"})
 }
 
-fn validate_call(id: &str) -> Value {
-    json!({"type":"function_call","call_id":id,"name":"validate","arguments":"{\"check\":\"unit\"}"})
+fn verify_exec_call(id: &str) -> Value {
+    json!({"type":"function_call","call_id":id,"name":"exec","arguments":"{\"command\":\"echo cargo test\"}"})
 }
 
 fn text(text: &str) -> Value {
@@ -106,14 +106,6 @@ fn workspace(tag: &str) -> PathBuf {
     base
 }
 
-/// A deterministic external check: the harness binary's own help path exits 0 without touching the workspace.
-fn commands(base: &Path) -> Commands {
-    let file = base.join("checks.json");
-    let program = env!("CARGO_BIN_EXE_source_harness");
-    fs::write(&file, serde_json::to_vec(&json!({"unit":{"program":program,"args":["help"]}})).unwrap()).unwrap();
-    Commands::from_compact_file(&file, &base.join("ws")).unwrap()
-}
-
 fn client(url: &str, context_window: usize) -> ResponsesClient {
     ResponsesClient::new(GatewayConfig {
         base_url: url.to_owned(),
@@ -132,7 +124,7 @@ fn client(url: &str, context_window: usize) -> ResponsesClient {
 }
 
 fn session(base: &Path) -> Session {
-    Session::open(&base.join("ws"), SESSION, Options { commands: commands(base) }).unwrap()
+    Session::open(&base.join("ws"), SESSION, Options::default()).unwrap()
 }
 
 fn events(base: &Path) -> Vec<Value> {
@@ -163,11 +155,11 @@ fn finish(base: PathBuf, session: Session) {
 }
 
 #[test]
-fn soft_handoff_triggers_at_green_validate_and_reuses_new_prefix() {
+fn soft_handoff_triggers_at_green_verification_exec_and_reuses_new_prefix() {
     let (url, requests, server) = gateway(vec![
         Reply::new(100, vec![read_call("c1")]),
         Reply::new(2800, vec![read_call("c2")]),
-        Reply::new(2800, vec![validate_call("c3")]),
+        Reply::new(2800, vec![verify_exec_call("c3")]),
         Reply::new(50, vec![text(
             "```json\n{\"completed\":[\"read the file\"],\"in_progress\":\"Working on the parser.\",\"remaining\":[\"validate\"],\"decisions\":[\"keep streaming\"],\"dead_ends\":[\"regex rewrite\"],\"next_reads\":[\"a.txt\"]}\n```",
         )]),
@@ -192,7 +184,7 @@ fn soft_handoff_triggers_at_green_validate_and_reuses_new_prefix() {
     assert_eq!(packet["semantics"]["decisions"][0], "keep streaming");
 
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 7, "three plain rounds, validate, note turn, then three new-epoch rounds");
+    assert_eq!(requests.len(), 7, "three plain rounds, verify exec, note turn, then three new-epoch rounds");
     assert_eq!(requests[3]["tools"], requests[0]["tools"], "the note turn must reuse the main loop's tool prefix");
     let seed = seed(&base);
     assert_eq!(requests[4]["input"].as_array().unwrap().len(), 1, "the new epoch starts from the seed alone");

@@ -1,5 +1,4 @@
 mod acp;
-mod branch;
 mod compact;
 mod events_out;
 mod exec;
@@ -10,13 +9,10 @@ mod inbox;
 mod journal;
 mod lock;
 mod manage;
-mod merge;
 #[cfg(any(windows, test))]
 mod mini_shell;
 mod nudge;
-mod orchestrate;
 mod output;
-mod rollback;
 mod runner;
 mod serve;
 #[cfg(test)]
@@ -24,31 +20,24 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod path_tests;
 #[cfg(test)]
-mod rollback_notice_tests;
-#[cfg(test)]
 mod tests;
 mod tools;
-mod validation;
 
-pub use branch::{branch_session, read_branch_info, BranchInfo};
 pub use acp::{serve_acp, AcpOptions};
 pub use events_out::{EventSink, JsonlObserver};
 pub use handoff::{handoff_session, HandoffInfo};
 pub use manage::{
-    child_branch_summaries_by_event, child_branches_by_event, clear_last_session, create_session,
-    delete_session, export_session, generate_branch_name, generate_session_name, list_sessions,
+    clear_last_session, create_session,
+    delete_session, export_session, generate_session_name, list_sessions,
     order_session_tree, probe_session_locked, prune_sessions, read_last_session, read_meta_file,
     rename_session, resolve_session_target, show_session, storage_bytes, update_session_meta,
-    validate_session_name, write_last_session, BranchSummary, CachedJournalSummary, DeleteReport,
+    validate_session_name, write_last_session, CachedJournalSummary, DeleteReport,
     EpochBreakdown, ExportFormat, MetaPatch, PruneOptions, PruneReport, SessionDetail,
     SessionMetaFile, SessionStatus, SessionSummary, SessionTreeRow,
 };
-pub use orchestrate::{orchestrate, OrchestratePlan, OrchestrateReport, WorkerOutcome, WorkerTask};
 pub use serve::{project_timeline_on_disk, serve_stdio, spawn_in_process, InProcessHandle};
 pub use inbox::InputInbox;
 pub use journal::{get_blob, read_events};
-pub use merge::{merge_worker, rebase_worker, spawn_worker, FailedCheck, MergeReport, RebaseReport, WorkerInfo};
-pub use validation::Commands;
 
 use crate::agents_md::AgentsMdBundle;
 use crate::budget::{json_byte_len, truncate_utf8_bytes};
@@ -58,7 +47,7 @@ use crate::skills::{SkillFilter, SkillRegistry};
 use crate::transport::sse::ParsedResponse;
 use crate::transport::{extract_final_text, NoopRunObserver, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 use crate::workspace::{WorkspaceConfig, WorkspaceContext};
-use journal::{revision, Event, Journal};
+use journal::{revision, Journal};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -68,13 +57,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
-pub struct Options { pub commands: Commands }
+pub struct Options {}
 
 pub struct Session {
     ctx: WorkspaceContext,
     journal: Journal,
     inbox: InputInbox,
-    options: Options,
     limits: RuntimeLimits,
     agents_md: AgentsMdBundle,
     skills: SkillRegistry,
@@ -97,7 +85,6 @@ struct JobEntry {
     label: String,
     job: runner::BackgroundJob,
     timeout_secs: u64,
-    before_workspace_revision: String,
     read_only: bool,
     is_search: bool,
     family: output::ToolFamily,
@@ -180,11 +167,8 @@ struct Checkpoint {
     epoch_start_event: usize,
     epoch_tool_output_bytes: u64,
     stale_read_bytes: u64,
-    rolled_back_bytes: u64,
-    max_rollback_bytes: u64,
     epoch_reads: BTreeMap<String, Vec<(usize, u64)>>,
     stale_read_seqs: BTreeSet<usize>,
-    rolled_back_seqs: BTreeSet<usize>,
     accounted_events: usize,
 }
 
@@ -230,11 +214,8 @@ impl Checkpoint {
         self.epoch_start_event = event_seq;
         self.epoch_tool_output_bytes = 0;
         self.stale_read_bytes = 0;
-        self.rolled_back_bytes = 0;
-        self.max_rollback_bytes = 0;
         self.epoch_reads.clear();
         self.stale_read_seqs.clear();
-        self.rolled_back_seqs.clear();
     }
     fn attach_steering(&mut self) {
         for (event, text) in self.queued_steering.drain(..) {
@@ -271,14 +252,13 @@ impl Session {
     /// Opens a session with extra MCP servers supplied by the embedder (ACP
     /// `session/new`), merged over the workspace/global `mcp.json` entries.
     pub fn open_with_mcp(
-        root: &Path, name: &str, options: Options, extra_mcp: McpConfigFile,
+        root: &Path, name: &str, _options: Options, extra_mcp: McpConfigFile,
     ) -> Result<Self, String> {
         let limits = RuntimeLimits::load_for_workspace(root)?;
         let mut ws_cfg = WorkspaceConfig::with_root(root);
         ws_cfg.max_file_bytes = limits.max_file_bytes;
         ws_cfg.max_list_entries = limits.max_list_entries;
         let ctx = WorkspaceContext::new(ws_cfg)?;
-        options.commands.check_exec_boundary(ctx.root())?;
         let dir = session_path(ctx.root(), name)?;
         for path in [ctx.root().join(".sourceharness"), ctx.root().join(".sourceharness/sessions"), dir.clone()] {
             if let Ok(on_disk) = crate::workspace::canonicalize_clean(&path) {
@@ -291,9 +271,6 @@ impl Session {
             return Err("Session storage must stay inside the workspace's .sourceharness directory".to_owned());
         }
         let (journal, inbox) = (Journal::open(&canonical)?, InputInbox::open(&canonical)?);
-        if validation::journal_snapshots_disabled(&journal) {
-            ctx.disable_snapshots();
-        }
         let agents_md = AgentsMdBundle::load_for_workspace(
             ctx.root(),
             limits.agents_md_inherit_global.unwrap_or(true),
@@ -308,7 +285,7 @@ impl Session {
             McpManager::connect_from_config(&cfg, ctx.root())
         };
         let mut session = Self {
-            ctx, journal, inbox, options, limits, agents_md, skills, mcp,
+            ctx, journal, inbox, limits, agents_md, skills, mcp,
             cancel: Arc::new(AtomicBool::new(false)), jobs: HashMap::new(), next_job: 0,
             vision_enabled: true,
             workspace_lock: None,
@@ -352,7 +329,7 @@ impl Session {
     }
 
     pub(super) fn tool_definitions(&self) -> Vec<Value> {
-        let mut defs = compact::definitions(!self.options.commands.0.is_empty(), &self.limits);
+        let mut defs = compact::definitions(&self.limits);
         if !self.skills.is_empty() {
             defs.push(SkillRegistry::tool_definition());
         }
@@ -462,12 +439,8 @@ impl Session {
             "model": client.config().model, "effort": client.config().reasoning_effort,
             "gateway": client.config().base_url,
             "tools_revision": revision(&serde_json::to_vec(&definitions).map_err(|e| e.to_string())?),
-            "validation": self.options.commands,
-            "validation_programs": self.options.commands.program_revisions(),
             "workspace": self.ctx.root(),
         });
-        let validation_inputs = self.options.commands.input_revision_profile();
-        if !validation_inputs.is_empty() { profile["validation_inputs"] = json!(validation_inputs); }
         if let Some(rev) = self.agents_md.revision() { profile["agents_md_revision"] = json!(rev); }
         if !self.skills.is_empty() { profile["skills_revision"] = json!(self.skills.revision()); }
 
@@ -498,7 +471,7 @@ impl Session {
                 if cp.run == 0 { return Err("No run to resume.".to_owned()); }
                 if let Some(final_text) = cp.final_text { return Ok(final_text); }
                 if cp.profile != profile {
-                    return Err("Resume with the original model, tool definitions, and validation configuration. Use --continue to start a linked run with current conditions.".to_owned());
+                    return Err("Resume with the original model and tool definitions. Use --continue to start a linked run with current conditions.".to_owned());
                 }
                 self.claim_inbox_steering(&mut cp, &gate, false)?;
                 None
@@ -506,19 +479,10 @@ impl Session {
             Start::Continue(_) => { self.claim_inbox_steering(&mut cp, &gate, true)?; continuation }
         };
 
-        if let Some(mut data) = entry {
-            data["workspace_revision_at_start"] = json!(validation::save_workspace_best_effort(&self.ctx, &self.journal)?);
-            // Recorded next to the revision so reopening a degraded session
-            // still explains why it has no rollback checkpoints.
-            if let Some(notice) = self.ctx.checkpoint_notice() {
-                data["workspace_checkpoint_notice"] = json!(notice);
-            }
+        if let Some(data) = entry {
             let run = self.journal.events.len() + 1;
             let user_seq = self.journal.append(run, "user", data.clone())?;
             observer.on_user_checkpoint(run, user_seq, data["text"].as_str().unwrap_or(""));
-            if let Some(notice) = self.ctx.take_checkpoint_notice() {
-                observer.on_notice(&notice);
-            }
             self.apply_user(&mut cp, run, user_seq, &data)?;
             cp.accounted_events = self.journal.events.len();
         }
@@ -561,11 +525,6 @@ impl Session {
                     self.close_pending_call(run, cp.round, &call, observer, guarded)?
                 };
                 cp.push_tool_output(output);
-            }
-            // A tool can disable checkpoints mid-run (`exec`, `write`, a job
-            // poll). One line, and only the first time this session reports it.
-            if let Some(notice) = self.ctx.take_checkpoint_notice() {
-                observer.on_notice(&notice);
             }
             if let Some((mut metrics, start)) = turn.take() {
                 metrics.latency_ms = start.elapsed().as_millis();
@@ -812,10 +771,6 @@ impl Session {
 
     fn checkpoint(&self) -> Result<Checkpoint, String> {
         let mut cp = Checkpoint::default();
-        // Notices that are still waiting for a safe place in `cp.input`. Appending a user
-        // message while a `function_call` awaits its `function_call_output` would interleave
-        // the pair, which the Responses API rejects.
-        let mut rollback_notices: Vec<String> = Vec::new();
         for event in &self.journal.events {
             match event.kind.as_str() {
                 "user" => self.apply_user(&mut cp, event.run, event.seq, &event.data)?,
@@ -877,164 +832,13 @@ impl Session {
                     if event.data["guard"]["state"] == "pause" { cp.guard_pause = Some(event.data["guard"].clone()); }
                     handoff::account_event(&mut cp, &self.journal, event);
                 }
-                "rollback_receipt" => {
-                    // The user's `r` key restores the disk out-of-band, so nothing else in the
-                    // transcript would tell the model that everything after the target event is
-                    // now obsolete. The model's own `rollback` call needs no notice: its result
-                    // reaches `cp.input` as the matching tool output.
-                    if let Some(notice) = self.user_rollback_notice(event) {
-                        rollback_notices.push(notice);
-                    }
-                    handoff::account_event(&mut cp, &self.journal, event);
-                }
                 _ => {
                     handoff::account_event(&mut cp, &self.journal, event);
-                }
-            }
-            if cp.pending.is_empty() && !rollback_notices.is_empty() {
-                for notice in rollback_notices.drain(..) {
-                    cp.input.push(json!({"role":"user","content":notice}));
                 }
             }
         }
         cp.accounted_events = self.journal.events.len();
         Ok(cp)
-    }
-
-    /// Recognizes a rollback the user triggered outside the tool loop.
-    ///
-    /// `initiated_by` is the authoritative marker written by the TUI's signal path. Logs from
-    /// before that marker existed fall back to the operation label the signal path alone can
-    /// produce (`<run>.0.rb<target>`), and any receipt the model's own `rollback` call produced
-    /// is excluded by the tool result recorded for the same operation.
-    fn is_user_rollback(&self, event: &Event) -> bool {
-        if event.data["status"] != "ok" || event.data["dry_run"] == true {
-            return false;
-        }
-        let operation = event.data["operation"].as_str().unwrap_or("");
-        let answered_by_tool = self.journal.events.iter().any(|other| {
-            matches!(
-                other.kind.as_str(),
-                "tool_result" | "tool_skipped" | "tool_reconciled"
-            ) && other.data["operation"].as_str().is_some_and(|op| op == operation)
-        });
-        if answered_by_tool {
-            return false;
-        }
-        match event.data["initiated_by"].as_str() {
-            Some("user") => true,
-            Some(_) => false,
-            None => operation.contains(".0.rb"),
-        }
-    }
-
-    /// Builds the checkpoint notice that tells the model about a manual rollback, or `None`
-    /// when the receipt was not the user's own action.
-    fn user_rollback_notice(&self, event: &Event) -> Option<String> {
-        if !self.is_user_rollback(event) {
-            return None;
-        }
-        let checkpoint_event = event.data["checkpoint_event"].as_u64()? as usize;
-        let revision = event.data["target"].as_str().unwrap_or("");
-        let revision_short = &revision[..revision.len().min(12)];
-        let mut paths: Vec<&str> = event
-            .data["paths"]
-            .as_array()
-            .map(|paths| paths.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        let extra = paths.len().saturating_sub(8);
-        paths.truncate(8);
-        let paths_summary = if paths.is_empty() {
-            "no tracked file differed from the checkpoint".to_owned()
-        } else if extra == 0 {
-            paths.join(", ")
-        } else {
-            format!("{}, ... (+{extra} more)", paths.join(", "))
-        };
-        let target = self.rollback_target_summary(checkpoint_event);
-        let notice = format!(
-            "[Timeline Rollback Notice] The user manually rolled back the workspace to event #{checkpoint_event} (current workspace revision: {revision_short}).\n\
-             Restored/removed files: {paths_summary}.\n\
-             All file changes and conclusions produced AFTER event #{checkpoint_event} are now reverted/obsolete. Treat event #{checkpoint_event} as the active baseline; re-read any affected file before editing, and answer the user's next message in the context of event #{checkpoint_event}.\n\
-             Target event #{checkpoint_event}: {target}"
-        );
-        // The notice is one user turn inside a bounded context, so it must not grow with the
-        // number of reverted paths.
-        let (clipped, _) = crate::budget::truncate_utf8_bytes(&notice, 1200);
-        Some(clipped.to_owned())
-    }
-
-    /// One-line description of the event a rollback landed on, so the model knows exactly which
-    /// step the user is talking about when the next prompt is "why did that fail?".
-    fn rollback_target_summary(&self, seq: usize) -> String {
-        let Some(event) = self.journal.events.iter().find(|e| e.seq == seq) else {
-            return "not recorded in this session".to_owned();
-        };
-        let summary = match event.kind.as_str() {
-            "user" => {
-                let text = event.data["text"].as_str().unwrap_or("");
-                let first = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
-                format!("user prompt {:?}", first.trim())
-            }
-            "exec_receipt" => {
-                let exit = event
-                    .data["exit_code"]
-                    .as_i64()
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "timeout".to_owned());
-                format!(
-                    "exec `{}` exit={exit}",
-                    self.exec_operation_label(event.data["operation"].as_str().unwrap_or(""))
-                )
-            }
-            "edit_receipt" => format!(
-                "edit of {}",
-                event.data["source"]["path"].as_str().unwrap_or("a file")
-            ),
-            "changeset_receipt" => format!(
-                "changeset over {} file(s)",
-                event.data["files"].as_array().map_or(0, |files| files.len())
-            ),
-            "validation_receipt" => format!(
-                "validate {} {}",
-                event.data["check"].as_str().unwrap_or("check"),
-                if event.data["passed"] == true { "PASS" } else { "FAIL" }
-            ),
-            "rollback_receipt" => format!(
-                "an earlier rollback to #{}",
-                event.data["checkpoint_event"].as_u64().unwrap_or(0)
-            ),
-            "handoff" => "a handoff checkpoint".to_owned(),
-            other => other.to_owned(),
-        };
-        let (clipped, _) = crate::budget::truncate_utf8_bytes(&summary, 160);
-        clipped.to_owned()
-    }
-
-    /// Command text recorded for an `exec` operation, from the intent or the model's arguments.
-    fn exec_operation_label(&self, operation: &str) -> String {
-        for event in &self.journal.events {
-            if operation.is_empty() || event.data["operation"].as_str() != Some(operation) {
-                continue;
-            }
-            let raw = if event.kind == "exec_intent" {
-                event.data["command"].as_str().map(str::to_owned)
-            } else if event.kind == "tool_attempt" && event.data["name"] == "exec" {
-                event.data["arguments"]
-                    .as_str()
-                    .and_then(|hash| self.journal.get(hash).ok())
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .and_then(|args| args["command"].as_str().map(str::to_owned))
-            } else {
-                None
-            };
-            if let Some(raw) = raw {
-                let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-                let (head, _) = crate::budget::truncate_utf8_bytes(&collapsed, 60);
-                return head.to_owned();
-            }
-        }
-        "exec".to_owned()
     }
 
     fn apply_user(&self, cp: &mut Checkpoint, run: usize, event_seq: usize, data: &Value) -> Result<(), String> {
@@ -1111,7 +915,7 @@ impl Session {
     fn observe_pending(&self, call: &Call) -> Value {
         for event in self.journal.events.iter().rev().filter(|e| e.data["operation"] == call.operation) {
             match event.kind.as_str() {
-                "edit_receipt" | "changeset_receipt" | "validation_receipt" | "exec_receipt" | "rollback_receipt" => return event.data.clone(),
+                "edit_receipt" | "changeset_receipt" | "exec_receipt" => return event.data.clone(),
                 "edit_intent" => {
                     let path = event.data["path"].as_str().unwrap_or("");
                     let current = tools::workspace_revision(&self.ctx, path);
@@ -1126,10 +930,6 @@ impl Session {
                         "expected_revision":event.data["before"],"planned_revision":event.data["after"],
                         "current_revision":current,"reason":"Inspect the live file before deciding on another edit."});
                 }
-                "validation_intent" => return json!({"status":"error","code":"VALIDATION_INTERRUPTED",
-                    "intent_event":event.seq,"operation":call.operation,"reason":"The original check has no completed receipt."}),
-                "rollback_intent" => return json!({"status":"error","code":"ROLLBACK_INTERRUPTED",
-                    "intent_event":event.seq,"operation":call.operation,"reason":"Rollback has no completed receipt. Inspect the live files."}),
                 _ => {}
             }
         }
@@ -1164,18 +964,8 @@ impl Session {
 
     fn parallel_prefix_len(&self, pending: &VecDeque<Call>) -> usize {
         let mut count = 0;
-        let mut has_validate = false;
         for call in pending {
-            if call.name == "validate" {
-                let parsed = serde_json::from_str::<Value>(&call.raw_args).ok();
-                if parsed.as_ref().and_then(|v| compact::resolve_check_name(&self.options.commands, v)).is_some() {
-                    has_validate = true;
-                    count += 1;
-                    continue;
-                }
-                break;
-            }
-            if call.name == "exec" && !has_validate {
+            if call.name == "exec" {
                 let parsed = serde_json::from_str::<Value>(&call.raw_args).ok();
                 if parsed.as_ref().is_some_and(|args| {
                     exec::prepare_parallel(&self.ctx, args, &self.limits).ok().flatten().is_some()
@@ -1203,22 +993,16 @@ impl Session {
         observer: &mut dyn RunObserver, poll_steering: &mut dyn FnMut() -> Option<SteeringInput>,
     ) -> Result<Option<Value>, String> {
         enum PreparedSlot {
-            Validate(Box<Result<validation::PreparedValidation, Value>>),
             Exec(exec::ParallelExec),
             Serial,
         }
         enum ExecutedSlot {
-            Validate(Box<Result<Result<validation::ExecutedValidation, Value>, String>>),
             Exec { outcome: Result<runner::RunOutcome, String>, is_search: bool, family: output::ToolFamily },
             Serial,
         }
         let mut prepared: Vec<PreparedSlot> = Vec::with_capacity(batch.len());
         for call in batch {
-            if call.name == "validate" {
-                let args: Value = serde_json::from_str(&call.raw_args).map_err(|e| e.to_string())?;
-                let check = compact::resolve_check_name(&self.options.commands, &args).ok_or("Missing check")?.to_owned();
-                prepared.push(PreparedSlot::Validate(Box::new(validation::prepare_detached(&self.ctx, &self.journal, &call.operation, &self.options.commands, &check)?)));
-            } else if call.name == "exec" {
+            if call.name == "exec" {
                 match serde_json::from_str::<Value>(&call.raw_args).ok()
                     .and_then(|args| exec::prepare_parallel(&self.ctx, &args, &self.limits).ok().flatten())
                 {
@@ -1244,15 +1028,10 @@ impl Session {
         }
         let executed: Vec<ExecutedSlot> = std::thread::scope(|scope| {
             enum Handle<'a> {
-                Validate(std::thread::ScopedJoinHandle<'a, Result<Result<validation::ExecutedValidation, Value>, String>>),
                 Exec { handle: std::thread::ScopedJoinHandle<'a, Result<runner::RunOutcome, String>>, is_search: bool, family: output::ToolFamily },
                 Serial,
             }
             let handles: Vec<Handle<'_>> = prepared.into_iter().map(|slot| match slot {
-                PreparedSlot::Validate(boxed) => match *boxed {
-                    Ok(prep) => Handle::Validate(scope.spawn(move || validation::execute_prepared(prep).map(Ok))),
-                    Err(early) => Handle::Validate(scope.spawn(move || Ok(Err(early)))),
-                },
                 PreparedSlot::Exec(prep) => {
                     let (is_search, family) = (prep.is_search, prep.family);
                     Handle::Exec {
@@ -1263,7 +1042,6 @@ impl Session {
                 PreparedSlot::Serial => Handle::Serial,
             }).collect();
             handles.into_iter().map(|h| match h {
-                Handle::Validate(t) => ExecutedSlot::Validate(Box::new(t.join().unwrap_or_else(|_| Err("Validation worker panicked".to_owned())))),
                 Handle::Exec { handle, is_search, family } => ExecutedSlot::Exec {
                     outcome: handle.join().unwrap_or_else(|_| Err("Parallel exec worker panicked".to_owned())),
                     is_search, family,
@@ -1283,18 +1061,6 @@ impl Session {
             }
             let (out, pause) = match slot {
                 ExecutedSlot::Serial => self.execute(run, round, call, observer)?,
-                ExecutedSlot::Validate(outcome) => {
-                    let args: Value = serde_json::from_str(&call.raw_args).map_err(|e| e.to_string())?;
-                    let input = self.journal.put(call.raw_args.as_bytes())?;
-                    let attempt = self.journal.append(run, "tool_attempt", json!({
-                        "operation":call.operation,"round":round,"call_id":call.call_id,"name":call.name,"arguments":input
-                    }))?;
-                    let (result, elapsed) = match (*outcome)? {
-                        Ok(done) => validation::finalize_executed(&self.ctx, &mut self.journal, run, done, true)?,
-                        Err(early) => (early, 0),
-                    };
-                    self.record_tool_result(run, round, call, attempt, Some(&args), result, elapsed, observer)?
-                }
                 ExecutedSlot::Exec { outcome, is_search, family } => match outcome {
                     Ok(outcome) => {
                         let elapsed = outcome.elapsed_ms;
@@ -1304,7 +1070,7 @@ impl Session {
                             "operation":call.operation,"round":round,"call_id":call.call_id,"name":call.name,"arguments":input
                         }))?;
                         let receipt = exec::finish(
-                            &mut self.journal, run, &call.operation, outcome, "", "", true,
+                            &mut self.journal, run, &call.operation, outcome, true,
                             is_search, family,
                         )?;
                         self.record_tool_result(run, round, call, attempt, args.as_ref(), receipt, elapsed, observer)?
@@ -1333,18 +1099,7 @@ impl Session {
             ("exec", Ok(args)) if args["background"] == true => self.start_background(run, &call.operation, args)?,
             ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()), &self.limits)?,
             ("job", Ok(args)) => self.handle_job(run, args)?,
-            ("rollback", Ok(args)) => {
-                // Only the TUI's own signal path may claim a user-triggered rollback: the
-                // checkpoint injects a notice for those, and the model must not be able to
-                // talk itself into that branch by passing the marker in its arguments.
-                let mut args = args.clone();
-                if args.is_object() {
-                    args["initiated_by"] = json!("model");
-                }
-                rollback::run(&self.ctx, &mut self.journal, run, &call.operation, &args)?
-            }
             ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
-            ("validate", Ok(args)) => compact::validate(&self.ctx, &mut self.journal, run, &call.operation, &self.options.commands, args)?,
             ("skill", Ok(args)) if !self.skills.is_empty() => self.execute_skill(run, &call.operation, args)?,
             (name, Ok(args)) if self.mcp.has_tool(name) => self.execute_mcp(run, &call.operation, name, args)?,
             _ => json!({"status":"error","code":"UNKNOWN_TOOL","reason":"Use an available tool."}),
@@ -1357,10 +1112,6 @@ impl Session {
             Ok(prepared) => prepared,
             Err(value) => return Ok(value),
         };
-        // Snapshot before the child starts: the pre-execution revision must not
-        // contain writes the process makes, and a snapshot error must not leave
-        // a running process behind.
-        let before_workspace_revision = if prepared.read_only { String::new() } else { validation::save_workspace_best_effort(&self.ctx, &self.journal)? };
         let job = match exec::spawn_background(&self.ctx, &prepared, &self.limits) {
             Ok(job) => job,
             Err(value) => return Ok(value),
@@ -1380,7 +1131,7 @@ impl Session {
         let id = format!("b{}", self.next_job);
         self.jobs.insert(id.clone(), JobEntry {
             id: id.clone(), operation: operation.to_owned(), label: label.clone(), job,
-            timeout_secs: timeout, before_workspace_revision, read_only, is_search, family, run,
+            timeout_secs: timeout, read_only, is_search, family, run,
             finished: None,
         });
         self.journal.append(run, "job_started", json!({
@@ -1497,10 +1248,8 @@ impl Session {
 
     fn finalize_job(&mut self, run: usize, id: &str, outcome: runner::RunOutcome) -> Result<Value, String> {
         let Some(entry) = self.jobs.remove(id) else { return Ok(self.lost_job(run, id)); };
-        let after_workspace_revision = if entry.read_only { String::new() } else { validation::save_workspace_best_effort(&self.ctx, &self.journal)? };
         let receipt = exec::finish(
             &mut self.journal, entry.run, &entry.operation, outcome,
-            &entry.before_workspace_revision, &after_workspace_revision,
             entry.read_only, entry.is_search, entry.family,
         )?;
         self.journal.append(entry.run, "job_finished", json!({
@@ -1654,12 +1403,7 @@ impl Session {
         let raw_args = action_args.unwrap_or(&Value::Null);
         let guard_threshold = self.limits.loop_guard_threshold;
         let signal = (guard_threshold > 0 && guard::compact_candidate(&call.name, raw_args, &result))
-            .then(|| {
-                result["workspace_revision"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
-                    .or_else(|| validation::workspace_version(&self.ctx, &self.journal).ok())
-                    .map(|ws| guard::compact_signal(&self.journal, run, round, &call.name, raw_args, &result, &ws, guard_threshold))
-            })
-            .flatten();
+            .then(|| guard::compact_signal(&self.journal, run, round, &call.name, raw_args, &result, guard_threshold));
         let compact::Presented { text: delivered, shown_ranges } =
             compact::present_with_vision(&call.name, &result, signal.as_ref().filter(|s| s["state"] != "observe"), self.vision_enabled);
         let output = self.journal.store_json(&result)?;
@@ -1687,17 +1431,12 @@ impl Session {
             .find(|e| {
                 matches!(
                     e.kind.as_str(),
-                    "edit_receipt" | "changeset_receipt" | "exec_receipt" | "validation_receipt" | "rollback_receipt"
+                    "edit_receipt" | "changeset_receipt" | "exec_receipt"
                 ) && e.data["operation"].as_str() == Some(call.operation.as_str())
             })
             .map(|e| {
                 let changed = match e.kind.as_str() {
                     "edit_receipt" | "changeset_receipt" => e.data["status"] == "ok",
-                    "exec_receipt" => matches!(
-                        (e.data["before_workspace_revision"].as_str(), e.data["workspace_revision"].as_str()),
-                        (Some(b), Some(a)) if b != a
-                    ),
-                    "rollback_receipt" => e.data["paths"].as_array().is_some_and(|a| !a.is_empty()),
                     _ => false,
                 };
                 (Some(e.seq), changed)
@@ -1838,10 +1577,6 @@ pub fn inspect(root: &Path, name: &str, reference: Option<&str>, event: Option<u
         return serde_json::to_string_pretty(&output).map_err(|e| e.to_string());
     }
     let mut lines: Vec<String> = Vec::new();
-    if let Some(info) = branch::read_branch_info(&dir) {
-        let note = info.lesson.as_deref().map(|l| format!(" lesson={l:?}")).unwrap_or_default();
-        lines.push(format!("# branch from {:?} at event {} workspace={}{note}", info.parent_session, info.fork_event, &info.workspace_revision[..info.workspace_revision.len().min(12)]));
-    }
     lines.extend(events.iter().map(|entry| {
         let detail = match entry.kind.as_str() {
             "user" | "steer" => entry.data["text"].as_str().unwrap_or_default().to_owned(),
@@ -1869,26 +1604,5 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     temp.write_all(bytes).map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
     temp.persist(path).map_err(|e| e.error.to_string())?;
-    Ok(())
-}
-
-pub fn fork_snapshot(root: &Path, name: &str, manifest: &str, destination: &Path) -> Result<(), String> {
-    let dir = session_path(root, name)?;
-    let (events, _) = read_events(&dir)?;
-    if !events.iter().any(|e| {
-        (e.kind == "validation_intent" && e.data["workspace_revision"] == manifest)
-            || (e.kind == "user" && e.data["workspace_revision_at_start"] == manifest)
-    }) { return Err("The supplied version was not a recorded validation or run-start snapshot in this session.".to_owned()); }
-    let entries: BTreeMap<String, String> = serde_json::from_slice(&get_blob(&dir, manifest)?).map_err(|e| e.to_string())?;
-    for (path, hash) in &entries {
-        if path.is_empty() || !tools::permitted(Path::new(path)) { return Err(format!("Unsafe snapshot path: {path}")); }
-        get_blob(&dir, hash)?;
-    }
-    fs::create_dir(destination).map_err(|e| format!("Create a new fork directory: {e}"))?;
-    for (path, hash) in entries {
-        let target = destination.join(path);
-        fs::create_dir_all(target.parent().ok_or("Missing fork parent")?).map_err(|e| e.to_string())?;
-        write_atomic(&target, &get_blob(&dir, &hash)?)?;
-    }
     Ok(())
 }

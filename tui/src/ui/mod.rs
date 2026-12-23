@@ -147,10 +147,7 @@ fn render_help_overlay(frame: &mut Frame) {
         ("Tab", "fold/unfold the last steps"),
         ("? / F1", "this cheat sheet"),
     ];
-    const TIMELINE: [(&str, &str); 4] = [
-        ("r", "preview, then confirm rollback"),
-        ("b", "snapshot branch and fork"),
-        ("B", "fork the conversation only"),
+    const TIMELINE: [(&str, &str); 1] = [
         ("h", "manual handoff"),
     ];
 

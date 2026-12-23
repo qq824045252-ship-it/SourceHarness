@@ -147,36 +147,6 @@ fn read_directory_and_history_work_while_explicit_cache_path_remains_readable() 
 }
 
 #[test]
-fn stat_cache_racy_clean_detects_same_length_rapid_rewrites() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("fast.txt");
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
-    fs::write(&path, "aaaa").unwrap();
-    let v1 = super::validation::workspace_version(&ctx, &journal).unwrap();
-    fs::write(&path, "bbbb").unwrap();
-    let v2 = super::validation::workspace_version(&ctx, &journal).unwrap();
-    assert_ne!(v1, v2);
-}
-
-#[test]
-fn rollback_removes_binary_file_created_by_exec() {
-    let root = tempfile::tempdir().unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
-    let base = super::validation::save_workspace(&ctx, &journal).unwrap();
-    journal.append(1, "user", json!({"text":"run","workspace_revision_at_start":base})).unwrap();
-    let bin = root.path().join("out.bin");
-    fs::write(&bin, [0xff_u8, 0x00, 0xfe, 0x80]).unwrap();
-    let after = super::validation::save_workspace(&ctx, &journal).unwrap();
-    journal.append(1, "exec_receipt", json!({"before_workspace_revision":base,"workspace_revision":after,"operation":"1.1.1"})).unwrap();
-    let rb = super::rollback::run(&ctx, &mut journal, 1, "1.2.1", &json!({})).unwrap();
-    assert_eq!(rb["status"], "ok");
-    assert_eq!(rb["paths"], json!(["out.bin"]));
-    assert!(!bin.exists());
-}
-
-#[test]
 fn read_headers_pattern_search_and_validate_truncation_hints() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("crlf.cfg"), b"a=1\r\nb=2\r\n").unwrap();
@@ -199,10 +169,6 @@ fn read_headers_pattern_search_and_validate_truncation_hints() {
     let by_ref = compact::read(&ctx, &mut journal, 1, &json!({"result_ref":crlf_res["result_ref"],"pattern":"a=1"})).unwrap();
     assert_eq!(by_ref["total_matches"], 1);
 
-    let short_fail = compact::present("validate", &json!({"status":"ok","check":"u","passed":false,"exit_code":1,"preview":"err","result_ref":"r9","output_truncated":false,"output_complete":true}), None).as_str().unwrap().to_owned();
-    assert!(!short_fail.contains("Full output:"), "{short_fail}");
-    let long_fail = compact::present("validate", &json!({"status":"ok","check":"u","passed":false,"exit_code":1,"preview":"err","result_ref":"r9","output_truncated":true,"output_complete":true}), None).as_str().unwrap().to_owned();
-    assert!(long_fail.contains("Full output: read(result_ref=\"r9\")"), "{long_fail}");
 }
 
 #[test]
@@ -216,7 +182,6 @@ fn exec_supports_stdin_without_workspace_pollution() {
     assert_eq!(res["status"], "ok", "{res}");
     assert!(res["preview"].as_str().unwrap().contains("alpha"), "{res}");
     assert!(res["preview"].as_str().unwrap().contains("beta"), "{res}");
-    assert_eq!(res["before_workspace_revision"], res["workspace_revision"]);
 
     let too_big = "x".repeat(super::exec::MAX_STDIN_BYTES + 1);
     let rej = super::exec::run(&ctx, &mut journal, 1, "1.2.1", &json!({"command": cmd, "stdin": too_big}), &mut crate::transport::NoopRunObserver, None, &limits).unwrap();
@@ -234,262 +199,6 @@ fn exec_timeout_kills_descendant_process_tree() {
     assert_eq!(res["code"], "EXEC_TIMEOUT", "{res}");
     assert_eq!(res["timed_out"], true, "{res}");
     assert!(started.elapsed().as_secs_f32() < 5.0, "elapsed={:?}", started.elapsed());
-}
-
-#[test]
-fn atomic_multi_file_edit_preflight_and_arbitrary_event_rollback() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("a.txt"), "a=1\n").unwrap();
-    fs::write(root.path().join("b.txt"), "b=1\n").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/tx")).unwrap();
-    let start_rev = super::validation::save_workspace(&ctx, &journal).unwrap();
-    journal.append(1, "user", json!({"text":"tx","workspace_revision_at_start":start_rev})).unwrap();
-
-    // Preflight failure on second file must leave first file untouched on disk.
-    let fail = compact::modify(&ctx, &mut journal, 1, "1.1.1", "edit", &json!({
-        "files": [
-            {"path": "a.txt", "changes": [{"old_text": "a=1", "new_text": "a=2"}]},
-            {"path": "b.txt", "changes": [{"old_text": "missing", "new_text": "b=2"}]}
-        ]
-    })).unwrap();
-    assert_eq!(fail["code"], "TEXT_NOT_FOUND", "{fail}");
-    assert_eq!(fail["failed_path"], "b.txt");
-    assert_eq!(fail["failed_index"], 1);
-    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=1\n");
-
-    // Atomic 3-file changeset succeeds and commits all files together.
-    fs::write(root.path().join("c.txt"), "c=1\n").unwrap();
-    let ok = compact::modify(&ctx, &mut journal, 1, "1.2.1", "edit", &json!({
-        "files": [
-            {"path": "a.txt", "changes": [{"old_text": "a=1", "new_text": "a=2"}]},
-            {"path": "b.txt", "changes": [{"old_text": "b=1", "new_text": "b=2"}]},
-            {"path": "c.txt", "changes": [{"old_text": "c=1", "new_text": "c=2"}]}
-        ]
-    })).unwrap();
-    assert_eq!(ok["status"], "ok", "{ok}");
-    let tx_seq = journal.events.iter().rev().find(|e| e.kind == "changeset_receipt").unwrap().seq;
-    let presented = compact::present("edit", &ok, None).as_str().unwrap().to_owned();
-    assert!(presented.starts_with("Edited 3 files (tx 1.2.1):"), "{presented}");
-    assert_eq!(fs::read_to_string(root.path().join("c.txt")).unwrap(), "c=2\n");
-
-    // Follow-up single edit on a.txt, then rollback specifically to before that edit_receipt.
-    let e2 = compact::modify(&ctx, &mut journal, 1, "1.3.1", "edit", &json!({
-        "path": "a.txt", "changes": [{"old_text": "a=2", "new_text": "a=3"}]
-    })).unwrap();
-    assert_eq!(e2["status"], "ok", "{e2}");
-    let edit_a3_seq = journal.events.iter().rev().find(|e| e.kind == "edit_receipt").unwrap().seq;
-    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=3\n");
-
-    let rb_edit = super::rollback::run(&ctx, &mut journal, 1, "1.4.1", &json!({"to_event": edit_a3_seq})).unwrap();
-    assert_eq!(rb_edit["status"], "ok", "{rb_edit}");
-    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=2\n");
-    assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "b=2\n");
-    assert_eq!(fs::read_to_string(root.path().join("c.txt")).unwrap(), "c=2\n");
-
-    // Rollback to before the entire changeset_receipt atomically reverts all 3 files.
-    let rb_tx = super::rollback::run(&ctx, &mut journal, 1, "1.5.1", &json!({"to_event": tx_seq})).unwrap();
-    assert_eq!(rb_tx["status"], "ok", "{rb_tx}");
-    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=1\n");
-    assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "b=1\n");
-    assert_eq!(fs::read_to_string(root.path().join("c.txt")).unwrap(), "c=1\n");
-}
-
-#[test]
-fn rollback_to_an_event_recorded_by_an_earlier_run_restores_that_checkpoint() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("a.txt"), "a=1\n").unwrap();
-    fs::write(root.path().join("b.txt"), "b=1\n").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/tx")).unwrap();
-    let start = super::validation::save_workspace(&ctx, &journal).unwrap();
-    journal.append(1, "user", json!({"text":"run one","workspace_revision_at_start":start})).unwrap();
-    let first = compact::modify(&ctx, &mut journal, 1, "1.1.1", "edit", &json!({
-        "files": [
-            {"path": "a.txt", "changes": [{"old_text": "a=1", "new_text": "a=2"}]},
-            {"path": "b.txt", "changes": [{"old_text": "b=1", "new_text": "b=2"}]}
-        ]
-    })).unwrap();
-    assert_eq!(first["status"], "ok", "{first}");
-    let step_one = super::validation::save_workspace(&ctx, &journal).unwrap();
-    journal.append(1, "validation_receipt", json!({
-        "passed": true, "workspace_changed_during_check": false, "workspace_revision": step_one
-    })).unwrap();
-    let step_one_seq = journal.events.iter().rev().find(|e| e.kind == "validation_receipt").unwrap().seq;
-
-    let second_start = super::validation::save_workspace(&ctx, &journal).unwrap();
-    journal.append(2, "user", json!({"text":"run two","workspace_revision_at_start":second_start})).unwrap();
-    let second = compact::modify(&ctx, &mut journal, 2, "2.1.1", "edit", &json!({
-        "path": "b.txt", "changes": [{"old_text": "b=2", "new_text": "b=3"}]
-    })).unwrap();
-    assert_eq!(second["status"], "ok", "{second}");
-
-    // A new run can name a receipt from run one and get that old checkpoint back.
-    let back = super::rollback::run(&ctx, &mut journal, 3, "3.1.1", &json!({"to_event": step_one_seq})).unwrap();
-    assert_eq!(back["status"], "ok", "{back}");
-    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "a=2\n");
-    assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "b=2\n");
-}
-
-#[test]
-fn merge_lock_waits_for_a_short_concurrent_holder_and_reports_busy() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join(".sourceharness/workspace.lock");
-    let holder = super::merge::lock_workspace(&path, std::time::Duration::from_secs(2)).unwrap();
-    let busy = super::merge::lock_workspace(&path, std::time::Duration::from_millis(80));
-    assert!(busy.as_ref().err().is_some_and(|e| e.contains("MERGE_BUSY")), "{busy:?}");
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        drop(holder);
-    });
-    let started = std::time::Instant::now();
-    let taken = super::merge::lock_workspace(&path, std::time::Duration::from_secs(3)).unwrap();
-    assert!(started.elapsed() >= std::time::Duration::from_millis(100), "{:?}", started.elapsed());
-    drop(taken);
-    release.join().unwrap();
-}
-
-#[test]
-fn multi_worker_concurrent_merge_write_skew_and_text_conflict() {
-    let main_tmp = tempfile::tempdir().unwrap();
-    let main_root = main_tmp.path();
-    fs::write(main_root.join("api.txt"), "sig=v1\n").unwrap();
-    fs::write(main_root.join("service_a.txt"), "a_uses=v1\n").unwrap();
-
-    // External semantic checker outside workspace: every *_uses=vX file must match sig=vX in api.txt.
-    let ext = tempfile::tempdir().unwrap();
-    #[cfg(windows)]
-    let checks = {
-        let script = ext.path().join("check_sig.cmd");
-        fs::write(&script, concat!(
-            "@echo off\r\n",
-            "setlocal enabledelayedexpansion\r\n",
-            "for /f \"tokens=2 delims==\" %%v in (api.txt) do set SIG=%%v\r\n",
-            "for %%f in (service_*.txt) do (\r\n",
-            "  findstr /C:\"uses=!SIG!\" \"%%f\" >nul || (echo mismatch in %%f expected !SIG! 1>&2 & exit /b 1)\r\n",
-            ")\r\n",
-            "echo ok\r\n",
-        )).unwrap();
-        let mut map = std::collections::BTreeMap::new();
-        map.insert("sig".to_owned(), super::validation::Validation {
-            program: std::path::PathBuf::from(std::env::var("COMSPEC").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_owned())),
-            args: vec!["/C".to_owned(), script.to_string_lossy().into_owned()],
-            description: "Signature consistency check".to_owned(),
-            artifacts: vec![], inputs: vec![], env: Default::default(), timeout_seconds: Some(15),
-        });
-        super::Commands(map)
-    };
-    #[cfg(not(windows))]
-    let checks = {
-        use std::os::unix::fs::PermissionsExt;
-        let script = ext.path().join("check_sig.sh");
-        fs::write(&script, concat!(
-            "#!/bin/sh\n",
-            "sig=$(cut -d= -f2 api.txt)\n",
-            "for f in service_*.txt; do\n",
-            "  grep -q \"uses=$sig\" \"$f\" || { echo \"mismatch in $f expected $sig\" >&2; exit 1; }\n",
-            "done\n",
-            "echo ok\n",
-        )).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut map = std::collections::BTreeMap::new();
-        map.insert("sig".to_owned(), super::validation::Validation {
-            program: script, args: vec![], description: "Signature consistency check".to_owned(),
-            artifacts: vec![], inputs: vec![], env: Default::default(), timeout_seconds: Some(15),
-        });
-        super::Commands(map)
-    };
-
-    let work_tmp = tempfile::tempdir().unwrap();
-    let w1 = work_tmp.path().join("w1");
-    let w2 = work_tmp.path().join("w2");
-    let w3 = work_tmp.path().join("w3");
-    super::spawn_worker(main_root, "w1", &w1).unwrap();
-    super::spawn_worker(main_root, "w2", &w2).unwrap();
-    super::spawn_worker(main_root, "w3", &w3).unwrap();
-
-    // Verify independent concurrent Sessions can be opened simultaneously across workers.
-    {
-        let _s1 = super::Session::open(&w1, "s1", super::Options::default()).unwrap();
-        let _s2 = super::Session::open(&w2, "s2", super::Options::default()).unwrap();
-    }
-
-    // Worker 1 upgrades api.txt + service_a.txt to v2 and merges cleanly.
-    fs::write(w1.join("api.txt"), "sig=v2\n").unwrap();
-    fs::write(w1.join("service_a.txt"), "a_uses=v2\n").unwrap();
-    let m1 = super::merge_worker(main_root, &w1, &checks, None).unwrap();
-    assert_eq!(m1.status, "ok", "{m1:?}");
-    assert_eq!(fs::read_to_string(main_root.join("api.txt")).unwrap(), "sig=v2\n");
-
-    // Worker 2 (from base v1) creates service_b.txt using OLD v1 signature:
-    // zero file overlap -> text merge has 0 conflicts, MUST be blocked by semantic validate gate!
-    fs::write(w2.join("service_b.txt"), "b_uses=v1\n").unwrap();
-    let m2_fail = super::merge_worker(main_root, &w2, &checks, None).unwrap();
-    assert_eq!(m2_fail.status, "validation_failed", "{m2_fail:?}");
-    assert_eq!(m2_fail.code.as_deref(), Some("MERGE_VALIDATION_FAILED"));
-    assert!(m2_fail.head_changed_paths.contains(&"api.txt".to_owned()));
-    assert!(m2_fail.worker_changed_paths.contains(&"service_b.txt".to_owned()));
-    assert!(!main_root.join("service_b.txt").exists(), "Mainline must stay untouched on failed merge");
-
-    // Worker 2 adapts to v2 and merges cleanly.
-    fs::write(w2.join("service_b.txt"), "b_uses=v2\n").unwrap();
-    let m2_ok = super::merge_worker(main_root, &w2, &checks, None).unwrap();
-    assert_eq!(m2_ok.status, "ok", "{m2_ok:?}");
-    assert_eq!(fs::read_to_string(main_root.join("service_b.txt")).unwrap(), "b_uses=v2\n");
-
-    // Worker 3 (from base v1) edits api.txt incompatibly -> MERGE_CONFLICT, mainline untouched.
-    fs::write(w3.join("api.txt"), "sig=v3\n").unwrap();
-    let m3 = super::merge_worker(main_root, &w3, &checks, None).unwrap();
-    assert_eq!(m3.status, "conflict", "{m3:?}");
-    assert_eq!(m3.code.as_deref(), Some("MERGE_CONFLICT"));
-    assert_eq!(m3.conflicts, vec!["api.txt"]);
-    assert_eq!(fs::read_to_string(main_root.join("api.txt")).unwrap(), "sig=v2\n");
-}
-
-#[test]
-fn worker_rebase_pulls_mainline_and_blocks_conflicts() {
-    let main_tmp = tempfile::tempdir().unwrap();
-    let main_root = main_tmp.path();
-    fs::write(main_root.join("api.txt"), "sig=v1\n").unwrap();
-    fs::write(main_root.join("service_a.txt"), "a_uses=v1\n").unwrap();
-    fs::write(main_root.join("service_b.txt"), "b_uses=v1\n").unwrap();
-
-    let work_tmp = tempfile::tempdir().unwrap();
-    let w2 = work_tmp.path().join("w2");
-    let w3 = work_tmp.path().join("w3");
-    super::spawn_worker(main_root, "w2", &w2).unwrap();
-    super::spawn_worker(main_root, "w3", &w3).unwrap();
-
-    // Mainline advances api.txt and service_a.txt.
-    fs::write(main_root.join("api.txt"), "sig=v2\n").unwrap();
-    fs::write(main_root.join("service_a.txt"), "a_uses=v2\n").unwrap();
-
-    // Worker w2 edits disjoint service_b.txt, then rebases to pull mainline's new api.txt.
-    fs::write(w2.join("service_b.txt"), "b_uses=v1_pending\n").unwrap();
-    let rb = super::rebase_worker(main_root, &w2).unwrap();
-    assert_eq!(rb.status, "ok", "{rb:?}");
-    assert_eq!(rb.head_changed_paths, vec!["api.txt", "service_a.txt"]);
-    assert_eq!(rb.updated_paths, vec!["api.txt", "service_a.txt"]);
-    assert_eq!(fs::read_to_string(w2.join("api.txt")).unwrap(), "sig=v2\n");
-    assert_eq!(fs::read_to_string(w2.join("service_a.txt")).unwrap(), "a_uses=v2\n");
-    assert_eq!(fs::read_to_string(w2.join("service_b.txt")).unwrap(), "b_uses=v1_pending\n");
-
-    let info: super::WorkerInfo = serde_json::from_slice(&fs::read(w2.join(".sourceharness/worker.json")).unwrap()).unwrap();
-    assert_eq!(Some(info.base_revision), rb.new_base_revision);
-
-    // Worker w2 adapts service_b.txt and merges cleanly against the updated base_revision.
-    fs::write(w2.join("service_b.txt"), "b_uses=v2\n").unwrap();
-    let m2 = super::merge_worker(main_root, &w2, &super::Commands::default(), None).unwrap();
-    assert_eq!(m2.status, "ok", "{m2:?}");
-    assert_eq!(fs::read_to_string(main_root.join("service_b.txt")).unwrap(), "b_uses=v2\n");
-
-    // Worker w3 edits api.txt incompatibly -> rebase rejects with REBASE_CONFLICT and leaves w3 untouched.
-    fs::write(w3.join("api.txt"), "sig=v3\n").unwrap();
-    let rb_conflict = super::rebase_worker(main_root, &w3).unwrap();
-    assert_eq!(rb_conflict.status, "conflict", "{rb_conflict:?}");
-    assert_eq!(rb_conflict.code.as_deref(), Some("REBASE_CONFLICT"));
-    assert_eq!(rb_conflict.conflicts, vec!["api.txt"]);
-    assert_eq!(fs::read_to_string(w3.join("api.txt")).unwrap(), "sig=v3\n");
 }
 
 #[test]
@@ -597,15 +306,19 @@ fn search_truncates_long_lines_and_reports_per_file_distribution_without_starvat
 }
 
 #[test]
-fn definitions_omit_validate_when_no_checks_are_configured_and_reflect_runtime_limits() {
+fn definitions_expose_core_tools_and_reflect_runtime_limits() {
     let default_limits = crate::config::RuntimeLimits::default();
-    let without = compact::definitions(false, &default_limits);
-    let names_without: Vec<&str> = without.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert!(!names_without.contains(&"validate"), "{names_without:?}");
-    assert!(names_without.contains(&"exec"));
-    assert!(names_without.contains(&"read"));
+    let defs = compact::definitions(&default_limits);
+    let names: Vec<&str> = defs.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names.contains(&"validate"), "{names:?}");
+    assert!(!names.contains(&"rollback"), "{names:?}");
+    assert!(names.contains(&"exec"));
+    assert!(names.contains(&"read"));
+    assert!(names.contains(&"edit"));
+    assert!(names.contains(&"write"));
+    assert!(names.contains(&"job"));
 
-    let exec_schema = without.iter().find(|t| t["name"] == "exec").unwrap();
+    let exec_schema = defs.iter().find(|t| t["name"] == "exec").unwrap();
     let timeout_prop = &exec_schema["parameters"]["properties"]["timeout_seconds"];
     assert_eq!(timeout_prop["default"], default_limits.exec_default_timeout_seconds);
     assert_eq!(timeout_prop["maximum"], default_limits.exec_max_timeout_seconds);
@@ -615,10 +328,8 @@ fn definitions_omit_validate_when_no_checks_are_configured_and_reflect_runtime_l
         exec_max_timeout_seconds: 45,
         ..default_limits
     };
-    let with = compact::definitions(true, &custom_limits);
-    let names_with: Vec<&str> = with.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert!(names_with.contains(&"validate"), "{names_with:?}");
-    let custom_exec = with.iter().find(|t| t["name"] == "exec").unwrap();
+    let custom = compact::definitions(&custom_limits);
+    let custom_exec = custom.iter().find(|t| t["name"] == "exec").unwrap();
     assert_eq!(custom_exec["parameters"]["properties"]["timeout_seconds"]["maximum"], 45);
     assert_eq!(custom_exec["parameters"]["properties"]["timeout_seconds"]["default"], 45);
 }
@@ -770,7 +481,7 @@ fn session_instructions_include_static_workspace_root() {
 #[test]
 fn model_facing_tools_remain_permissive_to_unknown_arguments() {
     let limits = crate::config::RuntimeLimits::default();
-    let defs = compact::definitions(true, &limits);
+    let defs = compact::definitions(&limits);
     for def in &defs {
         assert_eq!(
             def["parameters"]["additionalProperties"],
@@ -839,26 +550,6 @@ fn model_facing_tools_remain_permissive_to_unknown_arguments() {
     .unwrap();
     assert_eq!(exec_res["status"], "ok", "{exec_res}");
 
-    let rb_res = super::rollback::run(
-        &ctx,
-        &mut journal,
-        1,
-        "1.4.1",
-        &json!({"dry_run": true, "_unknown_extra": 42}),
-    )
-    .unwrap();
-    assert_ne!(rb_res["code"], "INVALID_ARGUMENT", "{rb_res}");
-
-    let val_res = compact::validate(
-        &ctx,
-        &mut journal,
-        1,
-        "1.5.1",
-        &super::Commands::default(),
-        &json!({"_unknown_extra": "ok"}),
-    )
-    .unwrap();
-    assert_eq!(val_res["code"], "NO_CHECKS", "{val_res}");
 }
 
 #[test]
@@ -935,9 +626,8 @@ fn replay_filter_keeps_reasoning_summaries_and_drops_only_empty_items() {
     // Verify checkpoint replay keeps summary reasoning while dropping empty items.
     let root = tempfile::tempdir().unwrap();
     let mut session = Session::open(root.path(), "reason-replay", Options::default()).unwrap();
-    let ws = super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
     session.journal.append(1, "user", json!({
-        "text": "hello", "profile": {}, "workspace_revision_at_start": ws
+        "text": "hello", "profile": {}
     })).unwrap();
     let out_blob = session.journal.store_json(&json!([plaintext, encrypted, msg])).unwrap();
     session.journal.append(1, "model_response", json!({
@@ -992,28 +682,9 @@ fn read_only_exec_skips_workspace_snapshots_and_reports_no_change() {
     ).unwrap();
     assert_eq!(result["status"], "ok", "{result}");
     assert_eq!(result["read_only"], true, "{result}");
-    assert_eq!(result["before_workspace_revision"], "", "{result}");
-    assert_eq!(result["workspace_revision"], "", "{result}");
+    assert!(result["before_workspace_revision"].is_null(), "{result}");
+    assert!(result["workspace_revision"].is_null(), "{result}");
     assert_eq!(result["changed"], json!([]), "{result}");
-}
-
-/// Excel/WPS scatter `~$<name>` lock files beside an open workbook; they hold a
-/// live process handle, not user content. Change tracking, checkpoints, and
-/// rollback must ignore them while still reporting the real document.
-#[test]
-fn exec_receipt_does_not_report_transient_office_lock_files() {
-    let root = tempfile::tempdir().unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
-    let command = "echo ok > report.xlsx && echo lock > '~$report.xlsx'";
-    let result = super::exec::run(
-        &ctx, &mut journal, 1, "1.1.1", &json!({"command": command}),
-        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
-    ).unwrap();
-    assert_eq!(result["status"], "ok", "{result}");
-    assert!(root.path().join("report.xlsx").is_file(), "the command must write the document");
-    assert!(root.path().join("~$report.xlsx").is_file(), "the command must write the lock file");
-    assert_eq!(result["changed"], json!(["report.xlsx"]), "{result}");
 }
 
 #[test]
@@ -1244,44 +915,6 @@ fn empty_stdin_shapes_finish_instead_of_blocking_python() {
         assert_eq!(receipt["timed_out"], false, "{command}: {receipt}");
         assert_eq!(receipt["exit_code"], 0, "{command}: {receipt}");
     }
-}
-
-#[test]
-fn rollback_succeeds_after_read_only_exec_receipt() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("a.txt"), "before\n").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/rb-ro")).unwrap();
-    let start_ws = super::validation::save_workspace(&ctx, &journal).unwrap();
-    journal.append(1, "user", json!({"text": "edit then inspect", "workspace_revision_at_start": start_ws})).unwrap();
-
-    let edit = compact::modify(&ctx, &mut journal, 1, "1.1.1", "edit", &json!({
-        "path": "a.txt", "changes": [{"old_text": "before", "new_text": "after"}]
-    })).unwrap();
-    assert_eq!(edit["status"], "ok", "{edit}");
-    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "after\n");
-
-    let ro = super::exec::run(
-        &ctx, &mut journal, 1, "1.2.1", &json!({"command": "echo hi"}),
-        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
-    ).unwrap();
-    assert_eq!(ro["read_only"], true, "{ro}");
-    assert_eq!(ro["workspace_revision"], "", "{ro}");
-
-    // Second edit after the read-only exec so `rollback(to_event=...)` must walk
-    // across the empty-revision `exec_receipt` in `reconstruct_manifest_at`.
-    let edit2 = compact::modify(&ctx, &mut journal, 1, "1.2.2", "edit", &json!({
-        "path": "a.txt", "changes": [{"old_text": "after", "new_text": "third"}]
-    })).unwrap();
-    assert_eq!(edit2["status"], "ok", "{edit2}");
-    let edit2_seq = journal.events.iter().rev().find(|e| e.kind == "edit_receipt").unwrap().seq;
-    let rb_to = super::rollback::run(&ctx, &mut journal, 1, "1.2.3", &json!({"to_event": edit2_seq})).unwrap();
-    assert_eq!(rb_to["status"], "ok", "{rb_to}");
-    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "after\n");
-
-    let rb = super::rollback::run(&ctx, &mut journal, 1, "1.3.1", &json!({})).unwrap();
-    assert_eq!(rb["status"], "ok", "{rb}");
-    assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "before\n");
 }
 
 #[test]
@@ -1527,162 +1160,6 @@ fn read_search_supports_ignore_case_and_context_lines() {
 }
 
 #[test]
-fn validate_with_large_unignored_file_reports_unchanged_workspace() {
-    let root = tempfile::tempdir().unwrap();
-    let check_dir = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
-    let large_size = super::validation::MAX_RETAINED_SNAPSHOT_BYTES + 2048;
-    fs::File::create(root.path().join("model.bin")).unwrap().set_len(large_size).unwrap();
-
-    // Create a trivial passing check executable outside the workspace.
-    #[cfg(windows)]
-    let (program, args) = {
-        let cmd_exe = std::env::var_os("COMSPEC")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        (cmd_exe, vec!["/C".to_owned(), "echo ok".to_owned()])
-    };
-    #[cfg(not(windows))]
-    let (program, args) = (std::path::PathBuf::from("/bin/sh"), vec!["-c".to_owned(), "echo ok".to_owned()]);
-    let _ = check_dir;
-
-    let mut map = std::collections::BTreeMap::new();
-    map.insert("unit".to_owned(), super::validation::Validation {
-        program,
-        args,
-        description: "trivial pass".to_owned(),
-        artifacts: vec![],
-        inputs: vec![],
-        env: std::collections::BTreeMap::new(),
-        timeout_seconds: Some(30),
-    });
-    let commands = super::validation::Commands(map);
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/val-large")).unwrap();
-    let start_ws = super::validation::save_workspace(&ctx, &journal).unwrap();
-    journal.append(1, "user", json!({"text": "validate", "workspace_revision_at_start": start_ws})).unwrap();
-
-    // First run goes through sync_snapshot; second concurrent prep goes through copy_workspace.
-    let res = super::validation::run(&ctx, &mut journal, 1, "1.1.1", &commands, &json!({"check": "unit"})).unwrap();
-    assert_eq!(res["status"], "ok", "{res}");
-    assert_eq!(res["passed"], true, "{res}");
-    assert_eq!(res["workspace_changed_during_check"], false, "large >8 MiB file must not cause false workspace change: {res}");
-
-    let prep1 = super::validation::prepare_detached(&ctx, &journal, "1.2.1", &commands, "unit").unwrap().unwrap();
-    let prep2 = super::validation::prepare_detached(&ctx, &journal, "1.2.2", &commands, "unit").unwrap().unwrap();
-    let exec2 = super::validation::execute_prepared(prep2).unwrap();
-    let (res2, _) = super::validation::finalize_executed(&ctx, &mut journal, 1, exec2, true).unwrap();
-    drop(prep1);
-    assert_eq!(res2["passed"], true, "{res2}");
-    assert_eq!(res2["workspace_changed_during_check"], false, "concurrent copy_workspace must also agree with workspace_version: {res2}");
-}
-
-/// The pre-execution snapshot used to be taken after the child was already
-/// running, so a job that wrote on startup could land inside its own "before"
-/// revision, `changed` reported nothing, and a failed snapshot leaked a live
-/// process. The snapshot must be taken before the spawn.
-#[test]
-fn background_job_snapshots_before_the_child_and_rolls_back_its_writes() {
-    let root = tempfile::tempdir().unwrap();
-    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
-    let start_ws = super::validation::save_workspace(&session.ctx, &session.journal).unwrap();
-    session.journal.append(1, "user", json!({"text": "write from a background job", "workspace_revision_at_start": start_ws})).unwrap();
-
-    let started = session.start_background(1, "1.1.1", &json!({
-        "command": "echo written-by-child > child.txt", "background": true
-    })).unwrap();
-    assert_eq!(started["code"], "JOB_STARTED", "{started}");
-    let id = started["job_id"].as_str().unwrap().to_owned();
-    let receipt = session.handle_job(1, &json!({"action": "wait", "id": id, "timeout_seconds": 30})).unwrap();
-    assert_eq!(receipt["status"], "ok", "{receipt}");
-    assert_eq!(receipt["changed"], json!(["child.txt"]), "{receipt}");
-
-    let before = receipt["before_workspace_revision"].as_str().unwrap();
-    assert!(!before.is_empty(), "a mutating background job must snapshot first: {receipt}");
-    let manifest: std::collections::BTreeMap<String, String> =
-        serde_json::from_slice(&session.journal.get(before).unwrap()).unwrap();
-    assert!(!manifest.contains_key("child.txt"), "the pre-execution snapshot already contained the child's write");
-    assert!(root.path().join("child.txt").exists(), "the child did write the workspace");
-
-    let rolled = super::rollback::run(&session.ctx, &mut session.journal, 1, "1.2.1", &json!({})).unwrap();
-    assert_eq!(rolled["status"], "ok", "{rolled}");
-    assert_eq!(rolled["paths"], json!(["child.txt"]), "{rolled}");
-    assert!(!root.path().join("child.txt").exists(), "rollback must remove the background write");
-}
-
-/// A read-only background job keeps skipping the snapshot entirely.
-#[test]
-fn read_only_background_job_still_skips_the_workspace_snapshot() {
-    let root = tempfile::tempdir().unwrap();
-    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
-    let started = session.start_background(1, "1.1.1", &json!({
-        "command": "git status --short", "background": true
-    })).unwrap();
-    assert_eq!(started["code"], "JOB_STARTED", "{started}");
-    let id = started["job_id"].as_str().unwrap().to_owned();
-    let receipt = session.handle_job(1, &json!({"action": "wait", "id": id, "timeout_seconds": 30})).unwrap();
-    assert_eq!(receipt["read_only"], true, "{receipt}");
-    assert_eq!(receipt["before_workspace_revision"], "", "{receipt}");
-    assert_eq!(receipt["workspace_revision"], "", "{receipt}");
-    assert_eq!(receipt["changed"], json!([]), "{receipt}");
-}
-
-#[test]
-fn oversized_workspace_degrades_snapshots_instead_of_failing_tools() {
-    let root = tempfile::tempdir().unwrap();
-    for index in 0..5 {
-        fs::write(root.path().join(format!("file-{index}.txt")), "seed").unwrap();
-    }
-    fs::create_dir_all(root.path().join(".sourceharness")).unwrap();
-    fs::write(root.path().join(".sourceharness/config.json"), r#"{"max_list_entries":3}"#).unwrap();
-    let mut session = Session::open(root.path(), "big", Options::default()).unwrap();
-    let ctx = &session.ctx;
-    let journal = &mut session.journal;
-
-    // The first checkpoint detects the limit once, then disables snapshots.
-    assert_eq!(super::validation::save_workspace_best_effort(ctx, journal).unwrap(), "");
-    assert!(ctx.snapshots_disabled());
-    assert_eq!(super::validation::save_workspace_best_effort(ctx, journal).unwrap(), "");
-
-    // Strict snapshots used by validate/tests still report the limit.
-    let strict = super::validation::save_workspace(ctx, journal).unwrap_err();
-    assert!(strict.contains("exceeds validation manifest file limit"), "{strict}");
-
-    // write, edit, read and exec keep working with empty revisions.
-    let write = compact::modify(
-        ctx, journal, 1, "1.1.1", "write",
-        &json!({"path": "new.txt", "content": "ok\n"}),
-    ).unwrap();
-    assert_eq!(write["status"], "ok", "{write}");
-    assert_eq!(fs::read_to_string(root.path().join("new.txt")).unwrap(), "ok\n");
-
-    let edit = compact::modify(
-        ctx, journal, 1, "1.1.2", "edit",
-        &json!({"path": "file-0.txt", "changes": [{"old_text": "seed", "new_text": "done"}]}),
-    ).unwrap();
-    assert_eq!(edit["status"], "ok", "{edit}");
-    assert_eq!(fs::read_to_string(root.path().join("file-0.txt")).unwrap(), "done");
-
-    let read_reply = read(ctx, journal, 1, &json!({"path": "new.txt"})).unwrap();
-    assert_eq!(read_reply["content"], "ok\n");
-
-    let limits = crate::config::RuntimeLimits::default();
-    let exec = super::exec::run(
-        ctx, journal, 1, "1.1.3", &json!({"command": "echo degraded-ok"}),
-        &mut crate::transport::NoopRunObserver, None, &limits,
-    ).unwrap();
-    assert_eq!(exec["status"], "ok", "{exec}");
-    assert!(exec["preview"].as_str().unwrap().contains("degraded-ok"), "{exec}");
-    assert_eq!(exec["before_workspace_revision"], "", "{exec}");
-    assert_eq!(exec["workspace_revision"], "", "{exec}");
-
-    let rollback = super::rollback::run(ctx, journal, 1, "1.2.1", &json!({})).unwrap();
-    assert_eq!(rollback["status"], "error", "{rollback}");
-    assert_eq!(rollback["code"], "ROLLBACK_UNAVAILABLE", "{rollback}");
-    assert!(rollback["reason"].as_str().unwrap().contains("max_list_entries"), "{rollback}");
-}
-
-#[test]
 fn read_lists_an_external_directory_one_level_deep() {
     let root = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();
@@ -1703,32 +1180,6 @@ fn read_lists_an_external_directory_one_level_deep() {
     assert!(!listing.contains("child.txt"), "must not recurse: {listing}");
     assert_eq!(reply["shallow_listing"], true);
     assert_eq!(reply["directory_entries"], 2);
-}
-
-#[test]
-fn snapshots_disabled_survives_reopening_the_session() {
-    let root = tempfile::tempdir().unwrap();
-    for index in 0..5 {
-        fs::write(root.path().join(format!("file-{index}.txt")), "seed").unwrap();
-    }
-    fs::create_dir_all(root.path().join(".sourceharness")).unwrap();
-    fs::write(root.path().join(".sourceharness/config.json"), r#"{"max_list_entries":3}"#).unwrap();
-
-    let mut session = Session::open(root.path(), "big", Options::default()).unwrap();
-    assert!(!session.ctx.snapshots_disabled());
-    assert_eq!(super::validation::save_workspace_best_effort(&session.ctx, &session.journal).unwrap(), "");
-    assert!(session.ctx.snapshots_disabled());
-    session.journal.append(1, "user", json!({
-        "text": "first",
-        "workspace_revision_at_start": ""
-    })).unwrap();
-    drop(session);
-
-    // MyBuddy starts a fresh process per turn; the reopened session must not
-    // walk the oversized tree again.
-    let reopened = Session::open(root.path(), "big", Options::default()).unwrap();
-    assert!(reopened.ctx.snapshots_disabled());
-    assert_eq!(super::validation::save_workspace_best_effort(&reopened.ctx, &reopened.journal).unwrap(), "");
 }
 
 #[test]
@@ -1772,171 +1223,4 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
     assert_eq!(write["code"], "INVALID_PATH", "{write}");
     assert!(write["reason"].as_str().unwrap().contains("use exec"), "{write}");
     assert!(!sibling.join("new.txt").exists());
-}
-
-/// An entry that Windows cannot stat (a checkout can create a file whose name is
-/// the device name `NUL`) used to abort the whole run before the first model
-/// call with a bare `os error 1`. The checkpoint now skips it by name.
-#[cfg(windows)]
-#[test]
-fn an_entry_windows_cannot_stat_is_skipped_instead_of_failing_the_run() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("ok.txt"), "ok\n").unwrap();
-    fs::create_dir_all(root.path().join("sub")).unwrap();
-    fs::write(root.path().join("sub/note.txt"), "note\n").unwrap();
-    // `symlink_metadata` on the normal path resolves to the device and fails,
-    // so the literal `\\?\` path is the only way to create and remove it.
-    // Nesting it inside a subdirectory mirrors the real failure: Documents has
-    // no root `.gitignore`, so a checkout's `NUL` was never ignored.
-    let literal = format!(r"\\?\{}\sub\NUL", root.path().display());
-    fs::write(&literal, "device-named").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
-
-    let revision = super::validation::save_workspace_best_effort(&ctx, &journal)
-        .expect("one unstatable entry must not fail the run-start checkpoint");
-    assert!(!revision.is_empty(), "the checkpoint must still be written");
-    let manifest: std::collections::BTreeMap<String, String> =
-        serde_json::from_slice(&journal.get(&revision).unwrap()).unwrap();
-    assert_eq!(
-        manifest.keys().cloned().collect::<Vec<_>>(),
-        vec!["ok.txt".to_owned(), "sub/note.txt".to_owned()]
-    );
-
-    // Strict manifests (validate/rollback) tolerate it the same way.
-    super::validation::workspace_version(&ctx, &journal)
-        .expect("a strict workspace version must survive an unstatable entry");
-    let _ = fs::remove_file(&literal);
-}
-
-/// A workspace that cannot finish checkpointing inside its budget degrades to
-/// "no rollback checkpoints" instead of stalling every run or failing it.
-#[test]
-fn a_checkpoint_past_its_budget_degrades_instead_of_stalling() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("a.txt"), "a\n").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
-
-    let revision = super::validation::save_workspace_best_effort_within(
-        &ctx, &journal, std::time::Duration::ZERO,
-    ).expect("an exhausted budget must degrade, not fail");
-    assert_eq!(revision, "");
-    assert!(ctx.snapshots_disabled(), "the decision is recorded once, not retried per turn");
-    assert_eq!(super::validation::save_workspace_best_effort(&ctx, &journal).unwrap(), "");
-}
-
-/// Push a file's mtime out of the checkpoint's racy window so stat alone can
-/// decide whether it changed.
-fn age_file_mtime(path: &std::path::Path, seconds_ago: u64) {
-    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago);
-    file.set_times(fs::FileTimes::new().set_modified(when)).unwrap();
-}
-
-/// The stat cache is the only way a hash is produced without reading the file:
-/// poisoning an entry that still matches on length and mtime must therefore
-/// reach the next manifest verbatim.
-#[test]
-fn a_stat_cache_hit_replaces_the_file_read() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("a.txt");
-    fs::write(&path, "aaaa\n").unwrap();
-    age_file_mtime(&path, 30);
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
-    let manifest = |revision: &str| -> std::collections::BTreeMap<String, String> {
-        serde_json::from_slice(&journal.get(revision).unwrap()).unwrap()
-    };
-
-    let cold = super::validation::save_workspace(&ctx, &journal).unwrap();
-    let real = manifest(&cold)["a.txt"].clone();
-
-    // Keep len+mtime valid, swap the hash, and give the swapped hash stored
-    // bytes so the retained-bytes rule still passes.
-    let poisoned = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let cache_path = root.path().join(".sourceharness/stat-cache.json");
-    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-    assert_eq!(cache["a.txt"]["hash"], json!(real));
-    cache["a.txt"]["hash"] = json!(poisoned);
-    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
-    journal.put_raw_blob_for_test(poisoned, b"poisoned");
-
-    let warm = super::validation::save_workspace(&ctx, &journal).unwrap();
-    assert_eq!(manifest(&warm)["a.txt"], poisoned, "a stat match must skip the read");
-}
-
-#[test]
-fn a_changed_file_is_reread_instead_of_reusing_its_cached_hash() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("a.txt");
-    fs::write(&path, "aaaa\n").unwrap();
-    age_file_mtime(&path, 30);
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
-    let cold = super::validation::save_workspace(&ctx, &journal).unwrap();
-    let first: std::collections::BTreeMap<String, String> =
-        serde_json::from_slice(&journal.get(&cold).unwrap()).unwrap();
-
-    // Same length, later stamp: exactly what a rewrite looks like to the cache.
-    fs::write(&path, "bbbb\n").unwrap();
-    age_file_mtime(&path, 60);
-    let warm = super::validation::save_workspace(&ctx, &journal).unwrap();
-    let second: std::collections::BTreeMap<String, String> =
-        serde_json::from_slice(&journal.get(&warm).unwrap()).unwrap();
-    assert_ne!(first["a.txt"], second["a.txt"]);
-    assert_eq!(second["a.txt"], super::journal::revision(b"bbbb\n"));
-}
-
-/// A reused hash is a promise that rollback can serve those bytes: when the
-/// blob is gone the checkpoint has to read the file again and store it.
-#[test]
-fn a_cached_hash_is_not_trusted_when_its_bytes_are_gone() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("a.txt");
-    fs::write(&path, "aaaa\n").unwrap();
-    age_file_mtime(&path, 30);
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
-    let cold = super::validation::save_workspace(&ctx, &journal).unwrap();
-    let hash = serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&journal.get(&cold).unwrap()).unwrap()["a.txt"].clone();
-    assert!(journal.retains(&hash));
-
-    journal.delete_blob_for_test(&hash);
-    assert!(!journal.retains(&hash));
-    let warm = super::validation::save_workspace(&ctx, &journal).unwrap();
-    assert_eq!(warm, cold, "unchanged content must keep the same revision");
-    assert!(journal.retains(&hash), "the bytes the hash names must be stored again");
-}
-
-/// The user has to learn that this session has no rollback checkpoints, and
-/// has to learn it once — including after reopening the session.
-#[test]
-fn a_degraded_workspace_reports_itself_once_and_after_reopening() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("a.txt"), "a\n").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
-
-    assert_eq!(
-        super::validation::save_workspace_best_effort_within(&ctx, &journal, std::time::Duration::ZERO).unwrap(),
-        ""
-    );
-    let notice = ctx.take_checkpoint_notice().expect("a degraded checkpoint must be reportable");
-    assert!(notice.contains("without rollback checkpoints"), "{notice}");
-    assert!(ctx.take_checkpoint_notice().is_none(), "one line per session, not one per turn");
-    assert_eq!(ctx.checkpoint_notice().as_deref(), Some(notice.as_str()));
-
-    journal.append(1, "user", json!({
-        "text": "go", "workspace_revision_at_start": "", "workspace_checkpoint_notice": notice,
-    })).unwrap();
-    drop(journal);
-
-    let reopened = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let journal = Journal::open(&root.path().join(".sourceharness/sessions/s")).unwrap();
-    // `Session::open` marks the context disabled before any checkpoint runs, so
-    // the notice has to be restored even then.
-    reopened.disable_snapshots();
-    assert_eq!(super::validation::save_workspace_best_effort(&reopened, &journal).unwrap(), "");
-    assert_eq!(reopened.take_checkpoint_notice().as_deref(), Some(notice.as_str()));
 }

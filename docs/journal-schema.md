@@ -1,6 +1,6 @@
 # Journal Schema（`session.db` 正式契约）
 
-版本基准：`source_harness 3.1.3`。本文是模型与外部工具解析会话日志的契约文档；
+版本基准：`source_harness 4.0.0`。本文是模型与外部工具解析会话日志的契约文档；
 实现出处用「符号 + 文件」标注，不引用行号。权威实现：`src/session/journal.rs`
 （`Event` / `Journal::open` / `Journal::append_with_blobs` / `Journal::artifact` / `Journal::put`）。
 
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS blobs (
 ```
 
 - `blobs` 通过 `INSERT OR IGNORE` 天然内容寻址去重（`hash` 为内容的 64 位小写 SHA-256 hex）。
-- `Journal::artifact` 与事件+快照写入封装在单次 `BEGIN IMMEDIATE ... COMMIT` 事务中，崩溃或失败自动回滚，从根源消灭孤儿 blob。
+- `Journal::artifact` 与事件+blob 写入封装在单次 `BEGIN IMMEDIATE ... COMMIT` 事务中，崩溃或失败自动回滚，从根源消灭孤儿 blob。
 
 ## 2. 事件信封
 
@@ -76,24 +76,23 @@ CREATE TABLE IF NOT EXISTS blobs (
 
 | 组 | kinds | 关键 data 字段 |
 | --- | --- | --- |
-| 输入 | `user` | `text`；`workspace_revision_at_start`（本次 run 开始时的快照 revision，空串表示本会话已停用快照）；`workspace_checkpoint_notice`（仅在停用快照时出现，说明停用原因，重开会话后据此恢复提示）；恢复时带 `continuation`（`run`/`round`/`outputs`/`correction`/`carry_steering`） |
+| 输入 | `user` | `text`；`profile`；恢复时带 `continuation`（`run`/`round`/`outputs`/`correction`/`carry_steering`） |
 | 模型 | `model_request` | `round`、`input`（blob 引用，完整请求前缀） |
 | | `model_response` / `model_partial` / `model_error` / `model_rejected` | `round`、usage、错误信息 |
 | 工具 | `tool_attempt` | `operation`（如 `1.2.1`）、`round`、`call_id`、`name`、`arguments`（blob 引用） |
 | | `tool_result` | `operation`、`attempt`（= attempt 事件 seq）、`round`、`name`、`output`（完整回执 blob）、`model_output`（模型实际看到的文本或图片块 blob）、`status`、`code`、`elapsed_ms`、`guard`、`live_observation`、可选 `read_range`/`live_observations` |
 | 变更回执 | `edit_intent` / `edit_receipt`、`changeset_intent` / `changeset_receipt`、`changeset_recovery` | `operation`、`status`、`revision`、路径与 diff |
-| 执行 | `exec_intent` / `exec_receipt` | `operation`、`command`/`argv`、`read_only`、`before_workspace_revision`、`workspace_revision`、`changed`、`exit_code`、`streams`（blob 引用）、`preview`（内联）、`result_ref`、`total_bytes`、可选 `pipeline_stage_failures`（被末段 exit 0 掩盖的失败管道段，`[{command, exit_code}]`，仅同步 mini_shell 后端） |
+| 执行 | `exec_intent` / `exec_receipt` | `operation`、`command`/`argv`、`read_only`、`changed`（快照移除后恒为空数组）、`exit_code`、`streams`（blob 引用）、`preview`（内联）、`result_ref`、`total_bytes`、可选 `pipeline_stage_failures`（被末段 exit 0 掩盖的失败管道段，`[{command, exit_code}]`，仅同步 mini_shell 后端） |
 | 后台 | `job_started` / `job_finished` / `job_nudge` | `job_id`（`b1`…）、`label`、`timeout_seconds`、`read_only` |
-| 验证/回滚 | `validation_intent` / `validation_receipt`、`rollback_intent` / `rollback_receipt` | `check`、`passed`、`from`/`target`、`paths` |
 | 产物 | `artifact` | `result_ref`（`r<seq>`）、`source`、`revision`（blob 引用）、`bytes` |
-| 控制 | `handoff` / `handoff_skipped`、`paused`、`steer`、`progress_nudge`、`merge_receipt` | 交接 seed、暂停原因、注入文本 |
+| 控制 | `handoff` / `handoff_skipped`、`paused`、`steer`、`progress_nudge` | 交接 seed、暂停原因、注入文本 |
 
 `run_start` / `run_end` / `turn_start` / `turn_complete` / `notice` 是 **observer 事件**
 （`src/session/events_out.rs`，供 TUI/stdio 消费），**不写入 journal**；
 journal 里 run 的边界由 `user`（含 continuation）与 `paused`/`handoff` 推断。
 
 `notice`（`level`、`text`）也是 observer 事件，承载会话级提示，例如
-“本会话已停用回滚快照”或启动期 Skill/MCP 隔离告警。它必须走这条通道：kernel 的 stderr 到不了 TUI 界面，
+启动期 Skill/MCP 隔离告警。它必须走这条通道：kernel 的 stderr 到不了 TUI 界面，
 TUI 把 `notice` 渲染成一条 `⚠` system 行。
 
 ## 5. prune 后的可回放边界
@@ -103,8 +102,6 @@ TUI 把 `notice` 渲染成一条 `⚠` system 行。
 
 - 会话淘汰（`--days` / `--keep` / `--empty` / `--archived-only`）：直接删除整份会话目录（含 `session.db`）并立刻释放磁盘空间。
 - `--prune-requests`：删除**旧的** `model_request.input` 全前缀快照 blob（事务内从 `blobs` 表删除），只保留最新若干份；被其他事件引用的哈希永不删除。
-
-快照复用 `.sourceharness/stat-cache.json`（`len` + `mtime` → hash）时不会复用已不在 `blobs` 表中的 hash：`Journal::retains` 要求该 hash 存在，否则重新读取并写入。
 
 因此 **prune 之后 `model_request.data.input` 可能指向已删除的 blob**。
 解析器必须容忍缺失（跳过并计数，不要崩溃）；恢复/回放不依赖这些旧请求体（checkpoint 由 response 与 tool_result 重建）。

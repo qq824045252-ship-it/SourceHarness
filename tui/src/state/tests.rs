@@ -25,8 +25,8 @@ fn groups_consecutive_tools_and_updates_timeline() {
         event_seq: 12,
         checkpoint_seq: Some(11),
         workspace_changed: false,
-        name: "validate".to_owned(),
-        arguments: r#"{"check":"unit"}"#.to_owned(),
+        name: "exec".to_owned(),
+        arguments: r#"{"command":"cargo test"}"#.to_owned(),
         status: "ok".to_owned(),
         delivery: None,
         result_ref: Some("r2".to_owned()),
@@ -40,18 +40,17 @@ fn groups_consecutive_tools_and_updates_timeline() {
     };
     assert_eq!(tools.len(), 2);
     assert!(!expanded);
-    let (breakdown, total_ms, has_fail, all_pass) = summarize_tool_group(tools);
-    assert_eq!(breakdown, "1 read · valid PASS");
+    let (breakdown, total_ms, has_fail, _all_pass) = summarize_tool_group(tools);
+    assert_eq!(breakdown, "1 read · 1 exec");
     assert_eq!(total_ms, 132);
     assert!(!has_fail);
-    assert!(all_pass);
     assert_eq!(state.epochs[0].steps, 2);
     assert_eq!(state.epochs[0].children.len(), 1);
     assert_eq!(state.epochs[0].children[0].seq, Some(11));
 }
 
 #[test]
-fn timeline_grows_across_edits_exec_and_attaches_branch_badges() {
+fn timeline_grows_across_edits_and_exec() {
     let mut state = AppState::new();
     state.apply_wire(WireEvent::UserCheckpoint {
         run: 1,
@@ -114,15 +113,9 @@ fn timeline_grows_across_edits_exec_and_attaches_branch_badges() {
         response_bytes: 120,
         duration_ms: 180,
     });
-    state.apply_wire(WireEvent::TimelineAction {
-        action: "branch".to_owned(),
-        status: "ok".to_owned(),
-        detail: serde_json::json!({"session": "exp-from-5", "fork_event": 5}),
-    });
     assert_eq!(state.epochs[0].children.len(), 4);
     assert_eq!(state.epochs[0].children[1].seq, Some(3));
     assert_eq!(state.epochs[0].children[2].seq, Some(5));
-    assert_eq!(state.epochs[0].children[2].branches, vec!["exp-from-5".to_owned()]);
     assert_eq!(state.epochs[0].children[3].label, "› cargo test ×2");
     assert_eq!(state.epochs[0].children[3].seq, Some(9));
 }
@@ -192,31 +185,6 @@ fn session_switch_resets_state_while_rename_preserves_conversation() {
     assert_eq!(state.metrics.parent_session.as_deref(), Some("alpha-renamed"));
     assert!(state.entries.is_empty());
     assert_eq!(state.metrics.in_tokens, 0);
-}
-
-#[test]
-fn timeline_snapshot_hydrates_child_branches() {
-    let mut state = AppState::new();
-    state.apply_wire(WireEvent::TimelineSnapshot {
-        epochs: serde_json::json!([{
-            "epoch": 0,
-            "icon": "◉",
-            "turns": 1,
-            "steps": 1,
-            "ledger_tag": null,
-            "active": true,
-            "children": [{
-                "kind": "run_start",
-                "label": "▶ R1 init",
-                "seq": 1,
-                "target_seq": null,
-                "detail": "Run #1",
-                "branches": ["exp-from-1", "exp-from-1-2"]
-            }]
-        }]),
-    });
-    assert_eq!(state.branch_name_at(0, 0).as_deref(), Some("exp-from-1"));
-    assert_eq!(state.branch_name_at(0, 1).as_deref(), Some("exp-from-1-2"));
 }
 
 #[test]
@@ -337,9 +305,7 @@ fn selecting_a_timeline_node_scrolls_the_log_to_its_step() {
             kind: TimelineNodeKind::Edit,
             label: "✎ src/lib.rs".to_owned(),
             seq: Some(9),
-            target_seq: None,
             detail: "Modified src/lib.rs".to_owned(),
-            branches: Vec::new(),
             expanded: false,
             entry_idx,
         }
@@ -442,7 +408,7 @@ fn at_completion_replaces_the_token_and_keeps_the_surrounding_text() {
 }
 
 #[test]
-fn collapsed_group_names_the_edited_files_and_the_last_validation() {
+fn collapsed_group_names_the_edited_files_and_exec_count() {
     fn card(tool: &str, target: &str, status: &str) -> ToolCardItem {
         ToolCardItem {
             turn_step: "T1·S1".to_owned(),
@@ -462,18 +428,17 @@ fn collapsed_group_names_the_edited_files_and_the_last_validation() {
         card("edit", "tui/src/text.rs", "pass"),
         card("write", "tui/src/format.rs", "pass"),
         card("exec", "cargo test", "pass"),
-        card("valid", "unit", "pass"),
     ];
     let (breakdown, _, has_fail, all_pass) = summarize_tool_group(&tools);
     // What it touched and how it ended, rather than a tally of tool names.
-    assert_eq!(breakdown, "edited text.rs, format.rs · 1 exec · valid PASS");
+    assert_eq!(breakdown, "edited text.rs, format.rs · 1 exec");
     assert!(!has_fail);
     assert!(all_pass);
 
-    // A failure in the group still has to surface as the verification outcome.
-    let failed = vec![card("edit", "a.rs", "pass"), card("valid", "unit", "fail")];
+    // A failed tool still surfaces in the group state.
+    let failed = vec![card("edit", "a.rs", "pass"), card("exec", "cargo test", "fail")];
     let (breakdown, _, has_fail, all_pass) = summarize_tool_group(&failed);
-    assert_eq!(breakdown, "edited a.rs · valid FAIL");
+    assert_eq!(breakdown, "edited a.rs · 1 exec");
     assert!(has_fail);
     assert!(!all_pass);
 }
@@ -539,307 +504,6 @@ fn reasoning_delta_starts_collapsed_and_toggles() {
         panic!("expected Thinking entry");
     };
     assert!(*collapsed, "second toggle_latest_thinking must collapse again");
-}
-
-fn tree_node(
-    kind: TimelineNodeKind,
-    label: &str,
-    seq: Option<usize>,
-    target_seq: Option<usize>,
-) -> TimelineChildNode {
-    TimelineChildNode {
-        kind,
-        label: label.to_owned(),
-        seq,
-        target_seq,
-        detail: label.to_owned(),
-        branches: Vec::new(),
-        expanded: false,
-        entry_idx: None,
-    }
-}
-
-fn epoch_with_children(active: bool, children: Vec<TimelineChildNode>) -> TimelineEpoch {
-    TimelineEpoch {
-        epoch: 0,
-        icon: "◉",
-        turns: 1,
-        steps: children.len(),
-        ledger_tag: None,
-        active,
-        children,
-        collapsed: false,
-    }
-}
-
-fn trunk_flat_indices(rows: &[TimelineTreeRow]) -> Vec<usize> {
-    rows.iter()
-        .filter_map(|row| match row {
-            TimelineTreeRow::TrunkNode { flat_idx, .. } => Some(*flat_idx),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn rollback_folds_intervening_nodes_into_discarded_group() {
-    let mut state = AppState::new();
-    state.epochs = vec![epoch_with_children(
-        true,
-        vec![
-            tree_node(TimelineNodeKind::RunStart, "▶ R1", Some(1), None),
-            tree_node(TimelineNodeKind::Edit, "✎ a.rs", Some(2), None),
-            tree_node(TimelineNodeKind::ExecFail, "✗ test", Some(3), None),
-            tree_node(TimelineNodeKind::Rollback, "↺ rollback", Some(4), Some(1)),
-            tree_node(TimelineNodeKind::Edit, "✎ b.rs", Some(5), None),
-        ],
-    )];
-
-    let rows = state.build_timeline_tree_rows();
-    assert_eq!(trunk_flat_indices(&rows), vec![0, 4]);
-    let groups: Vec<_> = rows
-        .iter()
-        .filter_map(|row| match row {
-            TimelineTreeRow::DiscardedGroupHeader {
-                rollback_seq,
-                target_seq,
-                step_count,
-                expanded,
-                ..
-            } => Some((*rollback_seq, *target_seq, *step_count, *expanded)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(groups, vec![(4, 1, 2, false)]);
-    assert!(rows
-        .iter()
-        .all(|row| !matches!(row, TimelineTreeRow::DiscardedChildNode { .. })));
-}
-
-#[test]
-fn consecutive_rollbacks_to_same_anchor_create_parallel_discarded_groups() {
-    let mut state = AppState::new();
-    state.epochs = vec![epoch_with_children(
-        true,
-        vec![
-            tree_node(TimelineNodeKind::RunStart, "▶ R1", Some(1), None),
-            tree_node(TimelineNodeKind::Edit, "✎ try1", Some(2), None),
-            tree_node(TimelineNodeKind::Rollback, "↺ rollback", Some(3), Some(1)),
-            tree_node(TimelineNodeKind::Edit, "✎ try2", Some(4), None),
-            tree_node(TimelineNodeKind::Rollback, "↺ rollback", Some(5), Some(1)),
-            tree_node(TimelineNodeKind::Edit, "✎ try3", Some(6), None),
-        ],
-    )];
-
-    let rows = state.build_timeline_tree_rows();
-    assert_eq!(trunk_flat_indices(&rows), vec![0, 5]);
-    let group_headers: Vec<_> = rows
-        .iter()
-        .filter_map(|row| match row {
-            TimelineTreeRow::DiscardedGroupHeader {
-                rollback_seq,
-                target_seq,
-                step_count,
-                ..
-            } => Some((*rollback_seq, *target_seq, *step_count)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(group_headers, vec![(3, 1, 1), (5, 1, 1)]);
-
-    state.expanded_discarded_rollbacks.extend([3, 5]);
-    let rows = state.build_timeline_tree_rows();
-    let hidden_nodes: Vec<usize> = rows
-        .iter()
-        .filter_map(|row| match row {
-            TimelineTreeRow::DiscardedChildNode { flat_idx, .. } => Some(*flat_idx),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(hidden_nodes, vec![1, 2, 3, 4]);
-    assert_eq!(trunk_flat_indices(&rows), vec![0, 5]);
-}
-
-#[test]
-fn cross_epoch_or_unknown_target_rollback_stays_inline() {
-    let mut state = AppState::new();
-    state.epochs = vec![
-        epoch_with_children(
-            false,
-            vec![tree_node(TimelineNodeKind::RunStart, "▶ R1", Some(1), None)],
-        ),
-        epoch_with_children(
-            true,
-            vec![
-                tree_node(TimelineNodeKind::Edit, "✎ next", Some(2), None),
-                tree_node(TimelineNodeKind::Rollback, "↺ cross", Some(3), Some(1)),
-                tree_node(TimelineNodeKind::Edit, "✎ after", Some(4), None),
-            ],
-        ),
-    ];
-
-    let rows = state.build_timeline_tree_rows();
-    assert!(
-        rows.iter()
-            .all(|row| !matches!(row, TimelineTreeRow::DiscardedGroupHeader { .. })),
-        "a rollback whose target lives in another epoch must stay inline"
-    );
-    let epoch_one_trunk: Vec<usize> = rows
-        .iter()
-        .filter_map(|row| match row {
-            TimelineTreeRow::TrunkNode { epoch_idx: 1, flat_idx, .. } => Some(*flat_idx),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(epoch_one_trunk, vec![1, 2, 3]);
-
-    // A target smaller than every checkpoint in the epoch has no anchor at all.
-    state.epochs[1] = epoch_with_children(
-        true,
-        vec![
-            tree_node(TimelineNodeKind::Edit, "✎ next", Some(2), None),
-            tree_node(TimelineNodeKind::Rollback, "↺ unknown", Some(3), Some(0)),
-            tree_node(TimelineNodeKind::Edit, "✎ after", Some(4), None),
-        ],
-    );
-    let rows = state.build_timeline_tree_rows();
-    assert!(rows
-        .iter()
-        .all(|row| !matches!(row, TimelineTreeRow::DiscardedGroupHeader { .. })));
-    assert_eq!(trunk_flat_indices(&rows), vec![0, 1, 2, 3]);
-}
-
-#[test]
-fn toggle_discarded_group_expands_and_collapses_children() {
-    let mut state = AppState::new();
-    state.epochs = vec![epoch_with_children(
-        true,
-        vec![
-            tree_node(TimelineNodeKind::RunStart, "▶ R1", Some(1), None),
-            tree_node(TimelineNodeKind::Edit, "✎ discarded", Some(2), None),
-            tree_node(TimelineNodeKind::Rollback, "↺ rollback", Some(3), Some(1)),
-            tree_node(TimelineNodeKind::Edit, "✎ trunk", Some(4), None),
-        ],
-    )];
-    state.focus = FocusPane::Timeline;
-    state.selected_timeline_idx = 0;
-
-    assert_eq!(state.visible_timeline_flat_indices(), vec![0, 3]);
-    state.move_timeline_selection(1);
-    assert_eq!(state.selected_timeline_idx, 3);
-    state.move_timeline_selection(1);
-    assert_eq!(state.selected_timeline_idx, 3, "the collapsed group is skipped");
-    state.move_timeline_selection(-1);
-    assert_eq!(state.selected_timeline_idx, 0);
-
-    state.toggle_discarded_group(3);
-    assert!(state.expanded_discarded_rollbacks.contains(&3));
-    assert_eq!(state.visible_timeline_flat_indices(), vec![0, 1, 2, 3]);
-    state.move_timeline_selection(1);
-    assert_eq!(state.selected_timeline_idx, 1);
-    state.move_timeline_selection(1);
-    assert_eq!(state.selected_timeline_idx, 2);
-    state.move_timeline_selection(1);
-    assert_eq!(state.selected_timeline_idx, 3);
-
-    state.selected_timeline_idx = 1;
-    state.toggle_discarded_group(3);
-    assert!(!state.expanded_discarded_rollbacks.contains(&3));
-    assert_eq!(
-        state.visible_timeline_flat_indices(),
-        vec![0, 3],
-        "collapsing hides the discarded nodes again"
-    );
-    assert_eq!(
-        state.selected_timeline_idx, 0,
-        "a selection inside the collapsed group must move to a visible node"
-    );
-}
-
-#[test]
-fn jumping_to_node_inside_collapsed_discarded_group_auto_expands_it() {
-    let mut state = AppState::new();
-    let mut discarded = tree_node(TimelineNodeKind::Edit, "✎ discarded", Some(2), None);
-    discarded.entry_idx = Some(1);
-    state.epochs = vec![epoch_with_children(
-        true,
-        vec![
-            tree_node(TimelineNodeKind::RunStart, "▶ R1", Some(1), None),
-            discarded,
-            tree_node(TimelineNodeKind::Rollback, "↺ rollback", Some(3), Some(1)),
-            tree_node(TimelineNodeKind::Edit, "✎ trunk", Some(4), None),
-        ],
-    )];
-    state.convo_max_scroll = 100;
-    state.convo_entry_rows = vec![10, 22, 30, 40];
-
-    state.click_timeline_node(1);
-    assert!(state.expanded_discarded_rollbacks.contains(&3));
-    assert_eq!(state.selected_timeline_idx, 1);
-    assert_eq!(state.convo_scroll_start, 22);
-    assert_eq!(state.active_convo_flash_row(), Some(22));
-    assert!(state
-        .build_timeline_tree_rows()
-        .iter()
-        .any(|row| matches!(
-            row,
-            TimelineTreeRow::DiscardedChildNode { flat_idx: 1, .. }
-        )));
-}
-
-#[test]
-fn timeline_snapshot_hydrates_optional_branch_meta_and_degrades_gracefully() {
-    let mut state = AppState::new();
-    state.apply_wire(WireEvent::TimelineSnapshot {
-        epochs: serde_json::json!([{
-            "epoch": 0,
-            "icon": "◉",
-            "turns": 1,
-            "steps": 1,
-            "ledger_tag": null,
-            "active": true,
-            "children": [{
-                "kind": "run_start",
-                "label": "▶ R1 init",
-                "seq": 1,
-                "target_seq": null,
-                "detail": "Run #1",
-                "branches": ["exp-from-1"],
-                "branch_meta": [{
-                    "name": "exp-from-1",
-                    "steps": 5,
-                    "lesson": "keep the narrow path"
-                }]
-            }]
-        }]),
-    });
-    let meta = state.branch_meta.get("exp-from-1").expect("branch summary");
-    assert_eq!(meta.name, "exp-from-1");
-    assert_eq!(meta.steps, 5);
-    assert_eq!(meta.lesson.as_deref(), Some("keep the narrow path"));
-    assert_eq!(state.branch_name_at(0, 0).as_deref(), Some("exp-from-1"));
-
-    // An older backend that never sends branch_meta still yields a usable branch tree.
-    state.apply_wire(WireEvent::TimelineSnapshot {
-        epochs: serde_json::json!([{
-            "epoch": 0,
-            "icon": "◉",
-            "turns": 1,
-            "steps": 1,
-            "ledger_tag": null,
-            "active": true,
-            "children": [{
-                "kind": "run_start",
-                "label": "▶ R1 init",
-                "seq": 1,
-                "target_seq": null,
-                "detail": "Run #1",
-                "branches": ["exp-from-1"]
-            }]
-        }]),
-    });
-    assert!(state.branch_meta.is_empty());
-    assert_eq!(state.branch_name_at(0, 0).as_deref(), Some("exp-from-1"));
 }
 
 fn process_group_entries() -> Vec<ConversationEntry> {

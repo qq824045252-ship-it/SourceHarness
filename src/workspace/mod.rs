@@ -1,8 +1,6 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Strips Windows' `\\?\` extended-length verbatim prefix from normal drive
 /// paths shorter than `MAX_PATH` so canonical paths stay human-readable and
@@ -51,9 +49,6 @@ impl WorkspaceConfig {
 pub struct WorkspaceContext {
     root: PathBuf,
     config: WorkspaceConfig,
-    snapshots_disabled: Arc<AtomicBool>,
-    checkpoint_notice: Arc<Mutex<Option<String>>>,
-    notice_reported: Arc<AtomicBool>,
 }
 
 impl WorkspaceContext {
@@ -63,36 +58,10 @@ impl WorkspaceContext {
         if !canon.is_dir() {
             return Err(format!("Workspace root `{}` is not a directory", canon.display()));
         }
-        Ok(Self {
-            root: canon,
-            config,
-            snapshots_disabled: Arc::new(AtomicBool::new(false)),
-            checkpoint_notice: Arc::new(Mutex::new(None)),
-            notice_reported: Arc::new(AtomicBool::new(false)),
-        })
+        Ok(Self { root: canon, config })
     }
     pub fn root(&self) -> &Path { &self.root }
     pub fn config(&self) -> &WorkspaceConfig { &self.config }
-    /// True once a best-effort snapshot hit `max_list_entries`; every later
-    /// snapshot is skipped instead of re-walking the tree.
-    pub fn snapshots_disabled(&self) -> bool { self.snapshots_disabled.load(Ordering::Relaxed) }
-    pub fn disable_snapshots(&self) { self.snapshots_disabled.store(true, Ordering::Relaxed); }
-    /// Why this workspace runs without rollback checkpoints. Sticky, so every
-    /// later run can record the same reason in its `user` event.
-    pub fn checkpoint_notice(&self) -> Option<String> {
-        self.checkpoint_notice.lock().ok().and_then(|notice| notice.clone())
-    }
-    pub fn set_checkpoint_notice(&self, notice: impl Into<String>) {
-        if let Ok(mut slot) = self.checkpoint_notice.lock() {
-            if slot.is_none() { *slot = Some(notice.into()); }
-        }
-    }
-    /// The notice for the session's first report only: the user reads one line
-    /// per session instead of one per turn.
-    pub fn take_checkpoint_notice(&self) -> Option<String> {
-        if self.notice_reported.swap(true, Ordering::Relaxed) { return None; }
-        self.checkpoint_notice()
-    }
     pub fn relative_display(&self, canon: &Path) -> String {
         match canon.strip_prefix(&self.root) {
             Ok(rel) if rel.as_os_str().is_empty() => ".".to_owned(),

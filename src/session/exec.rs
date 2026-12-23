@@ -1,7 +1,6 @@
 use super::journal::Journal;
 use super::output;
-use super::tools::{changed_paths, parse, rejected, Reply};
-use super::validation::save_workspace_best_effort;
+use super::tools::{parse, rejected, Reply};
 use crate::config::RuntimeLimits;
 use crate::transport::RunObserver;
 use crate::workspace::WorkspaceContext;
@@ -1377,14 +1376,10 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
     if let Some(saved) = journal.events.iter().find(|e| e.kind == "exec_receipt" && e.data["operation"] == operation) {
         return Ok(saved.data.clone());
     }
-    // Read-only commands cannot change the workspace, so the two full-repo
-    // snapshots only added I/O and let a concurrent process's edits look like
-    // this command's output. Mutating commands keep the safety net.
-    let before_workspace_revision = if read_only { String::new() } else { save_workspace_best_effort(ctx, journal)? };
     if !journal.events.iter().any(|e| e.kind == "exec_intent" && e.data["operation"] == operation) {
         let mut intent = json!({
             "operation": operation, "timeout_seconds": timeout,
-            "stdin_bytes": stdin_bytes, "before_workspace_revision": before_workspace_revision,
+            "stdin_bytes": stdin_bytes,
             "read_only": read_only,
         });
         if let Some(cmd) = &args.command { intent["command"] = json!(cmd); }
@@ -1410,15 +1405,14 @@ pub(super) fn run(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, ope
         cancel,
         on_progress: Some(&mut report_progress),
     })?;
-    let workspace_revision = if read_only { String::new() } else { save_workspace_best_effort(ctx, journal)? };
-    finish(journal, run, operation, outcome, &before_workspace_revision, &workspace_revision, read_only, is_search_cmd, tool_family)
+    finish(journal, run, operation, outcome, read_only, is_search_cmd, tool_family)
 }
 
 /// Turn a finished process into the same receipt shape as a foreground exec.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish(
     journal: &mut Journal, run: usize, operation: &str, outcome: super::runner::RunOutcome,
-    before_workspace_revision: &str, workspace_revision: &str, read_only: bool,
+    read_only: bool,
     is_search_cmd: bool, tool_family: output::ToolFamily,
 ) -> Reply {
     if let Some(error) = outcome.launch_error {
@@ -1453,18 +1447,11 @@ pub(super) fn finish(
         );
     }
     let folded = clipped || !complete;
-    // The model must be told when a command it believed was read-only wrote to
-    // the workspace, otherwise a silent overwrite looks like the file's content.
-    let changed = if read_only || before_workspace_revision.is_empty() || workspace_revision.is_empty() {
-        Vec::new()
-    } else {
-        changed_paths(journal, before_workspace_revision, workspace_revision)
-    };
+    let changed: Vec<String> = Vec::new();
     let artifact = journal.artifact(run, json!({"kind": "exec", "operation": operation}), text.as_bytes())?;
     let mut receipt = json!({
         "status": if ok { "ok" } else { "error" }, "operation": operation,
         "backend": outcome.backend,
-        "before_workspace_revision": before_workspace_revision, "workspace_revision": workspace_revision,
         "read_only": read_only,
         "changed": changed,
         "exit_code": code, "timed_out": timed_out,
@@ -1494,11 +1481,6 @@ pub(super) fn finish(
 }
 
 /// A validated background exec that has not started a process yet.
-///
-/// The session takes its `before_workspace_revision` snapshot between
-/// `prepare_background` and `spawn_background`, so the pre-execution revision
-/// can never contain writes the child already made, and a snapshot failure
-/// returns before any process exists.
 #[derive(Debug)]
 pub(super) struct PreparedBackground {
     command: Option<String>,

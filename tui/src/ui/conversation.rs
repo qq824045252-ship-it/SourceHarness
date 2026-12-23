@@ -217,7 +217,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                             FG_DIM
                         };
                         let tool_color = match t.tool.as_str() {
-                            "valid" => EMERALD,
                             "edit" | "write" => AMBER,
                             _ => SKY,
                         };

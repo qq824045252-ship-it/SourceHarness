@@ -105,7 +105,7 @@
     <span class="chip">语言 <b>Rust 2021</b></span>
     <span class="chip">Crate <b>source_harness + tui</b></span>
     <span class="chip">内核 <b>src/session</b></span>
-    <span class="chip">模型工具 <b>6 个</b></span>
+    <span class="chip">模型工具 <b>5 个</b>（+ 条件 skill）</span>
     <span class="chip">许可证 <b>MIT</b></span>
     <span class="chip">依赖 <b>diffy · regex · rusqlite · serde · sha2 · ureq</b></span>
   </div>
@@ -131,9 +131,6 @@
     <div class="lbl">② 会话编排<span>ORCHESTRATION</span></div>
     <div class="body">
       <span class="box strong">session/mod.rs · Session</span>
-      <span class="box">orchestrate</span>
-      <span class="box">branch</span>
-      <span class="box">merge</span>
       <span class="box">handoff</span>
       <span class="box">inbox</span>
       <span class="box">guard</span>
@@ -148,8 +145,7 @@
       <span class="box strong">tools.rs · schema + 执行</span>
       <span class="box">compact.rs · 渲染/分页</span>
       <span class="box">exec.rs</span>
-      <span class="box">validation.rs</span>
-      <span class="box">rollback.rs</span>
+      <span class="box">output.rs · 预览分层</span>
     </div>
   </div>
   <div class="down">▼</div>
@@ -171,7 +167,7 @@
     <div class="body">
       <span class="box strong">transport/mod.rs · ResponsesClient</span>
       <span class="box">transport/sse.rs · SSE 解析</span>
-      <span class="box">子进程 (exec / validate)</span>
+      <span class="box">子进程 (exec / job)</span>
       <span class="box">磁盘 session.db (SQLite WAL)</span>
     </div>
   </div>
@@ -180,7 +176,7 @@
 
 <div class="note">
   <b>关键设计：模型前缀只追加。</b> `instructions` 与 `tools` 在整条会话里保持字节不变，`input` 只 append 不改写历史项。
-  这既是 prompt/KV 缓存命中的前提，也让「从 <code>seq=K</code> 分叉」可以复用 <code>0..=K</code> 的完整前缀。
+  这是 prompt/KV 缓存命中的前提。
 </div>
 
 <h2>2. 模块清单与职责</h2>
@@ -190,7 +186,7 @@
   <thead><tr><th>文件</th><th>职责</th></tr></thead>
   <tbody>
     <tr><td class="file">main.rs</td>
-        <td>CLI 解析与分发：<code>agent</code> <code>chat</code> <code>serve</code> <code>acp</code> <code>session</code> <code>history</code> <code>fork</code> <code>branch</code> <code>handoff</code> <code>orchestrate</code> <code>worker spawn|merge|rebase</code> <code>skills check</code> <code>init</code></td></tr>
+        <td>CLI 解析与分发：<code>agent</code> <code>chat</code> <code>serve</code> <code>acp</code> <code>session</code> <code>history</code> <code>handoff</code> <code>skills check</code> <code>init</code></td></tr>
     <tr><td class="file">lib.rs</td><td>库入口（供测试与 TUI 复用）</td></tr>
     <tr><td class="file">tui/src/main.rs</td><td>单进程终端界面主循环：直接内嵌会话工作线程、键盘/鼠标交互与 Windows VT 输入</td></tr>
     <tr><td class="file">tui/src/protocol.rs</td><td>内存 <code>mpsc</code> 通道桥接（<code>InProcessHandle</code>）与 <code>sh.event.v1</code> 事件解码</td></tr>
@@ -205,25 +201,18 @@
   <tbody>
     <tr><td class="file">session/mod.rs</td>
         <td>核心状态机：<code>open</code> / <code>run</code> / <code>run_observed</code> / <code>continue_pending</code> /
-            <code>inspect</code> / <code>fork_snapshot</code>；持有 <code>Options</code>、<code>Checkpoint</code>、inbox 与护栏</td></tr>
+            <code>inspect</code>；持有 <code>Options</code>、<code>Checkpoint</code>、inbox 与护栏</td></tr>
     <tr><td class="file">session/handoff/</td>
         <td>上下文交接：epoch 台账（completed / in_progress / remaining / decisions / dead_ends）、
             L0+L1 双层 seed 渲染、<code>ContextRotGc</code> 触发与截断（<code>MAX_SEED_BYTES = 64 KiB</code>）</td></tr>
-    <tr><td class="file">session/merge.rs</td>
-        <td>多 Worker 合并：<code>spawn_worker</code> / <code>merge_worker</code> / <code>rebase_worker</code>；
-            <code>diffy::merge</code> 三方合并 + 强制 <code>validate</code> 语义门禁，失败返回 <code>FailedCheck</code></td></tr>
-    <tr><td class="file">session/orchestrate.rs</td>
-        <td>多 Worker 编排调度：并发/串行的 worker 图执行、结果汇总与去重</td></tr>
     <tr><td class="file">session/events_out.rs</td>
         <td>事件出口：stderr / stdout / file / 任意 writer 四种 sink + <code>JsonlObserver</code>；
-            发出 <code>run_start</code>、<code>session_ready</code>、<code>inspect_result</code>、<code>worker_merge</code> 等</td></tr>
+            发出 <code>run_start</code>、<code>session_ready</code>、<code>inspect_result</code> 等</td></tr>
     <tr><td class="file">session/serve.rs</td>
         <td>会话宿主：提供给 TUI 的进程内 <code>spawn_in_process</code> / <code>InProcessHandle</code>、磁盘 <code>session.db</code> 对话与时间线恢复，以及面向外部 GUI 的 <code>serve --stdio</code> JSONL 管道</td></tr>
     <tr><td class="file">session/guard.rs</td>
         <td>循环护栏：<code>REPEATED_FAILURE</code>、<code>EDIT_ERROR_STREAK</code>、
             <code>EXEC_WITHOUT_PROGRESS</code>、<code>VALIDATION_OSCILLATION</code></td></tr>
-    <tr><td class="file">session/branch.rs</td>
-        <td>时间线分叉：从 <code>seq=K</code> 复制字节相同前缀、可选工作区回卷、<code>--lesson</code> 注入、写 <code>branch.json</code></td></tr>
     <tr><td class="file">session/inbox.rs</td>
         <td>运行中消息收件箱（<code>inbox.jsonl</code>）：排队或 <code>:steer</code> 抢跑打断</td></tr>
     <tr><td class="file">session/manage.rs</td>
@@ -240,14 +229,8 @@
             路径解析、锚点匹配、CRLF 保持、<code>Reply</code>/<code>rejected</code> 统一错误形状</td></tr>
     <tr><td class="file">session/compact.rs</td>
         <td>结果渲染层：分页、超限折叠、<code>rN</code> 引用生成、artifact 落盘、<code>INSTRUCTIONS</code> 常量</td></tr>
-    <tr><td class="file">session/validation.rs</td>
-        <td>外部 checker：读 <code>--checks</code> 配置（program / args / artifacts / inputs / timeout）、
-            <code>std::thread::scope</code> 并行执行、<code>save_workspace</code> 快照、<code>workspace_version</code></td></tr>
-    <tr><td class="file">session/rollback.rs</td>
-        <td>回滚：按 <code>to_event</code>（user / edit_receipt / changeset_receipt / exec_receipt /
-            validation_receipt / rollback_receipt）定位、<code>paths</code> 作用域、<code>dry_run</code> 差异预览</td></tr>
     <tr><td class="file">session/exec.rs</td>
-        <td><code>exec</code> 工具包装：超时、stdin、套件管道预检（<code>cargo/pytest/unittest | tail/head</code> 拒绝）、<code>pipeline_stage_failures</code> 透出被末段 exit 0 掩盖的失败段、<code>before_workspace_revision</code> 记录</td></tr>
+        <td><code>exec</code> 工具包装：超时、stdin、套件管道预检（<code>cargo/pytest/unittest | tail/head</code> 拒绝）、<code>pipeline_stage_failures</code> 透出被末段 exit 0 掩盖的失败段</td></tr>
     <tr><td class="file">session/mini_shell/</td>
         <td>Windows 上的内置 POSIX mini-shell：<code>parser</code> 负责分词/展开，<code>eval</code> 负责内建、管道与回退</td></tr>
     <tr><td class="file">session/output.rs</td>
@@ -266,7 +249,7 @@
         <td>单会话 SQLite（<code>session.db</code> + WAL）事件与 SHA-256 内容寻址 <code>blobs</code> 表：<code>revision</code>、<code>put/get</code>、
             <code>store_json/load_json</code>、<code>artifact</code>、<code>resolve</code>、单事务原子提交与并发只读</td></tr>
     <tr><td class="file">session/ignore.rs</td>
-        <td>只读工作区根 <code>.gitignore</code>；<b>仅</b>影响快照 / worker / merge 的捕获，不影响模型读取</td></tr>
+        <td>只读工作区根 <code>.gitignore</code>；影响目录列举与搜索结果，不影响显式路径读取</td></tr>
     <tr><td class="file">workspace/mod.rs</td>
         <td>工作区围栏：根目录约束、<code>WorkspaceConfig</code>、相对路径展示（错误信息可读且不泄绝对路径）</td></tr>
     <tr><td class="file">budget.rs</td>
@@ -288,18 +271,18 @@
 <h3>内联单元测试（不计入生产代码）</h3>
 <p style="margin:6px 0">内联测试位于 <code>session/tests.rs</code>、<code>session/write_tests.rs</code> 与
 <code>session/validation_input_tests.rs</code>；集成测试另见 <code>tests/</code> 下
-<code>handoff_auto.rs</code>、<code>orchestrate_flow.rs</code>、<code>session_recovery.rs</code>。</p>
+<code>handoff_auto.rs</code>、<code>session_recovery.rs</code>。</p>
 
 <h2>3. 一次 turn 的完整时序</h2>
 <ol class="steps">
-  <li><b>装载</b> — <code>Session::open</code> 打开 <code>.sourceharness/sessions/&lt;name&gt;/session.db</code>，重放 <code>events</code> 表恢复上文与 <code>workspace_revision</code>；<code>--resume</code>/<code>--continue</code> 走同一路径。</li>
+  <li><b>装载</b> — <code>Session::open</code> 打开 <code>.sourceharness/sessions/&lt;name&gt;/session.db</code>，重放 <code>events</code> 表恢复上文；<code>--resume</code>/<code>--continue</code> 走同一路径。</li>
   <li><b>组装请求</b> — 静态 <code>instructions</code> + 静态 <code>tools</code> + append-only <code>input</code>；handoff 后在此处插入新的 L0/L1 seed。</li>
   <li><b>调用模型</b> — <code>ResponsesClient</code> 发无状态请求，<code>sse.rs</code> 增量解析 <code>reasoning</code> / <code>function_call</code>，经 <code>events_out</code> 实时外发。</li>
   <li><b>执行工具</b> — <code>tools.rs</code> 解析参数并执行；所有路径先过 <code>workspace</code> 围栏，所有超限输出过 <code>budget</code> 折叠；变更写前先做乐观修订校验（冲突返回 <code>REVISION_CONFLICT</code> 统一 diff）。</li>
-  <li><b>落盘记账</b> — 每次调用在单次 SQLite 事务内原子提交 receipt 事件与关联内容 blob，形成可回滚且无孤儿残留的因果链。</li>
-  <li><b>护栏检查</b> — <code>guard.rs</code> 扫描事件序列；命中重复失败 / 编辑连错 / 空转执行 / 验证震荡则暂停并给出结构化理由。</li>
-  <li><b>上下文交接判定</b> — <code>handoff/</code> 依据 token 利用率、epoch 工具输出字节、单次回滚量决定是否 <code>ContextRotGc</code>；软交接需间隔 ≥3 轮，硬交接立即执行。</li>
-  <li><b>收尾</b> — 发 <code>run_end</code>（状态 / 原因 / 墙钟时间 / 修订号），落盘后供 <code>history</code>、<code>fork</code>、<code>branch</code>、<code>rollback</code> 复用。</li>
+  <li><b>落盘记账</b> — 每次调用在单次 SQLite 事务内原子提交 receipt 事件与关联内容 blob，形成无孤儿残留的因果链。</li>
+  <li><b>护栏检查</b> — <code>guard.rs</code> 扫描事件序列；命中重复失败 / 编辑连错 / 空转执行则暂停并给出结构化理由。</li>
+  <li><b>上下文交接判定</b> — <code>handoff/</code> 依据 token 利用率、epoch 工具输出字节决定是否 <code>ContextRotGc</code>；软交接需间隔 ≥3 轮，硬交接立即执行。</li>
+  <li><b>收尾</b> — 发 <code>run_end</code>（状态 / 原因 / 墙钟时间），落盘后供 <code>history</code> 与恢复复用。</li>
 </ol>
 
 <h2>4. 磁盘布局</h2>
@@ -309,44 +292,34 @@
         ├── <span class="k">session.db</span>          <span class="c"># 单会话 SQLite WAL 数据库（events + blobs 表）</span>
         ├── <span class="k">meta.json</span>           <span class="c"># 标题、置顶、归档与事件计数摘要缓存</span>
         ├── <span class="k">inbox.jsonl</span>         <span class="c"># 运行中注入的消息（:steer / 排队）</span>
-        ├── <span class="k">branch.json</span>         <span class="c"># 分叉来源：父会话 + seq + lesson</span>
         └── <span class="k">session.lock</span>        <span class="c"># 单写者互斥，防多会话写冲突</span></pre>
-<p>单会话 SQLite + WAL 带来三个直接好处：<b>崩溃恢复</b>靠事务原子性保证零孤儿残留；<b>回滚</b>按事件直查 <code>blobs</code> 表；
+<p>单会话 SQLite + WAL 带来两个直接好处：<b>崩溃恢复</b>靠事务原子性保证零孤儿残留；
 <b>无锁并发读</b>让 TUI / <code>history</code> / 导出脚本在会话运行时安全读取。</p>
 
-<h2>5. 时间线拓扑：分支 / Worker / 编排</h2>
+<h2>5. 工具边界与设计取舍</h2>
+<p>v4.0 起内核刻意保持最小：模型只看到 <code>read</code> / <code>edit</code> / <code>write</code> / <code>exec</code> / <code>job</code>（发现 skill 时再加 <code>skill</code>）。
+<code>validate</code>、<code>rollback</code>、<code>fork</code>、<code>branch</code>、<code>orchestrate</code>、<code>worker</code> 与全工作区快照均已移除，
+会话不再在打开、每轮或 <code>exec</code> 前后遍历工作区；模型看命令改了什么文件继续依靠 <code>git status</code> / <code>git diff</code>。
+<code>edit</code> 的单文件哈希校验（<code>REVISION_CONFLICT</code>）仍提供写入前的并发保护。</p>
 <table>
   <thead><tr><th>能力</th><th>入口</th><th>语义</th></tr></thead>
   <tbody>
-    <tr><td>快照分叉（工作区维度）</td><td class="file">fork</td>
-        <td><code>--revision &lt;workspace_revision&gt; --to &lt;dir&gt;</code>：把某个修订号的工作区完整拷出，用于实验或存档</td></tr>
-    <tr><td>时间线分叉（对话维度）</td><td class="file">branch</td>
-        <td>从 <code>--event &lt;seq&gt;</code> 复制字节相同前缀（100% 缓存复用），可 <code>--no-restore</code> 保留当前工作区，可注入 <code>--lesson</code> 蒸馏教训</td></tr>
-    <tr><td>并行 Worker</td><td class="file">worker spawn</td>
-        <td>在隔离副本中跑独立 agent，共享不可变 blob；主线在此期间保持干净</td></tr>
-    <tr><td>合并门禁</td><td class="file">worker merge</td>
-        <td>串行三方合并（<code>diffy::merge</code>）→ <b>强制</b> <code>--checks</code> 语义验证 → 全过才落主线；否则阻断 Write Skew 与跨文件语义冲突</td></tr>
-    <tr><td>变基</td><td class="file">worker rebase</td>
-        <td>主线前进后把 worker 改动重放到最新修订，避免手工解冲突</td></tr>
-    <tr><td>程序化编排</td><td class="file">orchestrate</td>
-        <td>以声明式 worker 图批量并发/串行执行并汇总，适合 evals 与批量重构</td></tr>
+    <tr><td>上下文压缩</td><td class="file">handoff</td>
+        <td>接近窗口阈值时把任务、台账与工作集渲染成确定性的 L0/L1 seed，开启新 epoch</td></tr>
+    <tr><td>运行期纠偏</td><td class="file">:steer</td>
+        <td>在不中断回合的前提下向 inbox 注入消息，在当前轮次边界并入</td></tr>
+    <tr><td>前台/后台执行</td><td class="file">exec / job</td>
+        <td>同步命令或后台 job，进程树清理与输出折叠由 <code>output.rs</code> 统一处理</td></tr>
   </tbody>
 </table>
-
-<div class="note ok">
-  <b>为什么合并必须挂 validate？</b> 文本级三方合并对「语义互斥」是盲的 —— 两个 worker 分别改了
-  <code>service_a.txt</code> 与 <code>service_b.txt</code>，文件不冲突但契约已破。因此 SourceHarness 把
-  <code>validate</code> 从可选工具提升为合并的<b>硬门禁</b>，这也正是 <code>docs/evidence/</code> 里
-  写偏斜（Write Skew）实验的由来。
-</div>
 
 <h2>6. 上下文交接（handoff）— 本项目最有分量的子系统</h2>
 <p><code>session/handoff/</code> 解决的问题是：<b>模型上下文窗口装不下长任务，但人工压缩会丢信息且不可复现</b>。</p>
 <ul class="tight">
   <li><b>epoch 台账</b> — 每次交接产出一份结构化 JSON note：<code>completed</code> / <code>in_progress</code> / <code>remaining</code> / <code>decisions</code> / <code>dead_ends</code> / <code>supersedes</code> / <code>next_reads</code>，条数与单条长度均设上限（每类 30 条 / 单条 1200 字节），防跑飞。</li>
-  <li><b>L0 / L1 分层 seed</b> — L0 是指令与台账；L1 是「工作集」：最多 4 个文件片段（每文件 ≤6 KiB、总量 ≤16 KiB）、最近一次失败的验证预览（≤6 KiB）、台账正文（≤6 KiB）。</li>
+  <li><b>L0 / L1 分层 seed</b> — L0 是指令与台账；L1 是「工作集」：最多 4 个最近触碰/读取的文件片段（每文件 ≤6 KiB、总量 ≤16 KiB）、台账正文（≤6 KiB）。</li>
   <li><b>确定性截断</b> — 总预算 <code>MAX_SEED_BYTES = 64 KiB</code>，超出按固定规则裁剪并按 head/tail 折叠；保证同样的事件序列渲染出<b>字节相同</b>的 seed，从而可回放、可复现评测。</li>
-  <li><b>ContextRotGc 触发条件</b> — 输入 token 利用率 ≥35%、epoch 工具输出 ≥1 KB 且占比过高、或单次回滚量 ≥4 KB；软交接至少间隔 3 轮，硬交接不等待。</li>
+  <li><b>ContextRotGc 触发条件</b> — 输入 token 利用率 ≥35% 且 epoch 工具输出 ≥1 KB、陈旧读取占比过高；软交接至少间隔 3 轮，硬交接不等待。</li>
   <li><b>超量降级</b> — 变动文件超过 150 个只渲染前若干条，完整清单转为 artifact，需要时用 <code>read</code> 按引用取回。</li>
 </ul>
 
@@ -357,8 +330,6 @@
     <tr><td class="file">read</td><td>16 KiB 盲读页（带 outline 14 KiB）/ 48 KiB 指定范围 + 行/字节/行尾/<code>rN</code> 头部；支持 `.png`/`.jpg`/`.webp` 视觉读取（≤4 MiB，非视觉优雅降级）、批量最多 32 文件（可共享行范围，单条路径可加 <code>:start-end</code> 指定独立行段）、按 <code>result_ref</code> 翻页、<code>history</code> 查看因果时间线，以及目录列举与文本/正则搜索</td></tr>
     <tr><td class="file">edit / write</td><td>单文件编辑与多文件原子变更集（全成功或全不生效）；必填锚点唯一匹配；自动保留 CRLF；冲突给统一 diff；空操作显式拒绝</td></tr>
     <tr><td class="file">exec</td><td>128 KiB 命令上限、可选 stdin ≤1 MiB、默认 300 s / 上限 1800 s 超时并清理整棵进程树、双流各 4 MiB 捕获</td></tr>
-    <tr><td class="file">validate</td><td>只跑工作区外的 checker 配置；进程组超时清理；同 turn 内并行但日志按调用顺序记录</td></tr>
-    <tr><td class="file">rollback</td><td>回到「最近通过的 validate」/「run 起点」/任意事件；支持 <code>paths</code> 限定与 <code>dry_run</code> 预览</td></tr>
     <tr><td class="file">(护栏)</td><td>非工具，运行期在会话层生效：暂停并说明原因，而非静默重试</td></tr>
   </tbody>
 </table>
@@ -371,7 +342,7 @@
     <tr><td class="num">2</td><td>单一活跃架构，不留双 profile 与实验开关</td><td>代码里不存在 <code>classic</code> / <code>compact</code> 双模式；<code>compact.rs</code> 是唯一渲染路径</td></tr>
     <tr><td class="num">3</td><td>模型前缀 append-only</td><td><code>instructions</code>/<code>tools</code> 为常量，历史 <code>input</code> 项永不改写</td></tr>
     <tr><td class="num">4</td><td>对模型输入宽容，核心严格</td><td>工具参数不设 <code>deny_unknown_fields</code>，错误统一走 <code>rejected</code> 结构化返回</td></tr>
-    <tr><td class="num">5</td><td>每个护栏都要有真实失败依据</td><td><code>guard.rs</code> 四类模式均对应 <code>docs/evidence/</code> 中的实测故障</td></tr>
+    <tr><td class="num">5</td><td>每个护栏都要有真实失败依据</td><td><code>guard.rs</code> 三类模式均对应 <code>docs/evidence/</code> 中的实测故障</td></tr>
     <tr><td class="num">6</td><td>核心保持小：按职责拆分，避免单文件膨胀</td><td><code>manage.rs</code> 与 <code>serve.rs</code> 是剩余主要体量集中点，优先按「prune / export」与「进程内桥接 / stdio 协议」拆分</td></tr>
   </tbody>
 </table>

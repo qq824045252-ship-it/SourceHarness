@@ -12,7 +12,6 @@
 //!     up to `16384B` (or tail-heavy fallback `max=16384, head=3072`).
 
 use crate::budget::{truncate_head_tail_utf8, truncate_utf8_bytes};
-use std::path::Path;
 
 pub(super) const SUCCESS_PREVIEW_BUDGET: usize = 8192;
 const SUCCESS_HEAD_BYTES: usize = 3072;
@@ -66,15 +65,6 @@ pub(super) fn detect_tool_from_argv(argv: &[String]) -> ToolFamily {
         first,
         argv.get(1).map(String::as_str),
         argv.get(2).map(String::as_str),
-    )
-}
-
-pub(super) fn detect_tool_from_program(program: &Path, args: &[String]) -> ToolFamily {
-    let prog = program.to_string_lossy();
-    classify_pair(
-        &prog,
-        args.first().map(String::as_str),
-        args.get(1).map(String::as_str),
     )
 }
 

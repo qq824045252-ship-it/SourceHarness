@@ -1,11 +1,10 @@
-use super::branch::{read_branch_info, BranchInfo};
 use super::journal::{blob_stats, db_path, delete_blobs_in_db, event_count_quick, has_db, init_empty_db, read_events, Event, Journal};
 use super::write_atomic;
 use crate::budget::truncate_utf8_bytes;
 use crate::workspace::canonicalize_clean;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -77,19 +76,6 @@ pub struct SessionSummary {
     pub epoch_count: usize,
     pub last_model: Option<String>,
     pub disk_bytes: u64,
-    pub branch: Option<BranchInfo>,
-    pub children: Vec<String>,
-}
-
-/// Read-only summary of a child branch for the timeline tree.
-///
-/// `steps` comes from the child's cached journal summary (`meta.json`) and is the closest count
-/// available without opening the child's SQLite journal or taking any lock.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BranchSummary {
-    pub name: String,
-    pub steps: usize,
-    pub lesson: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -312,22 +298,6 @@ pub fn generate_session_name(root: &Path, prefix: Option<&str>) -> Result<String
         }
     }
     Err("Could not allocate a unique session name.".to_owned())
-}
-
-pub fn generate_branch_name(root: &Path, base: &str) -> Result<String, String> {
-    validate_session_name(base)?;
-    let base_dir = sessions_root(root);
-    if !base_dir.join(base).exists() {
-        return Ok(base.to_owned());
-    }
-    let stem = if base.len() > 58 { &base[..58] } else { base };
-    for n in 2usize..10_000 {
-        let candidate = format!("{stem}-{n}");
-        if !base_dir.join(&candidate).exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(format!("Could not allocate a free branch name from `{base}`."))
 }
 
 pub fn resolve_session_target(
@@ -566,7 +536,6 @@ fn load_session_summary(
     dir: &Path,
     name: &str,
     current_name: Option<&str>,
-    children: Vec<String>,
 ) -> SessionSummary {
     let mut meta = read_meta_file(dir);
     let is_locked = probe_session_locked(dir);
@@ -576,7 +545,6 @@ fn load_session_summary(
     } else {
         file_mtime_ms(dir)
     };
-    let branch = read_branch_info(dir);
 
     let cache = match (meta.cache.as_ref(), live_event_count) {
         (Some(c), Some(count))
@@ -629,74 +597,7 @@ fn load_session_summary(
         epoch_count: cache.epoch_count,
         last_model: cache.last_model,
         disk_bytes: dir_size_bytes(dir),
-        branch,
-        children,
     }
-}
-
-pub fn child_branches_by_event(root: &Path, parent: &str) -> BTreeMap<usize, Vec<String>> {
-    let mut map: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    let base = sessions_root(root);
-    let Ok(entries) = fs::read_dir(&base) else {
-        return map;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(info) = read_branch_info(&dir) else {
-            continue;
-        };
-        if info.parent_session == parent {
-            map.entry(info.fork_event).or_default().push(info.session);
-        }
-    }
-    for names in map.values_mut() {
-        names.sort();
-        names.dedup();
-    }
-    map
-}
-
-/// Like [`child_branches_by_event`], but also reads each child's `branch.json` and `meta.json`
-/// for a read-only branch summary. The child's SQLite journal is never opened and no lock is
-/// acquired, so this is safe while the parent session is active.
-pub fn child_branch_summaries_by_event(
-    root: &Path,
-    parent: &str,
-) -> BTreeMap<usize, Vec<BranchSummary>> {
-    let mut map: BTreeMap<usize, Vec<BranchSummary>> = BTreeMap::new();
-    let base = sessions_root(root);
-    let Ok(entries) = fs::read_dir(&base) else {
-        return map;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(info) = read_branch_info(&dir) else {
-            continue;
-        };
-        if info.parent_session != parent {
-            continue;
-        }
-        let steps = read_meta_file(&dir)
-            .cache
-            .map(|cache| cache.event_count)
-            .unwrap_or(0);
-        map.entry(info.fork_event).or_default().push(BranchSummary {
-            name: info.session,
-            steps,
-            lesson: info.lesson,
-        });
-    }
-    for summaries in map.values_mut() {
-        summaries.sort_by(|a, b| a.name.cmp(&b.name));
-        summaries.dedup_by(|a, b| a.name == b.name);
-    }
-    map
 }
 
 pub fn list_sessions(root: &Path, include_archived: bool) -> Result<Vec<SessionSummary>, String> {
@@ -706,8 +607,6 @@ pub fn list_sessions(root: &Path, include_archived: bool) -> Result<Vec<SessionS
     }
     let current = read_last_session(root);
     let mut names = Vec::new();
-    let mut children_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
     for entry in fs::read_dir(&base).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
@@ -720,22 +619,12 @@ pub fn list_sessions(root: &Path, include_archived: bool) -> Result<Vec<SessionS
         if validate_session_name(&name).is_err() {
             continue;
         }
-        if let Some(info) = read_branch_info(&path) {
-            children_map
-                .entry(info.parent_session)
-                .or_default()
-                .push(name.clone());
-        }
         names.push((name, path));
-    }
-    for kids in children_map.values_mut() {
-        kids.sort();
     }
 
     let mut out = Vec::new();
     for (name, path) in names {
-        let kids = children_map.remove(&name).unwrap_or_default();
-        let summary = load_session_summary(&path, &name, current.as_deref(), kids);
+        let summary = load_session_summary(&path, &name, current.as_deref());
         if include_archived || !summary.archived {
             out.push(summary);
         }
@@ -751,87 +640,16 @@ pub fn list_sessions(root: &Path, include_archived: bool) -> Result<Vec<SessionS
 }
 
 pub fn order_session_tree(sessions: Vec<SessionSummary>) -> Vec<SessionTreeRow> {
-    let present: HashSet<String> = sessions.iter().map(|s| s.name.clone()).collect();
-    let mut by_name: BTreeMap<String, SessionSummary> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::with_capacity(sessions.len());
-    for s in sessions {
-        order.push(s.name.clone());
-        by_name.insert(s.name.clone(), s);
-    }
-
-    let mut children_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut roots: Vec<String> = Vec::new();
-    for name in &order {
-        let parent = by_name
-            .get(name)
-            .and_then(|s| s.branch.as_ref())
-            .map(|b| b.parent_session.as_str())
-            .filter(|p| *p != name.as_str() && present.contains(*p));
-        if let Some(p) = parent {
-            children_of.entry(p.to_owned()).or_default().push(name.clone());
-        } else {
-            roots.push(name.clone());
-        }
-    }
-
-    let mut out = Vec::with_capacity(order.len());
-    let mut visited = HashSet::new();
-
-    fn visit(
-        name: &str,
-        depth: usize,
-        is_last: bool,
-        by_name: &mut BTreeMap<String, SessionSummary>,
-        children_of: &BTreeMap<String, Vec<String>>,
-        visited: &mut HashSet<String>,
-        out: &mut Vec<SessionTreeRow>,
-    ) {
-        if !visited.insert(name.to_owned()) {
-            return;
-        }
-        let Some(summary) = by_name.remove(name) else {
-            return;
-        };
-        out.push(SessionTreeRow {
+    let count = sessions.len();
+    sessions
+        .into_iter()
+        .enumerate()
+        .map(|(idx, summary)| SessionTreeRow {
             summary,
-            depth,
-            is_last_sibling: is_last,
-        });
-        if let Some(kids) = children_of.get(name) {
-            let count = kids.len();
-            for (idx, kid) in kids.iter().enumerate() {
-                visit(
-                    kid,
-                    depth + 1,
-                    idx + 1 == count,
-                    by_name,
-                    children_of,
-                    visited,
-                    out,
-                );
-            }
-        }
-    }
-
-    let root_count = roots.len();
-    for (idx, root_name) in roots.iter().enumerate() {
-        visit(
-            root_name,
-            0,
-            idx + 1 == root_count,
-            &mut by_name,
-            &children_of,
-            &mut visited,
-            &mut out,
-        );
-    }
-    // Any remaining nodes (in case of a cycle in hand-edited branch.json) are appended at root.
-    for name in order {
-        if by_name.contains_key(&name) {
-            visit(&name, 0, true, &mut by_name, &children_of, &mut visited, &mut out);
-        }
-    }
-    out
+            depth: 0,
+            is_last_sibling: idx + 1 == count,
+        })
+        .collect()
 }
 
 pub fn show_session(root: &Path, name: &str) -> Result<SessionDetail, String> {
@@ -840,11 +658,7 @@ pub fn show_session(root: &Path, name: &str) -> Result<SessionDetail, String> {
         return Err(format!("Session `{name}` does not exist."));
     }
     let current = read_last_session(root);
-    let children: Vec<String> = child_branches_by_event(root, name)
-        .into_values()
-        .flatten()
-        .collect();
-    let summary = load_session_summary(&dir, name, current.as_deref(), children);
+    let summary = load_session_summary(&dir, name, current.as_deref());
 
     let (blob_count, blob_bytes) = blob_stats(&dir);
 
@@ -958,7 +772,7 @@ pub fn create_session(
         write_last_session(root, &target_name)?;
     }
     let current = read_last_session(root);
-    Ok(load_session_summary(&dir, &target_name, current.as_deref(), Vec::new()))
+    Ok(load_session_summary(&dir, &target_name, current.as_deref()))
 }
 
 pub fn update_session_meta(
@@ -987,11 +801,7 @@ pub fn update_session_meta(
     }
     write_meta_file(&dir, &meta)?;
     let current = read_last_session(root);
-    let children: Vec<String> = child_branches_by_event(root, name)
-        .into_values()
-        .flatten()
-        .collect();
-    Ok(load_session_summary(&dir, name, current.as_deref(), children))
+    Ok(load_session_summary(&dir, name, current.as_deref()))
 }
 
 pub fn rename_session(root: &Path, old: &str, new: &str) -> Result<SessionSummary, String> {
@@ -1014,43 +824,12 @@ pub fn rename_session(root: &Path, old: &str, new: &str) -> Result<SessionSummar
     fs::rename(&old_dir, &new_dir)
         .map_err(|e| format!("Failed to rename session `{old}` to `{new}`: {e}"))?;
 
-    // Update this session's own branch.json if it is a branch.
-    if let Some(mut info) = read_branch_info(&new_dir) {
-        info.session = new.to_owned();
-        if let Ok(bytes) = serde_json::to_vec_pretty(&info) {
-            let _ = write_atomic(&new_dir.join("branch.json"), &bytes);
-        }
-    }
-
-    // Update parent_session in direct child branches.
-    let base = sessions_root(root);
-    if let Ok(entries) = fs::read_dir(&base) {
-        for entry in entries.flatten() {
-            let child_dir = entry.path();
-            if !child_dir.is_dir() {
-                continue;
-            }
-            if let Some(mut info) = read_branch_info(&child_dir) {
-                if info.parent_session == old {
-                    info.parent_session = new.to_owned();
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&info) {
-                        let _ = write_atomic(&child_dir.join("branch.json"), &bytes);
-                    }
-                }
-            }
-        }
-    }
-
     if read_last_session(root).as_deref() == Some(old) {
         write_last_session(root, new)?;
     }
 
     let current = read_last_session(root);
-    let children: Vec<String> = child_branches_by_event(root, new)
-        .into_values()
-        .flatten()
-        .collect();
-    Ok(load_session_summary(&new_dir, new, current.as_deref(), children))
+    Ok(load_session_summary(&new_dir, new, current.as_deref()))
 }
 
 pub fn delete_session(root: &Path, name: &str, force: bool) -> Result<DeleteReport, String> {
@@ -1062,7 +841,7 @@ pub fn delete_session(root: &Path, name: &str, force: bool) -> Result<DeleteRepo
         return Err(format!("Session `{name}` is currently locked by an active process."));
     }
     let current = read_last_session(root);
-    let summary = load_session_summary(&dir, name, current.as_deref(), Vec::new());
+    let summary = load_session_summary(&dir, name, current.as_deref());
     if !force {
         if summary.pinned {
             return Err(format!(
@@ -1412,12 +1191,6 @@ pub fn export_session(root: &Path, name: &str, format: ExportFormat) -> Result<S
             if let Some(model) = &s.last_model {
                 md.push_str(&format!("- **Model**: `{model}`\n"));
             }
-            if let Some(branch) = &s.branch {
-                md.push_str(&format!(
-                    "- **Branched from**: `{}` at event `#{}`\n",
-                    branch.parent_session, branch.fork_event
-                ));
-            }
             md.push('\n');
 
             for item in &transcript {
@@ -1470,7 +1243,7 @@ pub fn export_session(root: &Path, name: &str, format: ExportFormat) -> Result<S
 mod tests {
     use super::*;
     use super::super::journal::Journal;
-    use crate::session::{branch_session, Options, Session};
+    use crate::session::{Options, Session};
 
     #[test]
     fn meta_cache_hits_when_event_count_matches_and_invalidates_on_append() {
@@ -1530,29 +1303,23 @@ mod tests {
     }
 
     #[test]
-    fn rename_updates_child_branches_and_last_session() {
+    fn rename_updates_last_session() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
         {
             let mut s = Session::open(dir.path(), "main", Options::default()).unwrap();
-            let ws_rev = crate::session::validation::save_workspace(&s.ctx, &s.journal).unwrap();
             s.journal
-                .append(1, "user", json!({"text": "start", "workspace_revision_at_start": ws_rev}))
+                .append(1, "user", json!({"text": "start"}))
                 .unwrap();
             s.journal
                 .append(1, "model_response", json!({"round": 1, "final_text": "ok"}))
                 .unwrap();
         }
         write_last_session(dir.path(), "main").unwrap();
-        branch_session(dir.path(), "main", "child-exp", 1, None, false).unwrap();
 
         let renamed = rename_session(dir.path(), "main", "primary").unwrap();
         assert_eq!(renamed.name, "primary");
         assert_eq!(read_last_session(dir.path()).as_deref(), Some("primary"));
-        let child_info = read_branch_info(&dir.path().join(".sourceharness/sessions/child-exp")).unwrap();
-        assert_eq!(child_info.parent_session, "primary");
-        let map = child_branches_by_event(dir.path(), "primary");
-        assert_eq!(map.get(&1), Some(&vec!["child-exp".to_owned()]));
     }
 
     #[test]

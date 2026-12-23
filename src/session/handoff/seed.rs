@@ -1,5 +1,5 @@
 use super::super::journal::{Event, Journal};
-use super::super::validation;
+const MAX_RETAINED_FILE_BYTES: u64 = 256 * 1024;
 use super::super::{Checkpoint, Session};
 use super::ledger::{
     evict_oldest_ledger_entry, ledger_entry_line, sort_ledger_entries, Ledger, LedgerEntry, LedgerKind,
@@ -8,7 +8,7 @@ use super::HandoffTrigger;
 use crate::budget::{truncate_head_tail_utf8, truncate_utf8_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -166,23 +166,14 @@ pub(super) fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: u
         .find(|e| e.kind == "user" && e.run == cp.run)
         .ok_or("The active run has no recorded user prompt")?;
     let original_prompt = original_prompt(&session.journal.events, start);
-    let baseline = start.data["workspace_revision_at_start"].as_str()
-        .ok_or("The active run has no recorded workspace baseline")?.to_owned();
     let steering_history: Vec<String> = session.journal.events.iter()
         .filter(|e| e.run == cp.run && e.kind == "steer")
         .filter_map(|e| e.data["text"].as_str().map(str::to_owned))
         .collect();
-    let workspace_revision = validation::save_workspace_best_effort(&session.ctx, &session.journal)?;
-    // With snapshots disabled both hashes are empty; there is no manifest to diff.
+    let workspace_revision = String::new();
     let (touched_files, touched_files_complete, touched_anchor) =
-        if baseline.is_empty() || workspace_revision.is_empty() {
-            (Vec::new(), true, None)
-        } else {
-            touched_files(
-                &mut session.journal, session.ctx.root(), &baseline, &workspace_revision, cp.run, from_event,
-            )?
-        };
-    let check_states = check_states(&session.journal, cp.run, &workspace_revision);
+        touched_files_from_journal(&mut session.journal, session.ctx.root(), cp.run, from_event)?;
+    let check_states: Vec<CheckState> = Vec::new();
     let key_refs = key_refs(&session.journal, cp.run, touched_anchor);
     let mut active_jobs: Vec<ActiveJobSummary> = session.jobs.values().map(|entry| ActiveJobSummary {
         id: entry.id.clone(),
@@ -219,31 +210,45 @@ fn original_prompt(events: &[Event], start: &Event) -> String {
     event.data["text"].as_str().unwrap_or_default().to_owned()
 }
 
-pub(super) fn touched_files(
-    journal: &mut Journal, root: &Path, baseline: &str, current: &str, run: usize, from_event: usize,
+pub(super) fn touched_files_from_journal(
+    journal: &mut Journal, root: &Path, run: usize, from_event: usize,
 ) -> Result<(Vec<TouchedFile>, bool, Option<AnchorRef>), String> {
-    let before: BTreeMap<String, String> = serde_json::from_slice(&journal.get(baseline)?).map_err(|e| e.to_string())?;
-    let after: BTreeMap<String, String> = serde_json::from_slice(&journal.get(current)?).map_err(|e| e.to_string())?;
-    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut seen: BTreeMap<String, &'static str> = BTreeMap::new();
+    for event in journal.events.iter().filter(|e| e.run == run) {
+        if event.kind == "edit_receipt" && event.data["status"] == "ok" {
+            if let Some(path) = event.data["source"]["path"].as_str() {
+                seen.entry(path.to_owned()).or_insert_with(|| {
+                    if event.data["before_revision"].is_null() { "added" } else { "modified" }
+                });
+            }
+        } else if event.kind == "changeset_receipt" && event.data["status"] == "ok" {
+            if let Some(items) = event.data["files"].as_array() {
+                for item in items {
+                    if let Some(path) = item["source"]["path"].as_str() {
+                        seen.entry(path.to_owned()).or_insert_with(|| {
+                            if item["before_revision"].is_null() { "added" } else { "modified" }
+                        });
+                    }
+                }
+            }
+        }
+    }
     let mut files = Vec::new();
-    for name in names {
-        let change = match (before.get(name), after.get(name)) {
-            (None, Some(_)) => "added",
-            (Some(_), None) => "removed",
-            (Some(old), Some(new)) if old != new => "modified",
-            _ => continue,
-        };
-        let mut file = TouchedFile { path: name.clone(), change: change.to_owned(), lines: None, bytes: None, eol: None };
-        if after.contains_key(name) {
-            let full = root.join(name.as_str());
-            if let Ok(meta) = fs::metadata(&full) {
+    for (name, change) in seen {
+        let full = root.join(name.as_str());
+        let mut file = TouchedFile { path: name, change: change.to_owned(), lines: None, bytes: None, eol: None };
+        match fs::metadata(&full) {
+            Ok(meta) => {
                 file.bytes = Some(meta.len());
-                if meta.len() <= validation::MAX_RETAINED_SNAPSHOT_BYTES {
+                if meta.len() <= MAX_RETAINED_FILE_BYTES {
                     if let Ok(bytes) = fs::read(&full) {
                         file.lines = Some(line_count(&bytes));
                         file.eol = Some(eol_of(&bytes).to_owned());
                     }
                 }
+            }
+            Err(_) => {
+                file.change = "removed".to_owned();
             }
         }
         files.push(file);
@@ -255,7 +260,7 @@ pub(super) fn touched_files(
         let bytes = serde_json::to_vec(&files).map_err(|e| e.to_string())?;
         let artifact = journal.artifact(
             run,
-            json!({"kind":"touched_files","from_event":from_event,"workspace_revision":current}),
+            json!({"kind":"touched_files","from_event":from_event}),
             &bytes,
         )?;
         Some(AnchorRef {
@@ -284,41 +289,10 @@ fn eol_of(bytes: &[u8]) -> &'static str {
     if crlf == 0 { "lf" } else if crlf == lf { "crlf" } else { "mixed" }
 }
 
-fn check_states(journal: &Journal, run: usize, current: &str) -> Vec<CheckState> {
-    let mut seen = HashSet::new();
-    let mut states = Vec::new();
-    for event in journal.events.iter().rev().filter(|e| e.run == run && e.kind == "validation_receipt") {
-        let Some(check) = event.data["check"].as_str() else { continue };
-        if !seen.insert(check.to_owned()) {
-            continue;
-        }
-        states.push(CheckState {
-            check: check.to_owned(),
-            passed: event.data["passed"] == true,
-            stale: event.data["workspace_revision"].as_str() != Some(current),
-            result_ref: event.data["result_ref"].as_str().map(str::to_owned),
-            event_seq: event.seq,
-        });
-    }
-    states.reverse();
-    states
-}
-
 fn key_refs(journal: &Journal, run: usize, touched: Option<AnchorRef>) -> Vec<AnchorRef> {
     let mut refs = Vec::new();
-    if let Some(event) = journal.events.iter().rev()
-        .find(|e| e.run == run && e.kind == "validation_receipt" && e.data["passed"] == true)
-    {
-        refs.push(AnchorRef {
-            label: "last_green_check".to_owned(),
-            kind: "validation_receipt".to_owned(),
-            event_seq: event.seq,
-            result_ref: event.data["result_ref"].as_str().map(str::to_owned),
-        });
-    }
     let failure = journal.events.iter().rev().find(|e| {
-        e.run == run && ((e.kind == "exec_receipt" && e.data["status"] != "ok")
-            || (e.kind == "validation_receipt" && e.data["passed"] == false))
+        e.run == run && e.kind == "exec_receipt" && e.data["status"] != "ok"
     });
     if let Some(event) = failure {
         refs.push(AnchorRef {
@@ -363,7 +337,7 @@ fn rendered_working_set_bytes(ws: &WorkingSet) -> usize {
 }
 
 pub(super) fn build_working_set(
-    journal: &Journal, run: usize, kernel: &KernelFacts, semantics: Option<&SemanticNote>,
+    journal: &Journal, root: &Path, run: usize, kernel: &KernelFacts, semantics: Option<&SemanticNote>,
 ) -> WorkingSet {
     let mut ws = WorkingSet::default();
     // 1. Latest failed non-stale validation check preview.
@@ -388,21 +362,13 @@ pub(super) fn build_working_set(
             }
         }
     }
-    // 2. Active workspace file snippets from the current verified workspace_revision manifest.
-    let manifest: BTreeMap<String, String> = journal
-        .get(&kernel.workspace_revision)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    if manifest.is_empty() {
-        return ws;
-    }
+    // 2. Active workspace file snippets from the live workspace files.
     let mut candidates: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut push_candidate = |raw: &str| {
         let norm = raw.trim().replace('\\', "/");
         let norm = norm.strip_prefix("./").unwrap_or(&norm).to_owned();
-        if !norm.is_empty() && manifest.contains_key(&norm) && seen.insert(norm.clone()) {
+        if is_workspace_relative(&norm) && seen.insert(norm.clone()) {
             candidates.push(norm);
         }
     };
@@ -444,8 +410,12 @@ pub(super) fn build_working_set(
         if ws.files.len() >= MAX_WORKING_FILES {
             break;
         }
-        let Some(blob_hash) = manifest.get(&path) else { continue; };
-        let Ok(bytes) = journal.get(blob_hash) else { continue; };
+        let full = root.join(&path);
+        let Ok(meta) = fs::metadata(&full) else { continue; };
+        if !meta.is_file() || meta.len() > MAX_RETAINED_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&full) else { continue; };
         let Ok(text) = std::str::from_utf8(&bytes) else { continue; };
         if text.trim().is_empty() {
             continue;
@@ -464,6 +434,17 @@ pub(super) fn build_working_set(
         ws.files.push(entry);
     }
     ws
+}
+
+fn is_workspace_relative(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let candidate = Path::new(path);
+    !candidate.is_absolute()
+        && candidate
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_) | std::path::Component::CurDir))
 }
 
 /// Render the deterministic handoff seed. Everything here is derived from the packet, never from the clock.

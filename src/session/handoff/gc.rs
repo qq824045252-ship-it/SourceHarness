@@ -9,8 +9,6 @@ const MIN_ROUNDS_BETWEEN_HANDOFFS: usize = 3;
 const ROT_GC_MIN_INPUT_PCT: usize = 35;
 /// Minimum epoch tool output bytes before ratio-based ContextRotGc can trigger.
 const ROT_GC_MIN_TOOL_BYTES: u64 = 1024;
-/// Single-rollback byte delta that can trigger ContextRotGc directly.
-const ROT_GC_ROLLBACK_BYTES: u64 = 4096;
 /// Base hard byte ceiling (1.5 MiB) for non-image `cp.input` items when upstream
 /// token counts are unavailable (`last_input_tokens == 0`) or as a floor for smaller
 /// context windows, without intercepting freshly read inline images (which are
@@ -62,14 +60,14 @@ pub(super) fn rot_pct(cp: &Checkpoint) -> u64 {
     if cp.epoch_tool_output_bytes == 0 {
         return 0;
     }
-    let rot = cp.stale_read_bytes.saturating_add(cp.rolled_back_bytes);
+    let rot = cp.stale_read_bytes;
     rot.saturating_mul(100) / cp.epoch_tool_output_bytes
 }
 
 pub(super) fn invalidate_path(cp: &mut Checkpoint, path: &str) {
     if let Some(reads) = cp.epoch_reads.remove(path) {
         for (seq, bytes) in reads {
-            if !cp.rolled_back_seqs.contains(&seq) && cp.stale_read_seqs.insert(seq) {
+            if cp.stale_read_seqs.insert(seq) {
                 cp.stale_read_bytes = cp.stale_read_bytes.saturating_add(bytes);
             }
         }
@@ -107,10 +105,10 @@ pub(super) fn should_handoff(config: &GatewayConfig, cp: &Checkpoint, journal: &
         && cooldown_met
         && cp.epoch_tool_output_bytes >= ROT_GC_MIN_TOOL_BYTES
     {
-        let rot_bytes = cp.stale_read_bytes.saturating_add(cp.rolled_back_bytes);
+        let rot_bytes = cp.stale_read_bytes;
         let ratio_hit = rot_bytes.saturating_mul(100)
             >= (config.rot_gc_pct as u64).saturating_mul(cp.epoch_tool_output_bytes);
-        if ratio_hit || cp.max_rollback_bytes >= ROT_GC_ROLLBACK_BYTES {
+        if ratio_hit {
             return Some(HandoffTrigger::ContextRotGc);
         }
     }
@@ -155,12 +153,6 @@ fn green_since_last_request(journal: &Journal, run: usize) -> bool {
         }
         if event.kind == "model_request" {
             return false;
-        }
-        if event.kind == "validation_receipt"
-            && event.data["passed"] == true
-            && event.data["workspace_changed_during_check"] == false
-        {
-            return true;
         }
         if event.kind == "exec_receipt"
             && event.data["status"] == "ok"

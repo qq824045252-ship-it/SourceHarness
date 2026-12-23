@@ -71,13 +71,6 @@ def make_handler(script, capture_path=None):
     return Handler
 
 
-def substitute_checks(checks):
-    if not checks:
-        return None
-    text = json.dumps(checks).replace('"@python"', json.dumps(sys.executable))
-    return json.loads(text)
-
-
 def substitute_script(script):
     """Resolve the portable ``@python`` placeholder to this interpreter."""
     text = json.dumps(script).replace('"@python"', json.dumps(sys.executable))
@@ -166,12 +159,6 @@ def run_task(task, exe, out_dir, verify_timeline):
             "--prompt", "Execute the requested tool call exactly as specified.",
             "--events", "jsonl", "--event-log", str(log),
             "--max-turns", str(len(task["script"]) + 3)]
-    checks = substitute_checks(task["checks"])
-    if checks:
-        checks_file = out_dir / "logs" / f"{tid}.checks.json"
-        checks_file.write_text(json.dumps(checks), encoding="utf-8")
-        args += ["--checks", str(checks_file)]
-
     failures = []
     try:
         proc = subprocess.run(args, env=env, capture_output=True, timeout=180)

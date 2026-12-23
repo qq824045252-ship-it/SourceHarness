@@ -22,7 +22,7 @@ use protocol::{AppEvent, BackendClient};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use source_harness::config::load_gateway_config_with_profile;
-use source_harness::session::{resolve_session_target, Commands};
+use source_harness::session::resolve_session_target;
 use source_harness::transport::GatewayConfig;
 use state::{ActivityMode, AppState, FocusPane};
 use std::io::{self, Write};
@@ -41,7 +41,6 @@ fn main() {
 struct CliOpts {
     root: PathBuf,
     session: String,
-    checks: Option<PathBuf>,
     cfg: GatewayConfig,
 }
 
@@ -49,7 +48,7 @@ fn parse_cli() -> Result<CliOpts, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "Usage:\n  source_harness-tui [--root <dir>] [--session <name> | --new [<prefix>]] [--checks <file>] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]"
+            "Usage:\n  source_harness-tui [--root <dir>] [--session <name> | --new [<prefix>]] [--profile <name>] [--model <m>] [--effort <e>] [--max-turns <n>] [--context-window <n>] [--max-handoffs <n>] [--rot-gc-pct <n>]"
         );
         std::process::exit(0);
     }
@@ -65,7 +64,6 @@ fn parse_cli() -> Result<CliOpts, String> {
     }
     let mut explicit_session: Option<String> = None;
     let mut create_new: Option<Option<String>> = None;
-    let mut checks: Option<PathBuf> = None;
     let mut cfg = load_gateway_config_with_profile(&root, profile.as_deref())?;
     let mut i = 0;
     while i < args.len() {
@@ -85,11 +83,6 @@ fn parse_cli() -> Result<CliOpts, String> {
                 let step = if next.is_some() { 2 } else { 1 };
                 create_new = Some(next);
                 i += step;
-            }
-            "--checks" => {
-                let val = args.get(i + 1).ok_or("Missing value for --checks")?;
-                checks = Some(PathBuf::from(val));
-                i += 2;
             }
             "--profile" => {
                 i += 2;
@@ -156,7 +149,6 @@ fn parse_cli() -> Result<CliOpts, String> {
     Ok(CliOpts {
         root,
         session,
-        checks,
         cfg,
     })
 }
@@ -267,15 +259,11 @@ fn restore_terminal() {
 
 fn run() -> Result<(), String> {
     let opts = parse_cli()?;
-    let commands = match &opts.checks {
-        Some(path) => Commands::from_compact_file(path, &opts.root)?,
-        None => Commands::default(),
-    };
     let (tx, rx) = mpsc::channel::<AppEvent>();
     // Index the workspace off the UI thread: `git ls-files` is quick but not free, and the
     // fallback walk over a large tree would otherwise stall the first frame.
     spawn_workspace_index(opts.root.clone(), tx.clone());
-    let mut backend = BackendClient::start(opts.root, opts.session, commands, opts.cfg, tx.clone())?;
+    let mut backend = BackendClient::start(opts.root, opts.session, opts.cfg, tx.clone())?;
 
     // Install panic hook so terminal raw mode is always restored on crash.
     let prev_hook = std::panic::take_hook();
