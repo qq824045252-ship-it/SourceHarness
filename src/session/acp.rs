@@ -1386,12 +1386,20 @@ impl AcpObserver {
     }
 
     fn needs_approval(&self, name: &str, args: &str) -> bool {
-        if self.mode() == PermissionMode::FullAccess || !tool_requires_approval(name, args) {
+        let mode = self.mode();
+        if mode == PermissionMode::FullAccess || !tool_requires_approval(name, args) {
+            return false;
+        }
+        // Orca's "auto" mode maps to `smart_approve`: file edits are applied
+        // without asking, only commands/MCP calls still need confirmation.
+        if mode == PermissionMode::SmartApprove && matches!(name, "edit" | "write") {
             return false;
         }
         self.permissions
             .lock()
-            .map(|policy| !policy.allow_tools.contains(name))
+            .map(|policy| {
+                !policy.allow_tools.contains(name) && !policy.deny_tools.contains(name)
+            })
             .unwrap_or(true)
     }
 
@@ -1623,11 +1631,14 @@ impl RunObserver for AcpObserver {
     }
 
     fn requires_tool_approval(&self, name: &str, args: &str) -> bool {
-        self.mode() != PermissionMode::FullAccess && tool_requires_approval(name, args)
+        self.needs_approval(name, args)
     }
 
     fn approve_tool(&mut self, call_id: &str, name: &str, args: &str) -> Result<(), String> {
         if self.mode() == PermissionMode::FullAccess || !tool_requires_approval(name, args) {
+            return Ok(());
+        }
+        if self.mode() == PermissionMode::SmartApprove && matches!(name, "edit" | "write") {
             return Ok(());
         }
         let remembered = self.permissions.lock().ok().and_then(|policy| {
@@ -2414,6 +2425,23 @@ mod tests {
         assert!(tool_requires_approval("edit", r#"{"path":"a.txt"}"#));
         assert!(!tool_requires_approval("job", r#"{"action":"list"}"#));
         assert!(tool_requires_approval("job", r#"{"action":"kill","id":"b1"}"#));
+    }
+
+    #[test]
+    fn smart_approve_skips_edits_and_remembers_allow_always() {
+        let log = SharedLog::default();
+        let observer = test_observer(&log, PermissionMode::SmartApprove);
+        assert!(!observer.requires_tool_approval("edit", r#"{"path":"a.txt"}"#));
+        assert!(!observer.requires_tool_approval("write", r#"{"path":"a.txt"}"#));
+        assert!(observer.requires_tool_approval("exec", r#"{"command":"ls"}"#));
+        observer
+            .permissions
+            .lock()
+            .unwrap()
+            .allow_tools
+            .insert("exec".to_owned());
+        assert!(!observer.requires_tool_approval("exec", r#"{"command":"ls"}"#));
+        assert!(!observer.requires_tool_approval("exec", r#"{"command":"ls"}"#));
     }
 
     #[test]
