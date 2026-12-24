@@ -20,6 +20,15 @@
   - Replaced the blank `revision: ` line in handoff seeds with `git: <branch>`
     when inside a git repository, and omitted `# Check Status` when no
     verification commands have run.
+  - Hardened semantic handoff summaries: sharpened `HANDOFF_NOTE_PROMPT` to
+    require concrete file paths, symbols, error causes, and up to 4 plain
+    `next_reads` paths; made `parse_semantic_note` permissive to `null`,
+    string/array scalars, and `next_steps` aliases so minor formatting drift no
+    longer degrades the whole note; stripped `:start-end` suffixes from
+    `next_reads` before preloading `# Working Set`.
+  - Preserved multi-turn `Start::Prompt` user messages and `steer` events
+    chronologically in `# User Corrections` (with per-entry byte caps) and
+    fixed overflow truncation to keep the newest turns instead of the oldest.
 
 ## v4.0.0 — 2026-12-23
 

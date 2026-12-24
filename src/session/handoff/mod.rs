@@ -21,7 +21,11 @@ use std::path::Path;
 /// The out-of-band turn asks for one compact JSON note and no tool calls.
 const HANDOFF_NOTE_PROMPT: &str = "Checkpoint for the next context window. Do not call tools. Reply with a single JSON object and nothing else: \
 {\"completed\":[\"...\"],\"in_progress\":\"...\",\"remaining\":[\"...\"],\"decisions\":[\"...\"],\"dead_ends\":[\"...\"],\"supersedes\":[\"D1\"],\"next_reads\":[\"...\"]}. \
-Keep every string short and factual. List only NEW decisions/dead_ends from this epoch; use supersedes to retire obsolete D*/X* IDs.";
+Be concrete and name exact file paths, symbols, error messages, and reasons (avoid vague summaries). \
+- decisions: NEW user-stated constraints, interface contracts, and design choices from this epoch (use supersedes to retire obsolete D*/X* IDs). \
+- dead_ends: NEW failed approaches and why they failed so the next window will not retry them. \
+- in_progress: exact file/function/blocker currently being worked on and the immediate next step. \
+- next_reads: up to 4 workspace-relative file paths (plain paths, no line ranges) that will be auto-preloaded into the next window's Working Set.";
 /// Bounds applied to model-written note fields so a runaway answer cannot flood the seed.
 const MAX_NOTE_ITEMS: usize = 30;
 const MAX_NOTE_TEXT: usize = 1200;
@@ -236,22 +240,30 @@ pub(super) fn account_event(cp: &mut Checkpoint, journal: &Journal, event: &Even
     }
 }
 
-#[derive(Deserialize, Default)]
-struct RawNote {
-    #[serde(default)]
-    completed: Vec<String>,
-    #[serde(default)]
-    in_progress: String,
-    #[serde(default)]
-    remaining: Vec<String>,
-    #[serde(default)]
-    decisions: Vec<String>,
-    #[serde(default)]
-    dead_ends: Vec<String>,
-    #[serde(default)]
-    supersedes: Vec<String>,
-    #[serde(default)]
-    next_reads: Vec<String>,
+fn value_to_items(value: Option<&serde_json::Value>) -> Vec<String> {
+    match value {
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn value_to_text(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("; "),
+        _ => String::new(),
+    }
 }
 
 fn parse_semantic_note(text: &str) -> Option<SemanticNote> {
@@ -266,15 +278,19 @@ fn parse_semantic_note(text: &str) -> Option<SemanticNote> {
     if end < start {
         return None;
     }
-    let raw: RawNote = serde_json::from_str(&body[start..=end]).ok()?;
+    let obj = serde_json::from_str::<serde_json::Value>(&body[start..=end])
+        .ok()?
+        .as_object()?
+        .clone();
+    let remaining = obj.get("remaining").or_else(|| obj.get("next_steps"));
     Some(SemanticNote {
-        completed: clean_items(raw.completed),
-        in_progress: clean_text(&raw.in_progress),
-        next_steps: clean_items(raw.remaining),
-        decisions: clean_items(raw.decisions),
-        dead_ends: clean_items(raw.dead_ends),
-        supersedes: clean_items(raw.supersedes),
-        next_reads: clean_items(raw.next_reads),
+        completed: clean_items(value_to_items(obj.get("completed"))),
+        in_progress: clean_text(&value_to_text(obj.get("in_progress"))),
+        next_steps: clean_items(value_to_items(remaining)),
+        decisions: clean_items(value_to_items(obj.get("decisions"))),
+        dead_ends: clean_items(value_to_items(obj.get("dead_ends"))),
+        supersedes: clean_items(value_to_items(obj.get("supersedes"))),
+        next_reads: clean_items(value_to_items(obj.get("next_reads"))),
     })
 }
 
@@ -1520,5 +1536,86 @@ mod tests {
         let packet = stored_packet(&session);
         let ws_files = packet["working_set"]["files"].as_array().unwrap();
         assert!(!ws_files.iter().any(|f| f["path"] == "b.rs"), "git-only file must not enter WorkingSet: {packet}");
+    }
+
+    #[test]
+    fn parse_semantic_note_tolerates_nulls_string_scalars_and_next_steps_alias() {
+        let raw = r#"```json
+        {
+            "completed": "migrated auth handler",
+            "in_progress": null,
+            "next_steps": ["add regression test"],
+            "decisions": ["keep 408 timeout status"],
+            "dead_ends": "skip full-tree scan",
+            "next_reads": ["src/auth.rs:10-40"]
+        }
+        ```"#;
+        let note = parse_semantic_note(raw).expect("permissive JSON object must parse without degrading");
+        assert_eq!(note.completed, vec!["migrated auth handler"]);
+        assert_eq!(note.in_progress, "");
+        assert_eq!(note.next_steps, vec!["add regression test"]);
+        assert_eq!(note.decisions, vec!["keep 408 timeout status"]);
+        assert_eq!(note.dead_ends, vec!["skip full-tree scan"]);
+        assert_eq!(note.next_reads, vec!["src/auth.rs:10-40"]);
+
+        let arr_progress = parse_semantic_note(r#"{"in_progress":["step A","step B"]}"#).unwrap();
+        assert_eq!(arr_progress.in_progress, "step A; step B");
+    }
+
+    #[test]
+    fn handoff_preserves_multiturn_user_prompts_and_strips_next_read_line_ranges() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("auth.rs"), "pub fn timeout_code() -> u16 { 408 }\n").unwrap();
+        let mut session = open(root.path());
+        session.journal.append(1, "user", json!({"text": "Refactor login module", "profile": {}})).unwrap();
+        session.journal.append(2, "user", json!({"text": "Change timeout status to 408 and keep old API", "profile": {}})).unwrap();
+        session.journal.append(3, "user", json!({"text": "Add unit tests for auth.rs", "profile": {}})).unwrap();
+        session.journal.append(3, "steer", json!({"text": "Do not add new dependencies"})).unwrap();
+
+        let cp = session.checkpoint().unwrap();
+        let note = SemanticNote {
+            next_reads: vec!["auth.rs:1-20".to_owned()],
+            ..SemanticNote::default()
+        };
+        record(&mut session, &cp, HandoffTrigger::Manual, Some(note), false, None, None).unwrap();
+        let seed = seed_text(&session);
+        assert!(seed.contains("# Original Task\nRefactor login module"), "{seed}");
+        assert!(seed.contains("- Change timeout status to 408 and keep old API"), "{seed}");
+        assert!(seed.contains("- Add unit tests for auth.rs"), "{seed}");
+        assert!(seed.contains("- Do not add new dependencies"), "{seed}");
+        assert!(seed.contains("## auth.rs (1 lines, full)"), "line-range suffix must be stripped for WorkingSet preload: {seed}");
+    }
+
+    #[test]
+    fn seed_overflow_keeps_newest_steering_entries() {
+        let mut steering = Vec::new();
+        for i in 1..=20 {
+            steering.push(format!("TURN_{i:02}_MARKER {}", "x".repeat(4000)));
+        }
+        let packet = HandoffPacket {
+            epoch: 1,
+            run: 20,
+            from_event: 50,
+            trigger: HandoffTrigger::HardBudget,
+            pre_handoff_input_tokens: Some(100_000),
+            kernel: KernelFacts {
+                original_prompt: "Root task".to_owned(),
+                steering_history: steering,
+                workspace_revision: String::new(),
+                touched_files: vec![],
+                touched_files_complete: true,
+                git_status: None,
+                check_states: vec![],
+                key_refs: vec![],
+                active_jobs: vec![],
+            },
+            ledger: Ledger::default(),
+            working_set: WorkingSet::default(),
+            semantics: None,
+        };
+        let seed = render_seed(&packet);
+        assert!(seed.len() <= super::seed::MAX_SEED_BYTES);
+        assert!(seed.contains("TURN_20_MARKER"), "newest user turn must survive overflow truncation: {seed}");
+        assert!(!seed.contains("TURN_01_MARKER"), "oldest steering entry should be dropped first: {seed}");
     }
 }

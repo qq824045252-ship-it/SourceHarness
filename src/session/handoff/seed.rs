@@ -24,6 +24,10 @@ const MAX_TOUCHED_FILES: usize = 150;
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cap on uncommitted git entries outside `edit`/`write` rendered in the seed.
 const MAX_GIT_STATUS_ENTRIES: usize = 30;
+/// Per-entry cap for earlier follow-up user/steer turns so a single pasted log cannot evict WorkingSet.
+const MAX_FOLLOWUP_USER_BYTES: usize = 2 * 1024;
+/// Larger per-entry cap for the latest follow-up user/steer turn.
+const MAX_CURRENT_USER_BYTES: usize = 4 * 1024;
 
 /// Maximum rendered UTF-8 bytes for L1 working set preloads (excluding section header).
 const MAX_WORKING_SET_BYTES: usize = 16 * 1024;
@@ -190,14 +194,8 @@ pub(super) fn model_output_bytes(journal: &Journal, event: &Event) -> u64 {
 }
 
 pub(super) fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: usize) -> Result<KernelFacts, String> {
-    let start = session.journal.events.iter().rev()
-        .find(|e| e.kind == "user" && e.run == cp.run)
-        .ok_or("The active run has no recorded user prompt")?;
-    let original_prompt = original_prompt(&session.journal.events, start);
-    let steering_history: Vec<String> = session.journal.events.iter()
-        .filter(|e| e.run == cp.run && e.kind == "steer")
-        .filter_map(|e| e.data["text"].as_str().map(str::to_owned))
-        .collect();
+    let (original_prompt, steering_history) =
+        extract_prompts_and_steering(&session.journal.events, cp.run)?;
     let workspace_revision = String::new();
     let (touched_files, touched_files_complete, touched_anchor) =
         touched_files_from_journal(&mut session.journal, session.ctx.root(), cp.run, from_event)?;
@@ -223,21 +221,61 @@ pub(super) fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: u
     })
 }
 
-/// Follow `continuation.run` back to the root prompt so repeated `--continue` runs keep the task.
-fn original_prompt(events: &[Event], start: &Event) -> String {
-    let mut event = start;
-    let mut hops = 0;
-    while let Some(previous_run) = event.data["continuation"]["run"].as_u64() {
-        hops += 1;
-        if hops > events.len() {
-            break;
+/// Collect the root user prompt and every subsequent user/steer instruction across the session
+/// chronologically (covering both `--continue` links and multi-turn `Start::Prompt` chats).
+fn extract_prompts_and_steering(events: &[Event], active_run: usize) -> Result<(String, Vec<String>), String> {
+    let active_user = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "user" && e.run == active_run)
+        .ok_or("The active run has no recorded user prompt")?;
+
+    let mut original: Option<String> = None;
+    let mut followups: Vec<String> = Vec::new();
+    for event in events {
+        match event.kind.as_str() {
+            "user" => {
+                if event.data["continuation"].is_object() {
+                    if let Some(corr) = event.data["continuation"]["correction"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        followups.push(corr.to_owned());
+                    }
+                } else if let Some(text) = event.data["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if original.is_none() {
+                        original = Some(text.to_owned());
+                    } else {
+                        followups.push(text.to_owned());
+                    }
+                }
+            }
+            "steer" => {
+                if let Some(text) = event.data["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    followups.push(text.to_owned());
+                }
+            }
+            _ => {}
         }
-        let Some(found) = events.iter().rev().find(|e| e.kind == "user" && e.run as u64 == previous_run) else {
-            break;
-        };
-        event = found;
     }
-    event.data["text"].as_str().unwrap_or_default().to_owned()
+    let root_prompt = original.unwrap_or_else(|| {
+        active_user.data["text"].as_str().unwrap_or_default().trim().to_owned()
+    });
+    let total = followups.len();
+    let capped = followups
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            let limit = if idx + 1 == total { MAX_CURRENT_USER_BYTES } else { MAX_FOLLOWUP_USER_BYTES };
+            if text.len() > limit {
+                truncate_head_tail_utf8(&text, limit, limit / 2).0
+            } else {
+                text
+            }
+        })
+        .collect();
+    Ok((root_prompt, capped))
 }
 
 pub(super) fn touched_files_from_journal(
@@ -557,7 +595,8 @@ pub(super) fn build_working_set(
     let mut seen: HashSet<String> = HashSet::new();
     let mut push_candidate = |raw: &str| {
         let norm = raw.trim().replace('\\', "/");
-        let norm = norm.strip_prefix("./").unwrap_or(&norm).to_owned();
+        let norm = strip_line_range_suffix(&norm);
+        let norm = norm.strip_prefix("./").unwrap_or(norm).to_owned();
         if is_workspace_relative(&norm) && seen.insert(norm.clone()) {
             candidates.push(norm);
         }
@@ -626,6 +665,26 @@ pub(super) fn build_working_set(
     ws
 }
 
+/// Strip a trailing `:start` or `:start-end` line-range suffix (e.g. `src/foo.rs:10-50`).
+fn strip_line_range_suffix(path: &str) -> &str {
+    let Some((base, suffix)) = path.rsplit_once(':') else {
+        return path;
+    };
+    if base.is_empty() || suffix.is_empty() {
+        return path;
+    }
+    let valid_range = match suffix.split_once('-') {
+        Some((start, end)) => {
+            !start.is_empty()
+                && !end.is_empty()
+                && start.bytes().all(|b| b.is_ascii_digit())
+                && end.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => suffix.bytes().all(|b| b.is_ascii_digit()),
+    };
+    if valid_range { base } else { path }
+}
+
 fn is_workspace_relative(path: &str) -> bool {
     if path.is_empty() {
         return false;
@@ -685,7 +744,9 @@ pub(super) fn render_seed(packet: &HandoffPacket) -> String {
             continue;
         }
         if steering.len() > 1 {
-            steering.truncate(steering.len() / 2);
+            let keep = steering.len() / 2;
+            let drop_count = steering.len() - keep;
+            steering.drain(..drop_count);
             continue;
         }
         if prompt.len() > 1024 {
