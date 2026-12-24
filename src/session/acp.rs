@@ -405,6 +405,13 @@ impl Agent {
                     )));
                 }
             }
+            "effort" => {
+                if !apply_effort_choice(&mut entry.config, value) {
+                    return Err(RpcError::invalid_params(format!(
+                        "Unsupported reasoning effort `{value}`"
+                    )));
+                }
+            }
             "mode" => {
                 let Some(mode) = canonical_permission_mode(value) else {
                     return Err(RpcError::invalid_params(format!(
@@ -574,6 +581,46 @@ fn initialize_response() -> Value {
     })
 }
 
+fn effort_option_values(config: &GatewayConfig) -> Vec<(String, String)> {
+    let mut values = vec!["none", "low", "medium", "high", "max"];
+    let current = config.reasoning_effort.as_deref().unwrap_or("none");
+    if !values.contains(&current) {
+        values.push(current);
+    }
+    values
+        .into_iter()
+        .map(|value| {
+            let label = match value {
+                "none" => "None".to_owned(),
+                other => {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                        None => other.to_owned(),
+                    }
+                }
+            };
+            (value.to_owned(), label)
+        })
+        .collect()
+}
+
+fn apply_effort_choice(config: &mut GatewayConfig, value: &str) -> bool {
+    if !effort_option_values(config).iter().any(|(candidate, _)| candidate == value) {
+        return false;
+    }
+    let trimmed = value.trim();
+    config.reasoning_effort = if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    };
+    true
+}
+
 fn canonical_permission_mode(value: &str) -> Option<&'static str> {
     match value {
         "approve" | "ask" | "ask-once" => Some("approve"),
@@ -592,6 +639,11 @@ fn build_config_options(root: &Path, config: &GatewayConfig, mode: &str) -> Valu
         .into_iter()
         .map(|(value, name)| json!({ "value": value, "name": name }))
         .collect();
+    let current_effort = config.reasoning_effort.as_deref().unwrap_or("none");
+    let effort_options: Vec<Value> = effort_option_values(config)
+        .into_iter()
+        .map(|(value, name)| json!({ "value": value, "name": name }))
+        .collect();
     json!(vec![
         json!({
             "id": "model",
@@ -601,6 +653,15 @@ fn build_config_options(root: &Path, config: &GatewayConfig, mode: &str) -> Valu
             "type": "select",
             "currentValue": config.model,
             "options": options,
+        }),
+        json!({
+            "id": "effort",
+            "name": "Reasoning effort",
+            "description": "Reasoning effort used for model requests",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": current_effort,
+            "options": effort_options,
         }),
         json!({
             "id": "mode",
@@ -635,6 +696,9 @@ fn apply_initial_config(
         match (config_id, value) {
             (Some("model"), Some(value)) => {
                 let _ = apply_model_choice(root, config, value);
+            }
+            (Some("effort"), Some(value)) => {
+                let _ = apply_effort_choice(config, value);
             }
             (Some("mode"), Some(value)) => {
                 if let Some(parsed) = canonical_permission_mode(value) {
@@ -1286,6 +1350,9 @@ mod tests {
         assert!(options.iter().any(|o| o["id"] == "model" && o["category"] == "model"));
         assert!(options
             .iter()
+            .any(|o| o["id"] == "effort" && o["category"] == "thought_level"));
+        assert!(options
+            .iter()
             .any(|o| o["id"] == "mode" && o["category"] == "mode" && o["currentValue"] == "auto"));
 
         let set_request = json!({
@@ -1293,11 +1360,20 @@ mod tests {
             "params": { "sessionId": session_id, "configId": "mode", "value": "approve" }
         });
         assert!(agent.handle_line(&set_request.to_string()));
+        let set_effort = json!({
+            "jsonrpc": "2.0", "id": 23, "method": "session/set_config_option",
+            "params": { "sessionId": session_id, "configId": "effort", "value": "low" }
+        });
+        assert!(agent.handle_line(&set_effort.to_string()));
         let frames = emitted(&log);
         let options = frames[1]["result"]["configOptions"].as_array().unwrap();
         assert!(options
             .iter()
             .any(|o| o["id"] == "mode" && o["currentValue"] == "approve"));
+        let options = frames[2]["result"]["configOptions"].as_array().unwrap();
+        assert!(options
+            .iter()
+            .any(|o| o["id"] == "effort" && o["currentValue"] == "low"));
     }
 
     #[test]
