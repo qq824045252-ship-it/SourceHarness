@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 const PROTOCOL_VERSION: u64 = 1;
+const DEFAULT_PERMISSION_MODE: &str = "auto";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -184,6 +185,7 @@ enum Reply {
 struct AcpSession {
     root: PathBuf,
     config: GatewayConfig,
+    mode: String,
     cancel: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
     session: Option<Session>,
@@ -298,7 +300,8 @@ impl Agent {
         let mut config = load_gateway_config_with_profile(root, self.options.profile.as_deref())
             .map_err(RpcError::internal)?;
         self.options.overrides.apply(&mut config);
-        apply_initial_model(root, &mut config, params.get("configOptions"))?;
+        let mut mode = DEFAULT_PERMISSION_MODE.to_owned();
+        apply_initial_config(root, &mut config, &mut mode, params.get("configOptions"))?;
 
         let created = manage::create_session(root, None, Some("acp"), Some("ACP session"), false)
             .map_err(RpcError::internal)?;
@@ -319,12 +322,13 @@ impl Agent {
             session_id = format!("{}-{}", created.name, self.next_fallback_id);
         }
         let cancel = session.cancel_handle();
-        let config_options = model_config_options(root, &config);
+        let config_options = build_config_options(root, &config, &mode);
         self.sessions.insert(
             session_id.clone(),
             AcpSession {
                 root: root.to_path_buf(),
                 config,
+                mode,
                 cancel,
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 session: Some(session),
@@ -339,7 +343,7 @@ impl Agent {
         let session_id = required_session_id(params)?;
         if let Some(entry) = self.sessions.get(&session_id) {
             return Ok(json!({
-                "configOptions": model_config_options(&entry.root, &entry.config)
+                "configOptions": build_config_options(&entry.root, &entry.config, &entry.mode)
             }));
         }
         let root = absolute_cwd(params, "session/resume")?;
@@ -351,19 +355,21 @@ impl Agent {
         let mut config = load_gateway_config_with_profile(root, self.options.profile.as_deref())
             .map_err(RpcError::internal)?;
         self.options.overrides.apply(&mut config);
-        apply_initial_model(root, &mut config, params.get("configOptions"))?;
+        let mut mode = DEFAULT_PERMISSION_MODE.to_owned();
+        apply_initial_config(root, &mut config, &mut mode, params.get("configOptions"))?;
         let session = Session::open_with_mcp(root, &session_id, Options::default(), mcp)
             .map_err(RpcError::internal)?;
         for warning in session.startup_warnings() {
             eprintln!("[warn] {warning}");
         }
         let cancel = session.cancel_handle();
-        let config_options = model_config_options(root, &config);
+        let config_options = build_config_options(root, &config, &mode);
         self.sessions.insert(
             session_id,
             AcpSession {
                 root: root.to_path_buf(),
                 config,
+                mode,
                 cancel,
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 session: Some(session),
@@ -391,17 +397,29 @@ impl Agent {
         if entry.closing {
             return Err(RpcError::not_found("Session is closing"));
         }
-        if config_id != "model" {
-            return Err(RpcError::invalid_params(format!(
-                "Unknown `configId` `{config_id}`"
-            )));
+        match config_id {
+            "model" => {
+                if !apply_model_choice(&entry.root, &mut entry.config, value) {
+                    return Err(RpcError::invalid_params(format!(
+                        "Unsupported model `{value}`"
+                    )));
+                }
+            }
+            "mode" => {
+                let Some(mode) = canonical_permission_mode(value) else {
+                    return Err(RpcError::invalid_params(format!(
+                        "Unsupported permission mode `{value}`"
+                    )));
+                };
+                entry.mode = mode.to_owned();
+            }
+            _ => {
+                return Err(RpcError::invalid_params(format!(
+                    "Unknown `configId` `{config_id}`"
+                )));
+            }
         }
-        if !apply_model_choice(&entry.root, &mut entry.config, value) {
-            return Err(RpcError::invalid_params(format!(
-                "Unsupported model `{value}`"
-            )));
-        }
-        let config_options = model_config_options(&entry.root, &entry.config);
+        let config_options = build_config_options(&entry.root, &entry.config, &entry.mode);
         Ok(json!({ "configOptions": config_options }))
     }
 
@@ -556,7 +574,16 @@ fn initialize_response() -> Value {
     })
 }
 
-fn model_config_options(root: &Path, config: &GatewayConfig) -> Value {
+fn canonical_permission_mode(value: &str) -> Option<&'static str> {
+    match value {
+        "approve" | "ask" | "ask-once" => Some("approve"),
+        "smart_approve" | "smart" | "accept-edits" => Some("smart_approve"),
+        "auto" | "full-access" | "full_access" | "full-access-auto" => Some("auto"),
+        _ => None,
+    }
+}
+
+fn build_config_options(root: &Path, config: &GatewayConfig, mode: &str) -> Value {
     let mut choices = model_choices(root);
     if !choices.iter().any(|(value, _)| value == &config.model) {
         choices.insert(0, (config.model.clone(), config.model.clone()));
@@ -565,20 +592,36 @@ fn model_config_options(root: &Path, config: &GatewayConfig) -> Value {
         .into_iter()
         .map(|(value, name)| json!({ "value": value, "name": name }))
         .collect();
-    json!(vec![json!({
-        "id": "model",
-        "name": "Model",
-        "description": "Model used for this session",
-        "category": "model",
-        "type": "select",
-        "currentValue": config.model,
-        "options": options,
-    })])
+    json!(vec![
+        json!({
+            "id": "model",
+            "name": "Model",
+            "description": "Model used for this session",
+            "category": "model",
+            "type": "select",
+            "currentValue": config.model,
+            "options": options,
+        }),
+        json!({
+            "id": "mode",
+            "name": "Permission mode",
+            "description": "Controls whether tools request approval before running",
+            "category": "mode",
+            "type": "select",
+            "currentValue": mode,
+            "options": [
+                { "value": "approve", "name": "Ask", "description": "Ask before running commands or changing files" },
+                { "value": "smart_approve", "name": "Auto", "description": "Ask before changing files or running commands" },
+                { "value": "auto", "name": "Full access", "description": "Run tools without asking for approval" }
+            ],
+        }),
+    ])
 }
 
-fn apply_initial_model(
+fn apply_initial_config(
     root: &Path,
     config: &mut GatewayConfig,
+    mode: &mut String,
     entries: Option<&Value>,
 ) -> Result<(), RpcError> {
     let Some(entries) = entries else { return Ok(()) };
@@ -587,11 +630,18 @@ fn apply_initial_model(
     };
     for item in items {
         let Some(object) = item.as_object() else { continue };
-        if object.get("configId").and_then(Value::as_str) != Some("model") {
-            continue;
-        }
-        if let Some(value) = object.get("value").and_then(Value::as_str) {
-            let _ = apply_model_choice(root, config, value);
+        let config_id = object.get("configId").and_then(Value::as_str);
+        let value = object.get("value").and_then(Value::as_str);
+        match (config_id, value) {
+            (Some("model"), Some(value)) => {
+                let _ = apply_model_choice(root, config, value);
+            }
+            (Some("mode"), Some(value)) => {
+                if let Some(parsed) = canonical_permission_mode(value) {
+                    *mode = parsed.to_owned();
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1218,6 +1268,36 @@ mod tests {
         let frames = emitted(&log);
         assert_eq!(frames[0]["error"]["code"], INVALID_PARAMS);
         assert_eq!(frames[1]["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn config_options_include_model_and_mode_and_accept_mode_writes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (mut agent, log, _rx) = test_agent();
+        let cwd = workspace.path().to_str().unwrap();
+        let request = json!({
+            "jsonrpc": "2.0", "id": 21, "method": "session/new",
+            "params": { "cwd": cwd, "mcpServers": [] }
+        });
+        assert!(agent.handle_line(&request.to_string()));
+        let frames = emitted(&log);
+        let session_id = frames[0]["result"]["sessionId"].as_str().unwrap().to_owned();
+        let options = frames[0]["result"]["configOptions"].as_array().unwrap();
+        assert!(options.iter().any(|o| o["id"] == "model" && o["category"] == "model"));
+        assert!(options
+            .iter()
+            .any(|o| o["id"] == "mode" && o["category"] == "mode" && o["currentValue"] == "auto"));
+
+        let set_request = json!({
+            "jsonrpc": "2.0", "id": 22, "method": "session/set_config_option",
+            "params": { "sessionId": session_id, "configId": "mode", "value": "approve" }
+        });
+        assert!(agent.handle_line(&set_request.to_string()));
+        let frames = emitted(&log);
+        let options = frames[1]["result"]["configOptions"].as_array().unwrap();
+        assert!(options
+            .iter()
+            .any(|o| o["id"] == "mode" && o["currentValue"] == "approve"));
     }
 
     #[test]
