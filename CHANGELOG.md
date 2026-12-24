@@ -1,5 +1,26 @@
 # Changelog
 
+## v4.0.1 — 2026-12-23
+
+### Fixed
+
+- **Handoff continuity after v4.0.0 snapshot & `validate` removal**:
+  - Automatically runs `git -C <root> status --porcelain=v1 -z --branch --untracked-files=normal`
+    with `GIT_OPTIONAL_LOCKS=0` and a 5-second safety timeout only at handoff time
+    (zero startup or per-turn cost; silently skipped outside git repositories).
+    Uncommitted paths outside `edit`/`write` are rendered in a dedicated
+    `# Uncommitted Git Changes (outside edit/write)` section without polluting the
+    4-file `# Working Set` preload budget; rename/copy double-NUL records and
+    subdirectory prefixes are handled cleanly.
+  - Restored `# Check Status` and `# Working Set` failed-check preloading from
+    verification `exec_receipt` events (`cargo`, `pytest`, `node`, `go test`,
+    `unittest`, `ctest`, `make test`). Intermediate read-only commands such as
+    `rg` or `git diff` no longer clear an unresolved verification failure, and
+    `preview` is preferred over the generic `Command failed.` reason.
+  - Replaced the blank `revision: ` line in handoff seeds with `git: <branch>`
+    when inside a git repository, and omitted `# Check Status` when no
+    verification commands have run.
+
 ## v4.0.0 — 2026-12-23
 
 ### Removed (Breaking)

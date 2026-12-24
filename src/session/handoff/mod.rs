@@ -809,6 +809,7 @@ mod tests {
                     })
                     .collect(),
                 touched_files_complete: true,
+                git_status: None,
                 check_states: vec![],
                 key_refs: vec![],
                 active_jobs: vec![],
@@ -904,6 +905,7 @@ mod tests {
                 check: "unit".to_owned(),
                 exit_code: Some(1),
                 result_ref: Some("r1".to_owned()),
+                stale: false,
                 preview: "DROP_WORKING_FAIL ".repeat(50),
             }),
             files: vec![WorkingFileSnippet {
@@ -933,6 +935,7 @@ mod tests {
                     })
                     .collect(),
                 touched_files_complete: true,
+                git_status: None,
                 check_states: vec![],
                 key_refs: vec![],
                 active_jobs: vec![],
@@ -1167,6 +1170,7 @@ mod tests {
                 workspace_revision: String::new(),
                 touched_files: files,
                 touched_files_complete: true,
+                git_status: None,
                 check_states: vec![],
                 key_refs: vec![],
                 active_jobs: vec![ActiveJobSummary {
@@ -1435,5 +1439,86 @@ mod tests {
         assert!(seed.contains("Audited lexer"), "{seed}");
         assert!(seed.contains("Update diagnostics"), "{seed}");
         assert!(!seed.contains("Manual checkpoint from TUI"), "generic TUI note must not pollute structured summary: {seed}");
+    }
+
+    #[test]
+    fn git_porcelain_z_parser_handles_renames_prefixes_and_dedup() {
+        let raw = b"## main...origin/main [ahead 1]\0 M sub/a.rs\0R  sub/new.rs\0sub/old.rs\0?? sub/untracked.txt\0 M other/outside.rs\0";
+        let touched: std::collections::HashSet<&str> = ["a.rs"].into_iter().collect();
+        let tree = super::seed::parse_porcelain_z(raw, "sub/", &touched);
+        assert_eq!(tree.branch, "main...origin/main [ahead 1]");
+        assert!(tree.complete);
+        assert_eq!(tree.changes.len(), 2, "{:?}", tree.changes);
+        assert_eq!(tree.changes[0].status, "R");
+        assert_eq!(tree.changes[0].path, "new.rs");
+        assert_eq!(tree.changes[1].status, "??");
+        assert_eq!(tree.changes[1].path, "untracked.txt");
+    }
+
+    #[test]
+    fn handoff_captures_git_exec_edits_and_unresolved_verification_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root.path())
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        fs::write(root.path().join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        fs::write(root.path().join("b.rs"), "pub fn b() -> i32 { 1 }\n").unwrap();
+        run_git(&["add", "a.rs", "b.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let mut session = open(root.path());
+        session.journal.append(1, "user", json!({"text": "Fix failing test", "profile": {}})).unwrap();
+        // Model edits a.rs via edit tool.
+        fs::write(root.path().join("a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        session.journal.append(1, "edit_receipt", json!({
+            "operation": "1.1.1", "status": "ok", "source": {"path": "a.rs"},
+            "before_revision": "r1", "revision": "r2",
+        })).unwrap();
+        // Model (or external tool) modifies b.rs outside edit/write.
+        fs::write(root.path().join("b.rs"), "pub fn b() -> i32 { 99 }\n").unwrap();
+        // Verification command fails, followed by a passing read-only search that must NOT clear it.
+        session.journal.append(1, "exec_intent", json!({
+            "operation": "1.2.1", "command": "cargo test --workspace",
+        })).unwrap();
+        session.journal.append(1, "exec_receipt", json!({
+            "operation": "1.2.1", "status": "error", "exit_code": 101, "timed_out": false,
+            "preview": "error[E0308]: mismatched types in b.rs", "reason": "Command failed.",
+            "result_ref": "r7",
+        })).unwrap();
+        session.journal.append(1, "exec_intent", json!({
+            "operation": "1.3.1", "command": "rg fn a.rs",
+        })).unwrap();
+        session.journal.append(1, "exec_receipt", json!({
+            "operation": "1.3.1", "status": "ok", "exit_code": 0, "timed_out": false,
+            "preview": "1:pub fn a() -> i32 { 2 }", "result_ref": "r8",
+        })).unwrap();
+
+        perform(&mut session, None).unwrap();
+        let seed = seed_text(&session);
+        assert!(seed.contains("git: "), "expected git branch header: {seed}");
+        assert!(!seed.contains("\nrevision: \n"), "must not emit blank revision line: {seed}");
+        assert!(seed.contains("- a.rs (modified)"), "{seed}");
+        assert!(seed.contains("# Uncommitted Git Changes (outside edit/write)"), "{seed}");
+        assert!(seed.contains("- M b.rs"), "{seed}");
+        assert!(!seed.contains("- M a.rs"), "a.rs is already in touched_files: {seed}");
+        assert!(seed.contains("# Check Status"), "{seed}");
+        assert!(seed.contains("cargo test --workspace: failed [r7]"), "{seed}");
+        assert!(seed.contains("## Failed Check: cargo test --workspace (exit 101) [r7]"), "{seed}");
+        assert!(seed.contains("error[E0308]: mismatched types in b.rs"), "{seed}");
+        // b.rs must NOT be auto-preloaded into Working Set files.
+        let packet = stored_packet(&session);
+        let ws_files = packet["working_set"]["files"].as_array().unwrap();
+        assert!(!ws_files.iter().any(|f| f["path"] == "b.rs"), "git-only file must not enter WorkingSet: {packet}");
     }
 }

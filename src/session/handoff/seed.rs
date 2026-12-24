@@ -1,6 +1,7 @@
 use super::super::journal::{Event, Journal};
 const MAX_RETAINED_FILE_BYTES: u64 = 256 * 1024;
 use super::super::{Checkpoint, Session};
+use super::gc::verification_exec_label;
 use super::ledger::{
     evict_oldest_ledger_entry, ledger_entry_line, sort_ledger_entries, Ledger, LedgerEntry, LedgerKind,
 };
@@ -10,12 +11,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Hard ceiling for the rendered seed. Deterministic truncation keeps replays byte-identical.
 pub(super) const MAX_SEED_BYTES: usize = 64 * 1024;
 /// Above this many changed files only the first entries are rendered; the full list becomes an artifact.
 const MAX_TOUCHED_FILES: usize = 150;
+/// Generous safety ceiling for on-demand `git status` during handoff (only guards against hung mounts).
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cap on uncommitted git entries outside `edit`/`write` rendered in the seed.
+const MAX_GIT_STATUS_ENTRIES: usize = 30;
 
 /// Maximum rendered UTF-8 bytes for L1 working set preloads (excluding section header).
 const MAX_WORKING_SET_BYTES: usize = 16 * 1024;
@@ -47,6 +55,8 @@ pub(super) struct FailedCheckSnippet {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_ref: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
     pub preview: String,
 }
 
@@ -80,6 +90,22 @@ pub(super) struct ActiveJobSummary {
     pub timeout_seconds: u64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct GitWorkingTree {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<GitChange>,
+    #[serde(default)]
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct GitChange {
+    pub status: String,
+    pub path: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct KernelFacts {
     pub original_prompt: String,
@@ -87,6 +113,8 @@ pub(super) struct KernelFacts {
     pub workspace_revision: String,
     pub touched_files: Vec<TouchedFile>,
     pub touched_files_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_status: Option<GitWorkingTree>,
     pub check_states: Vec<CheckState>,
     pub key_refs: Vec<AnchorRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -173,7 +201,8 @@ pub(super) fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: u
     let workspace_revision = String::new();
     let (touched_files, touched_files_complete, touched_anchor) =
         touched_files_from_journal(&mut session.journal, session.ctx.root(), cp.run, from_event)?;
-    let check_states: Vec<CheckState> = Vec::new();
+    let git_status = capture_git_working_tree(session.ctx.root(), &touched_files);
+    let check_states = check_states_from_journal(&session.journal, cp.run);
     let key_refs = key_refs(&session.journal, cp.run, touched_anchor);
     let mut active_jobs: Vec<ActiveJobSummary> = session.jobs.values().map(|entry| ActiveJobSummary {
         id: entry.id.clone(),
@@ -187,6 +216,7 @@ pub(super) fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: u
         workspace_revision,
         touched_files,
         touched_files_complete,
+        git_status,
         check_states,
         key_refs,
         active_jobs,
@@ -308,10 +338,160 @@ fn key_refs(journal: &Journal, run: usize, touched: Option<AnchorRef>) -> Vec<An
     refs
 }
 
+fn check_states_from_journal(journal: &Journal, run: usize) -> Vec<CheckState> {
+    let mut last_edit_seq = 0usize;
+    let mut by_label: BTreeMap<String, CheckState> = BTreeMap::new();
+    for event in journal.events.iter().filter(|e| e.run == run) {
+        match event.kind.as_str() {
+            "edit_receipt" | "changeset_receipt" if event.data["status"] == "ok" => {
+                last_edit_seq = event.seq;
+            }
+            "exec_receipt" => {
+                let Some(op) = event.data["operation"].as_str() else { continue; };
+                let Some(label) = verification_exec_label(journal, run, op) else { continue; };
+                let passed = event.data["status"] == "ok"
+                    && event.data["exit_code"] == 0
+                    && event.data["timed_out"] != true;
+                by_label.insert(
+                    label.clone(),
+                    CheckState {
+                        check: label,
+                        passed,
+                        stale: false,
+                        result_ref: event.data["result_ref"].as_str().map(str::to_owned),
+                        event_seq: event.seq,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut states: Vec<CheckState> = by_label.into_values().collect();
+    for state in &mut states {
+        state.stale = last_edit_seq > state.event_seq;
+    }
+    states.sort_by_key(|s| s.event_seq);
+    states
+}
+
+fn run_git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().ok()?;
+                return status.success().then_some(bytes);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
+fn capture_git_working_tree(root: &Path, touched: &[TouchedFile]) -> Option<GitWorkingTree> {
+    let raw = run_git_with_timeout(
+        root,
+        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=normal"],
+        GIT_STATUS_TIMEOUT,
+    )?;
+    let prefix = if root.join(".git").exists() {
+        String::new()
+    } else {
+        run_git_with_timeout(root, &["rev-parse", "--show-prefix"], GIT_STATUS_TIMEOUT)
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| s.trim().replace('\\', "/"))
+            .unwrap_or_default()
+    };
+    let touched_set: HashSet<&str> = touched.iter().map(|f| f.path.as_str()).collect();
+    let tree = parse_porcelain_z(&raw, &prefix, &touched_set);
+    if tree.branch.is_empty() && tree.changes.is_empty() {
+        None
+    } else {
+        Some(tree)
+    }
+}
+
+pub(super) fn parse_porcelain_z(raw: &[u8], prefix: &str, touched: &HashSet<&str>) -> GitWorkingTree {
+    let mut branch = String::new();
+    let mut changes = Vec::new();
+    let mut tokens = raw.split(|b| *b == 0);
+    while let Some(tok) = tokens.next() {
+        if tok.is_empty() {
+            continue;
+        }
+        let Ok(entry) = std::str::from_utf8(tok) else { continue; };
+        if let Some(rest) = entry.strip_prefix("## ") {
+            branch = rest.trim().to_owned();
+            continue;
+        }
+        if entry.len() < 4 || entry.as_bytes()[2] != b' ' {
+            continue;
+        }
+        let xy = &entry[..2];
+        let raw_path = &entry[3..];
+        // Rename/copy records emit a second NUL-terminated original path that must be consumed.
+        if xy.bytes().any(|b| b == b'R' || b == b'C') {
+            let _ = tokens.next();
+        }
+        let norm = raw_path.replace('\\', "/");
+        let rel = if prefix.is_empty() {
+            norm.as_str()
+        } else if let Some(stripped) = norm.strip_prefix(prefix) {
+            stripped
+        } else {
+            continue;
+        };
+        let rel = rel.strip_prefix("./").unwrap_or(rel);
+        if rel.is_empty() || touched.contains(rel) {
+            continue;
+        }
+        let status = xy.trim();
+        changes.push(GitChange {
+            status: if status.is_empty() { "M".to_owned() } else { status.to_owned() },
+            path: rel.to_owned(),
+        });
+    }
+    let complete = changes.len() <= MAX_GIT_STATUS_ENTRIES;
+    changes.truncate(MAX_GIT_STATUS_ENTRIES);
+    GitWorkingTree { branch, changes, complete }
+}
+
 fn render_failed_check(failed: &FailedCheckSnippet) -> String {
     let mut out = format!("## Failed Check: {}", failed.check);
-    if let Some(code) = failed.exit_code {
-        out.push_str(&format!(" (exit {code})"));
+    match (failed.exit_code, failed.stale) {
+        (Some(code), true) => out.push_str(&format!(" (exit {code}, stale)")),
+        (Some(code), false) => out.push_str(&format!(" (exit {code})")),
+        (None, true) => out.push_str(" (stale)"),
+        (None, false) => {}
     }
     if let Some(reference) = &failed.result_ref {
         out.push_str(&format!(" [{reference}]"));
@@ -340,12 +520,21 @@ pub(super) fn build_working_set(
     journal: &Journal, root: &Path, run: usize, kernel: &KernelFacts, semantics: Option<&SemanticNote>,
 ) -> WorkingSet {
     let mut ws = WorkingSet::default();
-    // 1. Latest failed non-stale validation check preview.
-    if let Some(failed_state) = kernel.check_states.iter().rev().find(|s| !s.passed && !s.stale) {
+    // 1. Latest unresolved failed verification exec preview (non-stale preferred;
+    //    stale still kept if no newer verification exec passed afterward).
+    let latest_pass_seq = kernel.check_states.iter().filter(|s| s.passed).map(|s| s.event_seq).max().unwrap_or(0);
+    let chosen_failure = kernel
+        .check_states
+        .iter()
+        .rev()
+        .find(|s| !s.passed && !s.stale)
+        .or_else(|| kernel.check_states.iter().rev().find(|s| !s.passed && s.event_seq > latest_pass_seq));
+    if let Some(failed_state) = chosen_failure {
         if let Some(event) = journal.events.iter().rev().find(|e| e.seq == failed_state.event_seq) {
-            let raw = event.data["reason"]
+            let raw = event.data["preview"]
                 .as_str()
-                .or_else(|| event.data["preview"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| event.data["reason"].as_str())
                 .unwrap_or("")
                 .trim();
             if !raw.is_empty() {
@@ -354,6 +543,7 @@ pub(super) fn build_working_set(
                     check: failed_state.check.clone(),
                     exit_code: event.data["exit_code"].as_i64().map(|c| c as i32),
                     result_ref: failed_state.result_ref.clone(),
+                    stale: failed_state.stale,
                     preview,
                 };
                 if render_failed_check(&candidate).len() <= MAX_WORKING_SET_BYTES {
@@ -454,14 +644,20 @@ pub(super) fn render_seed(packet: &HandoffPacket) -> String {
     let mut ledger = packet.ledger.entries.clone();
     sort_ledger_entries(&mut ledger);
     let mut files = packet.kernel.touched_files.clone();
+    let mut git_changes = packet
+        .kernel
+        .git_status
+        .as_ref()
+        .map(|g| g.changes.clone())
+        .unwrap_or_default();
     let mut working_set = packet.working_set.clone();
     let mut semantics = packet.semantics.as_ref();
     loop {
-        let text = compose(packet, &prompt, &steering, &ledger, &files, &working_set, semantics);
+        let text = compose(packet, &prompt, &steering, &ledger, &files, &git_changes, &working_set, semantics);
         if text.len() <= MAX_SEED_BYTES {
             return text;
         }
-        // Retention priority: prompt -> steering -> semantics -> ledger -> touched_files -> working_set(L1).
+        // Retention priority: prompt -> steering -> semantics -> ledger -> touched_files -> git_changes -> working_set(L1).
         // The semantic note is the model's own "what I decided / what is left";
         // it is more valuable than another source-file snippet.
         if !working_set.files.is_empty() {
@@ -470,6 +666,10 @@ pub(super) fn render_seed(packet: &HandoffPacket) -> String {
         }
         if working_set.failed_check.is_some() {
             working_set.failed_check = None;
+            continue;
+        }
+        if !git_changes.is_empty() {
+            git_changes.truncate(git_changes.len() / 2);
             continue;
         }
         if !files.is_empty() {
@@ -500,9 +700,10 @@ pub(super) fn render_seed(packet: &HandoffPacket) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose(
     packet: &HandoffPacket, prompt: &str, steering: &[String], ledger: &[LedgerEntry],
-    files: &[TouchedFile], working_set: &WorkingSet, semantics: Option<&SemanticNote>,
+    files: &[TouchedFile], git_changes: &[GitChange], working_set: &WorkingSet, semantics: Option<&SemanticNote>,
 ) -> String {
     let mut out = String::new();
     out.push_str("# Original Task\n");
@@ -517,9 +718,17 @@ fn compose(
         out.push('\n');
     }
     out.push_str("\n# Verified Workspace State\n");
-    out.push_str("revision: ");
-    out.push_str(&packet.kernel.workspace_revision);
-    out.push('\n');
+    if !packet.kernel.workspace_revision.is_empty() {
+        out.push_str("revision: ");
+        out.push_str(&packet.kernel.workspace_revision);
+        out.push('\n');
+    } else if let Some(git) = &packet.kernel.git_status {
+        if !git.branch.is_empty() {
+            out.push_str("git: ");
+            out.push_str(&git.branch);
+            out.push('\n');
+        }
+    }
     if files.is_empty() {
         out.push_str("(no changed files)\n");
     }
@@ -531,21 +740,34 @@ fn compose(
     if !packet.kernel.touched_files_complete {
         out.push_str("- (more files changed than shown)\n");
     }
-    out.push_str("\n# Check Status\n");
-    if packet.kernel.check_states.is_empty() {
-        out.push_str("(no checks recorded)\n");
-    }
-    for state in &packet.kernel.check_states {
-        out.push_str("- ");
-        out.push_str(&state.check);
-        out.push_str(if state.passed { ": passed" } else { ": failed" });
-        out.push_str(if state.stale { " (stale)" } else { "" });
-        if let Some(reference) = &state.result_ref {
-            out.push_str(" [");
-            out.push_str(reference);
-            out.push(']');
+    if !git_changes.is_empty() {
+        out.push_str("\n# Uncommitted Git Changes (outside edit/write)\n");
+        out.push_str("(may include pre-existing dirty files or exec edits)\n");
+        for change in git_changes {
+            out.push_str("- ");
+            out.push_str(&change.status);
+            out.push(' ');
+            out.push_str(&change.path);
+            out.push('\n');
         }
-        out.push('\n');
+        if packet.kernel.git_status.as_ref().is_some_and(|g| !g.complete) {
+            out.push_str("- (more uncommitted git changes than shown)\n");
+        }
+    }
+    if !packet.kernel.check_states.is_empty() {
+        out.push_str("\n# Check Status\n");
+        for state in &packet.kernel.check_states {
+            out.push_str("- ");
+            out.push_str(&state.check);
+            out.push_str(if state.passed { ": passed" } else { ": failed" });
+            out.push_str(if state.stale { " (stale)" } else { "" });
+            if let Some(reference) = &state.result_ref {
+                out.push_str(" [");
+                out.push_str(reference);
+                out.push(']');
+            }
+            out.push('\n');
+        }
     }
     out.push_str("\n# Decisions\n");
     let mut has_decisions = false;

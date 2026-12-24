@@ -123,27 +123,41 @@ fn effective_input_tokens(cp: &Checkpoint, non_image_bytes: usize, image_count: 
         .saturating_add((image_count as u64).saturating_mul(ESTIMATED_TOKENS_PER_IMAGE))
 }
 
-fn is_verification_exec(journal: &Journal, run: usize, operation: &str) -> bool {
-    let Some(intent) = journal.events.iter().rev().find(|e| {
+pub(super) fn verification_exec_label(journal: &Journal, run: usize, operation: &str) -> Option<String> {
+    let intent = journal.events.iter().rev().find(|e| {
         e.run == run && e.kind == "exec_intent" && e.data["operation"].as_str() == Some(operation)
-    }) else {
-        return false;
-    };
-    let family = if let Some(cmd) = intent.data["command"].as_str() {
-        output::detect_tool_from_command(cmd)
+    })?;
+    let (family, raw_label) = if let Some(cmd) = intent.data["command"].as_str() {
+        (output::detect_tool_from_command(cmd), cmd.trim().to_owned())
     } else if let Some(argv) = intent.data["argv"].as_array() {
         let args: Vec<String> = argv.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect();
-        output::detect_tool_from_argv(&args)
+        (output::detect_tool_from_argv(&args), args.join(" "))
     } else {
-        output::ToolFamily::Generic
+        (output::ToolFamily::Generic, String::new())
     };
-    matches!(
+    let matched = matches!(
         family,
         output::ToolFamily::Cargo | output::ToolFamily::Pytest | output::ToolFamily::NodeJs
-    ) || intent.data["command"].as_str().is_some_and(|cmd| {
-        let low = cmd.to_ascii_lowercase();
-        low.contains("go test") || low.contains("unittest") || low.contains("ctest") || low.contains("make test")
-    })
+    ) || raw_label.to_ascii_lowercase().contains("go test")
+        || raw_label.to_ascii_lowercase().contains("unittest")
+        || raw_label.to_ascii_lowercase().contains("ctest")
+        || raw_label.to_ascii_lowercase().contains("make test");
+    if !matched {
+        return None;
+    }
+    let single_line = raw_label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = if single_line.len() > 80 {
+        format!("{}...", crate::budget::truncate_utf8_bytes(&single_line, 77).0)
+    } else if single_line.is_empty() {
+        "verification".to_owned()
+    } else {
+        single_line
+    };
+    Some(compact)
+}
+
+fn is_verification_exec(journal: &Journal, run: usize, operation: &str) -> bool {
+    verification_exec_label(journal, run, operation).is_some()
 }
 
 fn green_since_last_request(journal: &Journal, run: usize) -> bool {
