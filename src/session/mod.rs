@@ -88,6 +88,7 @@ struct JobEntry {
     read_only: bool,
     is_search: bool,
     family: output::ToolFamily,
+    rewritten_suite_pipe: Option<String>,
     run: usize,
     /// Terminal outcome already observed by `list`, `kill`, or the job nudge
     /// but not yet delivered to the model. Collecting twice re-reads the
@@ -968,7 +969,7 @@ impl Session {
             if call.name == "exec" {
                 let parsed = serde_json::from_str::<Value>(&call.raw_args).ok();
                 if parsed.as_ref().is_some_and(|args| {
-                    exec::prepare_parallel(&self.ctx, args, &self.limits).ok().flatten().is_some()
+                    exec::prepare_parallel(args, &self.limits).ok().flatten().is_some()
                 }) {
                     count += 1;
                     continue;
@@ -1004,7 +1005,7 @@ impl Session {
         for call in batch {
             if call.name == "exec" {
                 match serde_json::from_str::<Value>(&call.raw_args).ok()
-                    .and_then(|args| exec::prepare_parallel(&self.ctx, &args, &self.limits).ok().flatten())
+                    .and_then(|args| exec::prepare_parallel(&args, &self.limits).ok().flatten())
                 {
                     Some(prep) => prepared.push(PreparedSlot::Exec(prep)),
                     None => prepared.push(PreparedSlot::Serial),
@@ -1071,7 +1072,7 @@ impl Session {
                         }))?;
                         let receipt = exec::finish(
                             &mut self.journal, run, &call.operation, outcome, true,
-                            is_search, family,
+                            is_search, family, None,
                         )?;
                         self.record_tool_result(run, round, call, attempt, args.as_ref(), receipt, elapsed, observer)?
                     }
@@ -1108,7 +1109,7 @@ impl Session {
     }
 
     fn start_background(&mut self, run: usize, operation: &str, args: &Value) -> Result<Value, String> {
-        let prepared = match exec::prepare_background(&self.ctx, args, &self.limits) {
+        let prepared = match exec::prepare_background(args, &self.limits) {
             Ok(prepared) => prepared,
             Err(value) => return Ok(value),
         };
@@ -1126,12 +1127,13 @@ impl Session {
             }
         }
         let hints = prepared.start_hints(&running);
-        let exec::PreparedBackground { timeout, label, read_only, is_search, family, .. } = prepared;
+        let exec::PreparedBackground { timeout, label, read_only, is_search, family, rewritten_suite_pipe, .. } = prepared;
         self.next_job += 1;
         let id = format!("b{}", self.next_job);
+        let stripped_notice = rewritten_suite_pipe.clone();
         self.jobs.insert(id.clone(), JobEntry {
             id: id.clone(), operation: operation.to_owned(), label: label.clone(), job,
-            timeout_secs: timeout, read_only, is_search, family, run,
+            timeout_secs: timeout, read_only, is_search, family, rewritten_suite_pipe, run,
             finished: None,
         });
         self.journal.append(run, "job_started", json!({
@@ -1142,6 +1144,9 @@ impl Session {
             "Started background job {id}: {label}\nKeep working on independent steps; when this result is required, call job(action=\"wait\", id=\"{id}\", timeout_seconds={}) once instead of polling in a loop. A long job keeps running between turns.",
             timeout.min(120)
         );
+        if let Some(stripped) = stripped_notice {
+            content.push_str(&format!("\n[auto-stripped '{stripped}' so exec can distill the full suite summary]"));
+        }
         for hint in hints {
             content.push('\n');
             content.push_str(&hint);
@@ -1251,6 +1256,7 @@ impl Session {
         let receipt = exec::finish(
             &mut self.journal, entry.run, &entry.operation, outcome,
             entry.read_only, entry.is_search, entry.family,
+            entry.rewritten_suite_pipe.as_deref(),
         )?;
         self.journal.append(entry.run, "job_finished", json!({
             "job_id": id, "operation": entry.operation,
@@ -1408,7 +1414,9 @@ impl Session {
             compact::present_with_vision(&call.name, &result, signal.as_ref().filter(|s| s["state"] != "observe"), self.vision_enabled);
         let output = self.journal.store_json(&result)?;
         let live_read = action_args.filter(|a| call.name == "read" && a["result_ref"].is_null()).and_then(|a| a["path"].as_str());
-        let observed = result["status"] == "ok" && result["source"]["kind"] == "workspace"
+        let observed = result["status"] == "ok"
+            && matches!(result["source"]["kind"].as_str(), Some("workspace" | "external"))
+            && result["source"]["directory"] != true
             && result["revision"].is_string()
             && (matches!(call.name.as_str(), "edit" | "write") || (call.name == "read" && live_read.is_some()));
         let mut data = json!({

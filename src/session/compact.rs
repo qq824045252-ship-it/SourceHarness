@@ -52,9 +52,9 @@ pub(super) fn definitions(limits: &RuntimeLimits) -> Vec<Value> {
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
     #[cfg(windows)]
-    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\"). Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Piping cargo test/nextest, pytest, or unittest through head/tail is rejected: exec distills suite summaries automatically, and the pipe would truncate the aggregate lines; other cargo subcommands piped into head stay allowed. A receipt's pipeline_stage_failures lists stages whose failure was masked by a later exit 0.";
+    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\"). Set background=true for long builds/tests; it returns a job id to poll with the job tool. Piping cargo test/nextest, pytest, or unittest through head/tail is automatically stripped so exec can distill full suite summaries; other cargo subcommands piped into head stay untouched. A receipt's pipeline_stage_failures lists stages whose failure was masked by a later exit 0.";
     #[cfg(not(windows))]
-    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by /bin/sh with chains, pipes, redirections, ~, and globs). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\"). Set background=true for long builds/tests; it returns a job id to poll with the job tool. Recursive scans of ignored build/vendor directories are rejected unless allow_large_scan=true. Piping cargo test/nextest, pytest, or unittest through head/tail is rejected: exec distills suite summaries automatically, and the pipe would truncate the aggregate lines; other cargo subcommands piped into head stay allowed.";
+    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by /bin/sh with chains, pipes, redirections, ~, and globs). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\"). Set background=true for long builds/tests; it returns a job id to poll with the job tool. Piping cargo test/nextest, pytest, or unittest through head/tail is automatically stripped so exec can distill full suite summaries; other cargo subcommands piped into head stay untouched.";
     let mut definitions = vec![
         // `read` leads: inspection is the first step of nearly every task, and
         // the order the tools are offered in nudges that choice.
@@ -66,16 +66,15 @@ pub(super) fn definitions(limits: &RuntimeLimits) -> Vec<Value> {
         definition("exec", exec_desc,
             json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
                 "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
-                "allow_large_scan":{"type":"boolean"},
                 "background":{"type":"boolean"},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
-        definition("edit", "Apply exact, non-overlapping replacements to an existing workspace file (path + changes), or atomically update multiple files together via files=[{path, changes}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
+        definition("edit", "Apply exact, non-overlapping replacements to an existing file (workspace path or absolute external path, via path + changes), or atomically update multiple files together via files=[{path, changes}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
             json!({"path":text,
                 "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
                 "files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":text,
                     "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
                     },"required":["path","changes"]}}}), &[]),
-        definition("write", "Create a new workspace UTF-8 file or replace a file completely. Prefer edit for targeted updates to existing files.",
+        definition("write", "Create a new UTF-8 file or replace a file completely (workspace path or absolute external path). Prefer edit for targeted updates to existing files.",
             json!({"path":text,"content":text}), &["path","content"]),
     ];
     definitions.push(definition("job", &format!("Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max {JOB_WAIT_MAX_SECONDS}); action=kill terminates the process tree; action=list shows running jobs. A finished job returns its full receipt once; later poll/wait calls replay an idempotent summary that points at the same result_ref, across session restarts too."),
@@ -169,7 +168,11 @@ fn read_one(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: &Va
 /// later read never claims more of a file than the model really saw.
 pub(super) fn batch_observations(files: &[Value], shown_ranges: &[Option<(usize, usize)>]) -> Vec<Value> {
     files.iter().enumerate().filter_map(|(index, file)| {
-        if file["status"] == "ok" && file["source"]["kind"] == "workspace" && file["revision"].is_string() {
+        if file["status"] == "ok"
+            && matches!(file["source"]["kind"].as_str(), Some("workspace" | "external"))
+            && file["source"]["directory"] != true
+            && file["revision"].is_string()
+        {
             let mut obs = json!({"path":file["source"]["path"],"revision":file["revision"],"result_ref":file["result_ref"]});
             if let Some((a, b)) = shown_ranges.get(index).copied().flatten().filter(|(a, b)| b > a) {
                 obs["read_range"] = json!([a, b]);
@@ -196,9 +199,18 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
         if !args["path"].is_null() || !args["changes"].is_null() {
             return Ok(rejected("INVALID_ARGUMENT", "Use either files=[...] or path+changes, not both."));
         }
-        let multi: MultiEditArgs = match parse(args) { Ok(a) => a, Err(e) => return Ok(e) };
-        let mut items = Vec::with_capacity(multi.files.len());
-        for entry in multi.files {
+        let files: Vec<FileEditArg> = match &args["files"] {
+            Value::String(raw) => match serde_json::from_str(raw) {
+                Ok(parsed) => parsed,
+                Err(err) => return Ok(rejected("INVALID_ARGUMENT", &format!("Invalid JSON in files: {err}"))),
+            },
+            _ => {
+                let multi: MultiEditArgs = match parse(args) { Ok(a) => a, Err(e) => return Ok(e) };
+                multi.files
+            }
+        };
+        let mut items = Vec::with_capacity(files.len());
+        for entry in files {
             let Some(changes) = entry.changes else {
                 return Ok(rejected("INVALID_ARGUMENT", "Each files entry needs a changes array, for example: {\"path\":\"...\",\"changes\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}."));
             };

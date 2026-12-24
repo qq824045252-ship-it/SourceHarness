@@ -441,20 +441,19 @@ fn exec_receipt_surfaces_masked_pipeline_stage_failure() {
 }
 
 #[test]
-fn exec_suite_pipe_is_rejected_before_any_intent_or_snapshot() {
+fn exec_suite_pipe_is_auto_stripped_and_annotated_in_preview() {
     let root = tempfile::tempdir().unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/suite")).unwrap();
     let limits = crate::config::RuntimeLimits::default();
-    let args = json!({"command": "cargo test --workspace 2>&1 | tail -35"});
+    let args = json!({"command": "echo pre && cargo test --no-run 2>&1 | tail -5"});
     let res = super::exec::run(
         &ctx, &mut journal, 1, "1.1.1", &args,
         &mut crate::transport::NoopRunObserver, None, &limits,
     ).unwrap();
-    assert_eq!(res["code"], "EXEC_SUITE_PIPE", "{res}");
-    assert!(res["reason"].as_str().unwrap().contains("Remove the head/tail pipe"), "{res}");
-    assert!(!journal.events.iter().any(|e| e.kind == "exec_intent" || e.kind == "exec_receipt"),
-        "the rejection must precede any disk work");
+    assert_ne!(res["code"], "EXEC_SUITE_PIPE", "{res}");
+    assert_eq!(res["rewritten_suite_pipe"], "| tail -5", "{res}");
+    assert!(res["preview"].as_str().unwrap_or_default().contains("[auto-stripped '| tail -5'"), "{res}");
 }
 
 #[test]
@@ -685,21 +684,6 @@ fn read_only_exec_skips_workspace_snapshots_and_reports_no_change() {
     assert!(result["before_workspace_revision"].is_null(), "{result}");
     assert!(result["workspace_revision"].is_null(), "{result}");
     assert_eq!(result["changed"], json!([]), "{result}");
-}
-
-#[test]
-fn exec_rejects_recursive_scan_of_an_ignored_build_directory() {
-    let root = tempfile::tempdir().unwrap();
-    fs::create_dir_all(root.path().join("out")).unwrap();
-    fs::write(root.path().join("out/big.bin"), "junk").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/work")).unwrap();
-    let result = super::exec::run(
-        &ctx, &mut journal, 1, "1.1.1", &json!({"command": "du -sh out"}),
-        &mut crate::transport::NoopRunObserver, None, &crate::config::RuntimeLimits::default(),
-    ).unwrap();
-    assert_eq!(result["code"], "EXEC_IGNORED_DIRECTORY", "{result}");
-    assert_eq!(result["directory"], "out");
 }
 
 #[test]
@@ -1213,7 +1197,7 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
         &json!({"path": "../sibling/note.txt", "changes": [{"old_text": "external", "new_text": "changed"}]}),
     ).unwrap();
     assert_eq!(edit["code"], "INVALID_PATH", "{edit}");
-    assert!(edit["reason"].as_str().unwrap().contains("use exec"), "{edit}");
+    assert!(edit["reason"].as_str().unwrap().contains("absolute path"), "{edit}");
     assert_eq!(fs::read_to_string(&absolute).unwrap(), "external\n");
 
     let write = compact::modify(
@@ -1221,6 +1205,6 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
         &json!({"path": "../sibling/new.txt", "content": "x"}),
     ).unwrap();
     assert_eq!(write["code"], "INVALID_PATH", "{write}");
-    assert!(write["reason"].as_str().unwrap().contains("use exec"), "{write}");
+    assert!(write["reason"].as_str().unwrap().contains("absolute path"), "{write}");
     assert!(!sibling.join("new.txt").exists());
 }

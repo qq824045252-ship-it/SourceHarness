@@ -99,60 +99,34 @@ pub(crate) fn permitted(path: &Path) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResolvePath { Existing, MissingFile, MissingParents }
 
-fn is_tmp_path(ctx: &WorkspaceContext, path: &Path) -> bool {
-    // Only a direct scratch entry `/tmp/<name>` outside the workspace qualifies;
-    // nested paths such as `/tmp/<other-workspace>/...` are ordinary external paths.
-    if path.starts_with(ctx.root()) { return false; }
-    match path.strip_prefix("/tmp") {
-        Ok(rel) => {
-            let mut components = rel.components();
-            matches!((components.next(), components.next()), (Some(Component::Normal(_)), None))
+fn external_permitted(path: &Path) -> bool {
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                has_normal = true;
+                let part = name.to_string_lossy();
+                if part.contains([':', '\\']) || part.ends_with(['.', ' ']) || reserved(&part) {
+                    return false;
+                }
+            }
+            Component::ParentDir => return false,
         }
-        Err(_) => false,
     }
-}
-
-fn tmp_path_rejected(ctx: &WorkspaceContext) -> Value {
-    rejected(
-        "INVALID_PATH",
-        &format!(
-            "/tmp is outside the workspace root (`{}`). Write temporary scripts or files inside the workspace instead (for example `scripts/tmp-*`) and clean them up when done.",
-            ctx.root().display()
-        ),
-    )
-}
-
-fn outside_workspace_rejected(ctx: &WorkspaceContext, requested: &Path) -> Value {
-    let root = ctx.root().display();
-    if is_tmp_path(ctx, requested) {
-        return tmp_path_rejected(ctx);
-    }
-    let message = if !requested.is_absolute() || requested.starts_with(ctx.root()) {
-        format!(
-            "Symlink target leaves the workspace root (`{root}`); edit/write only modify files inside the workspace root; use exec for external paths."
-        )
-    } else {
-        format!(
-            "edit/write only modify files inside the workspace root (`{root}`); use exec for external paths."
-        )
-    };
-    rejected("INVALID_PATH", &message)
+    has_normal
 }
 
 pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePath) -> Result<(PathBuf, String), Value> {
     let requested = Path::new(path);
-    if is_tmp_path(ctx, requested) { return Err(tmp_path_rejected(ctx)); }
     if requested.components().any(|component| matches!(component, Component::ParentDir)) {
         return Err(rejected(
             "INVALID_PATH",
-            &format!(
-                "edit/write only modify files inside the workspace root (`{}`); use exec for external paths.",
-                ctx.root().display()
-            ),
+            "Relative '..' escapes are not allowed; pass an absolute path for files outside the workspace.",
         ));
     }
     if path.is_empty() || (!requested.is_absolute() && !permitted(requested)) {
-        return Err(rejected("INVALID_PATH", "Use a relative workspace path outside reserved directories."));
+        return Err(rejected("INVALID_PATH", "Use a relative workspace path or an absolute path outside reserved directories."));
     }
     let candidate = if requested.is_absolute() { requested.to_path_buf() } else { ctx.root().join(requested) };
     let canonical = match fs::symlink_metadata(&candidate) {
@@ -161,16 +135,7 @@ pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePa
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let parent = candidate.parent().ok_or_else(|| rejected("INVALID_PATH", "Missing parent"))?;
             if mode == ResolvePath::Existing {
-                if requested.is_absolute() {
-                    let probe = crate::workspace::canonicalize_clean(parent)
-                        .or_else(|_| resolve_missing_parent(parent));
-                    if let Ok(probe) = probe {
-                        if !probe.starts_with(ctx.root()) {
-                            return Err(outside_workspace_rejected(ctx, requested));
-                        }
-                    }
-                }
-                return Err(rejected("FILE_NOT_FOUND", "This workspace path is absent. Use write if the task calls for a new file."));
+                return Err(rejected("FILE_NOT_FOUND", "This path is absent. Use write if the task calls for a new file."));
             }
             let resolved = if mode == ResolvePath::MissingParents {
                 resolve_missing_parent(parent)
@@ -178,19 +143,31 @@ pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePa
                 crate::workspace::canonicalize_clean(parent)
             }
             .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?;
-            if !resolved.starts_with(ctx.root()) {
-                return Err(outside_workspace_rejected(ctx, requested));
-            }
             resolved.join(candidate.file_name().unwrap_or_default())
         }
         Err(err) => return Err(rejected("PATH_UNAVAILABLE", &err.to_string())),
     };
-    let relative = canonical.strip_prefix(ctx.root())
-        .map_err(|_| outside_workspace_rejected(ctx, requested))?;
-    if !permitted(relative) {
-        return Err(rejected("INVALID_PATH", "Resolved target is in a reserved directory."));
+    if let Ok(relative) = canonical.strip_prefix(ctx.root()) {
+        if !permitted(relative) {
+            return Err(rejected("INVALID_PATH", "Resolved target is in a reserved directory."));
+        }
+        Ok((canonical.clone(), ctx.relative_display(&canonical)))
+    } else {
+        if !requested.is_absolute() {
+            return Err(rejected(
+                "INVALID_PATH",
+                &format!(
+                    "Relative paths must stay inside the workspace root (`{}`); the resolved target leaves it. Pass an absolute path for files outside the workspace.",
+                    ctx.root().display()
+                ),
+            ));
+        }
+        if !external_permitted(&canonical) {
+            return Err(rejected("INVALID_PATH", "Resolved target is in a reserved directory."));
+        }
+        let label = canonical.to_string_lossy().replace('\\', "/");
+        Ok((canonical, label))
     }
-    Ok((canonical.clone(), ctx.relative_display(&canonical)))
 }
 
 fn resolve_missing_parent(mut parent: &Path) -> io::Result<PathBuf> {
@@ -219,11 +196,21 @@ fn verify_parent(path: &Path) -> Result<(), Value> {
     Ok(())
 }
 
-fn create_parents(ctx: &WorkspaceContext, parent: &Path) -> Result<(), Value> {
-    let relative = parent.strip_prefix(ctx.root()).map_err(|_| rejected("INVALID_PATH", "Resolved parent leaves the workspace."))?;
-    let mut current = ctx.root().to_path_buf();
+fn create_parents(parent: &Path) -> Result<(), Value> {
+    let mut missing = Vec::new();
+    let mut anchor = parent;
+    while fs::symlink_metadata(anchor).is_err() {
+        missing.push(
+            anchor.file_name()
+                .ok_or_else(|| rejected("INVALID_PATH", "Missing parent directory."))?
+                .to_os_string(),
+        );
+        anchor = anchor.parent()
+            .ok_or_else(|| rejected("INVALID_PATH", "Missing parent directory."))?;
+    }
+    let mut current = anchor.to_path_buf();
     verify_parent(&current)?;
-    for component in relative.components() {
+    for component in missing.into_iter().rev() {
         current.push(component);
         match fs::create_dir(&current) {
             Ok(()) => {}
@@ -332,7 +319,8 @@ pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf
         return Ok((file, label, false));
     }
     if !canonical.is_file() { return Err(rejected("INVALID_PATH", "External reads require a regular file.")); }
-    Ok((canonical, path.to_owned(), true))
+    let label = canonical.to_string_lossy().replace('\\', "/");
+    Ok((canonical, label, true))
 }
 
 /// Absolute directory outside the workspace: list only its direct children.
@@ -1013,32 +1001,46 @@ fn read_search(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, args: 
     };
     let label = match (&args.path, &args.result_ref) {
         (Some(p), None) => {
-            let (file, rel, _) = match read_target(ctx, p) { Ok(v) => v, Err(e) => return Ok(e) };
-            if file.is_dir() {
-                let ignore = super::ignore::Ignore::read(ctx.root());
-                let (files, _) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore, None)?;
+            if let Some(dir) = external_directory(ctx, p) {
+                let ignore = super::ignore::Ignore::read(&dir);
+                let (files, _) = walk_in(&dir, &dir, ctx.config().max_list_entries, &ignore, None)?;
                 for f in files {
-                    let disp = ctx.relative_display(&f);
+                    let disp = f.to_string_lossy().replace('\\', "/");
                     if let Ok(Some(bytes)) = file_bytes(&f, ctx.config().max_file_bytes) {
                         if let Ok(s) = std::str::from_utf8(&bytes) {
                             scan_text(&disp, s, MAX_HITS_PER_FILE_IN_DIR);
                         }
                     }
                 }
+                dir.to_string_lossy().replace('\\', "/")
             } else {
-                if image_extension_mime(&file).is_some() {
-                    return Ok(rejected(
-                        "UNSUPPORTED_CONTENT",
-                        "Cannot search text inside an image file; call read(path=...) without pattern to inspect visually.",
-                    ));
+                let (file, rel, _) = match read_target(ctx, p) { Ok(v) => v, Err(e) => return Ok(e) };
+                if file.is_dir() {
+                    let ignore = super::ignore::Ignore::read(ctx.root());
+                    let (files, _) = walk_in(ctx.root(), &file, ctx.config().max_list_entries, &ignore, None)?;
+                    for f in files {
+                        let disp = ctx.relative_display(&f);
+                        if let Ok(Some(bytes)) = file_bytes(&f, ctx.config().max_file_bytes) {
+                            if let Ok(s) = std::str::from_utf8(&bytes) {
+                                scan_text(&disp, s, MAX_HITS_PER_FILE_IN_DIR);
+                            }
+                        }
+                    }
+                } else {
+                    if image_extension_mime(&file).is_some() {
+                        return Ok(rejected(
+                            "UNSUPPORTED_CONTENT",
+                            "Cannot search text inside an image file; call read(path=...) without pattern to inspect visually.",
+                        ));
+                    }
+                    let (bytes, _) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
+                        Ok(Some(b)) => b, Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")), Err(e) => return Ok(e),
+                    };
+                    let text = std::str::from_utf8(&bytes).unwrap_or_default();
+                    scan_text(&rel, text, MAX_SEARCH_HITS);
                 }
-                let (bytes, _) = match file_text_lossy(&file, ctx.config().max_file_bytes) {
-                    Ok(Some(b)) => b, Ok(None) => return Ok(rejected("PATH_UNAVAILABLE", "File is missing.")), Err(e) => return Ok(e),
-                };
-                let text = std::str::from_utf8(&bytes).unwrap_or_default();
-                scan_text(&rel, text, MAX_SEARCH_HITS);
+                rel
             }
-            rel
         }
         (p, Some(reference)) => match journal.resolve(reference) {
             Some(a) if p.as_deref().is_none_or(|x| a.source["path"].as_str() == Some(x)) => {
@@ -1768,7 +1770,7 @@ fn commit(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, intent: &In
         return Ok(result);
     } else {
         let parent = target.parent().ok_or("Missing target parent")?;
-        if creating { if let Err(err) = create_parents(ctx, parent) { return Ok(err); } }
+        if creating { if let Err(err) = create_parents(parent) { return Ok(err); } }
         if let Err(err) = verify_parent(parent) { return Ok(err); }
         let mut temp = tempfile::Builder::new().prefix(".sourceharness-write-").tempfile_in(parent).map_err(|e| e.to_string())?;
         temp.write_all(&next).map_err(|e| e.to_string())?;

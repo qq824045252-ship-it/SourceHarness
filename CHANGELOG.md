@@ -1,5 +1,28 @@
 # Changelog
 
+## v4.0.2 — 2026-12-24
+
+### Changed
+
+- **Remove remaining exec & path friction gates**:
+  - **Auto-strip suite `head`/`tail` pipes instead of rejecting (`EXEC_SUITE_PIPE` removed)**:
+    `cargo test`/`nextest`, `pytest`, and `unittest` pipelines ending in `head`/`tail`
+    (including behind `grep`) now automatically strip the truncating pipe suffix while
+    preserving surrounding `&&`/`||`/`;` commands, prepending an `[auto-stripped '...']`
+    notice to the preview and recording `rewritten_suite_pipe` in the receipt.
+  - **Allow external absolute paths in `edit`, `write`, and `read(pattern=...)`**:
+    `edit` and `write` now accept absolute paths outside `ctx.root()` (creating missing
+    parent directories as needed) and share canonical path labels with `read` so
+    `observed_revision` and `REVISION_CONFLICT` work seamlessly across repositories.
+    `read(path="/abs/dir", pattern="...")` now searches external absolute directories
+    using that directory's `.gitignore`. Relative `..` escapes and reserved paths
+    (`.git`, `.sourceharness`, `.env`) remain blocked.
+  - **Remove `EXEC_IGNORED_DIRECTORY`, `EXEC_BROAD_SCAN`, and `exec.allow_large_scan`**:
+    Deleted `src/session/exec_guard.rs` and `src/session/exec_guard_tests.rs`; `exec`
+    no longer rejects recursive directory scans or broad `find` commands.
+  - **Accept JSON-encoded `edit.files` strings**: `edit` now parses stringified JSON
+    arrays in `files` instead of failing with `INVALID_ARGUMENT`.
+
 ## v4.0.1 — 2026-12-23
 
 ### Fixed

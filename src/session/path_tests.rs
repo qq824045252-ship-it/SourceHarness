@@ -5,16 +5,22 @@ use crate::workspace::{WorkspaceConfig, WorkspaceContext};
 use serde_json::{json, Value};
 use std::fs;
 
+fn next_operation() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("1.1.{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 fn edit(ctx: &WorkspaceContext, journal: &mut Journal, path: &str, old: &str, new: &str) -> Value {
     compact::modify(
-        ctx, journal, 1, "1.1.1", "edit",
+        ctx, journal, 1, &next_operation(), "edit",
         &json!({"path": path, "changes": [{"old_text": old, "new_text": new}]}),
     ).unwrap()
 }
 
 fn write_file(ctx: &WorkspaceContext, journal: &mut Journal, path: &str, content: &str) -> Value {
     compact::modify(
-        ctx, journal, 1, "1.1.2", "write",
+        ctx, journal, 1, &next_operation(), "write",
         &json!({"path": path, "content": content}),
     ).unwrap()
 }
@@ -67,7 +73,7 @@ fn write_accepts_absolute_path_with_missing_parents() {
 }
 
 #[test]
-fn edit_and_write_reject_absolute_paths_outside_workspace() {
+fn edit_and_write_allow_absolute_paths_outside_workspace_while_blocking_relative_escapes() {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("workspace");
     let sibling = parent.path().join("sibling");
@@ -79,18 +85,30 @@ fn edit_and_write_reject_absolute_paths_outside_workspace() {
 
     let existing = sibling.join("note.txt");
     let result = edit(&ctx, &mut journal, existing.to_str().unwrap(), "external", "changed");
-    assert_eq!(result["code"], "INVALID_PATH", "{result}");
-    assert!(result["reason"].as_str().unwrap().contains("use exec"), "{result}");
-    assert!(result["reason"].as_str().unwrap().contains(&ctx.root().display().to_string()), "{result}");
-    assert_eq!(fs::read_to_string(&existing).unwrap(), "external\n");
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "changed\n");
 
-    let missing = sibling.join("nested/new.txt");
-    let result = write_file(&ctx, &mut journal, missing.to_str().unwrap(), "x");
-    assert_eq!(result["code"], "INVALID_PATH", "{result}");
-    assert!(result["reason"].as_str().unwrap().contains("use exec"), "{result}");
-    assert!(result["reason"].as_str().unwrap().contains(&ctx.root().display().to_string()), "{result}");
-    assert!(!sibling.join("nested").exists());
+    let missing = sibling.join("nested/deep/new.txt");
+    let result = write_file(&ctx, &mut journal, missing.to_str().unwrap(), "created\n");
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(fs::read_to_string(&missing).unwrap(), "created\n");
 
+    // External pattern search on an absolute directory outside the workspace works too.
+    let search = read(
+        &ctx, &mut journal, 1,
+        &json!({"path": sibling.to_str().unwrap(), "pattern": "changed"}),
+    ).unwrap();
+    assert_eq!(search["status"], "ok", "{search}");
+    assert!(search["content"].as_str().unwrap().contains("changed"), "{search}");
+
+    // External reserved directories stay blocked.
+    fs::create_dir_all(sibling.join(".git")).unwrap();
+    fs::write(sibling.join(".git/config"), "bare = false\n").unwrap();
+    let git_cfg = sibling.join(".git/config");
+    let blocked = edit(&ctx, &mut journal, git_cfg.to_str().unwrap(), "false", "true");
+    assert_eq!(blocked["code"], "INVALID_PATH", "{blocked}");
+
+    // Relative '..' escapes remain blocked.
     let relative = read(
         &ctx, &mut journal, 1,
         &json!({"path": "../sibling/note.txt"}),
@@ -158,25 +176,6 @@ fn read_history_accepts_absolute_paths_inside_workspace() {
     assert_eq!(history["status"], "ok", "{history}");
 }
 
-#[cfg(unix)]
-#[test]
-fn absolute_edit_rejects_a_symlink_that_leaves_the_workspace() {
-    let root = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let secret = outside.path().join("secret.txt");
-    fs::write(&secret, "outside\n").unwrap();
-    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
-    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
-    std::os::unix::fs::symlink(&secret, ctx.root().join("link.txt")).unwrap();
-
-    let link = ctx.root().join("link.txt");
-    let result = edit(&ctx, &mut journal, link.to_str().unwrap(), "outside", "changed");
-    assert_eq!(result["code"], "INVALID_PATH", "{result}");
-    assert!(result["reason"].as_str().unwrap().contains("Symlink target leaves"), "{result}");
-    assert!(result["reason"].as_str().unwrap().contains(&ctx.root().display().to_string()), "{result}");
-    assert_eq!(fs::read_to_string(&secret).unwrap(), "outside\n");
-}
-
 #[cfg(not(windows))]
 #[test]
 fn non_windows_exec_description_is_posix_sh() {
@@ -184,7 +183,8 @@ fn non_windows_exec_description_is_posix_sh() {
     let exec = defs.iter().find(|def| def["name"] == "exec").unwrap();
     let desc = exec["description"].as_str().unwrap();
     assert!(desc.contains("/bin/sh"), "{desc}");
-    assert!(desc.contains("allow_large_scan"), "{desc}");
+    assert!(desc.contains("automatically stripped"), "{desc}");
+    assert!(!desc.contains("allow_large_scan"), "{desc}");
     assert!(!desc.contains("allow_suite_pipe"), "{desc}");
     assert!(!desc.contains("argv="), "{desc}");
     assert!(!desc.contains("built-in cross-platform shell"), "{desc}");
@@ -219,15 +219,16 @@ fn miswritten_argument_names_get_targeted_errors() {
 }
 
 #[test]
-fn tmp_write_gets_workspace_local_guidance_not_exec_escape() {
+fn edit_files_accepts_json_stringified_array() {
     let root = tempfile::tempdir().unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
-    let result = write_file(&ctx, &mut journal, "/tmp/scratch.py", "print(1)\n");
-    assert_eq!(result["code"], "INVALID_PATH", "{result}");
-    let reason = result["reason"].as_str().unwrap();
-    assert!(reason.contains("/tmp is outside the workspace root"), "{reason}");
-    assert!(reason.contains("scripts/tmp-"), "{reason}");
-    assert!(reason.contains(&ctx.root().display().to_string()), "{reason}");
-    assert!(!reason.contains("use exec for external paths"), "{reason}");
+    fs::write(ctx.root().join("a.txt"), "hello\n").unwrap();
+    let raw_files = json!([{"path": "a.txt", "changes": [{"old_text": "hello", "new_text": "world"}]}]).to_string();
+    let result = compact::modify(
+        &ctx, &mut journal, 1, "1.1.1", "edit",
+        &json!({"files": raw_files}),
+    ).unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(fs::read_to_string(ctx.root().join("a.txt")).unwrap(), "world\n");
 }
