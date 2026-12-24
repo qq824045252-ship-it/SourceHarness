@@ -508,7 +508,7 @@ impl Session {
                 let cancelled = self.cancel.load(Ordering::Relaxed);
                 let guarded = cp.guard_pause.is_some() || new_pause.is_some() || cancelled;
                 if cp.queued_steering.is_empty() && !guarded {
-                    let batch_len = self.parallel_prefix_len(&cp.pending);
+                    let batch_len = self.parallel_prefix_len(&cp.pending, observer);
                     if batch_len >= 2 {
                         let batch: Vec<Call> = (0..batch_len).filter_map(|_| cp.pending.pop_front()).collect();
                         let pause = self.execute_parallel_batch(run, cp.round, &batch, &mut cp, observer, poll_steering)?;
@@ -962,9 +962,12 @@ impl Session {
         Ok(function_output(call, &presented))
     }
 
-    fn parallel_prefix_len(&self, pending: &VecDeque<Call>) -> usize {
+    fn parallel_prefix_len(&self, pending: &VecDeque<Call>, observer: &dyn RunObserver) -> usize {
         let mut count = 0;
         for call in pending {
+            if observer.requires_tool_approval(&call.name, &call.raw_args) {
+                break;
+            }
             if call.name == "exec" {
                 let parsed = serde_json::from_str::<Value>(&call.raw_args).ok();
                 if parsed.as_ref().is_some_and(|args| {
@@ -1093,15 +1096,17 @@ impl Session {
             "operation":call.operation,"round":round,"call_id":call.call_id,"name":call.name,"arguments":input
         }))?;
         let started = Instant::now();
-        let result = match (call.name.as_str(), args.as_ref()) {
-            (_, Err(err)) => json!({"status":"error","code":"INVALID_ARGUMENT","reason":err.to_string()}),
-            ("read", Ok(args)) => compact::read(&self.ctx, &mut self.journal, run, args)?,
-            ("exec", Ok(args)) if args["background"] == true => self.start_background(run, &call.operation, args)?,
-            ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()), &self.limits)?,
-            ("job", Ok(args)) => self.handle_job(run, args)?,
-            ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
-            ("skill", Ok(args)) if !self.skills.is_empty() => self.execute_skill(run, &call.operation, args)?,
-            (name, Ok(args)) if self.mcp.has_tool(name) => self.execute_mcp(run, &call.operation, name, args)?,
+        let denied = observer.approve_tool(&call.operation, &call.name, &call.raw_args);
+        let result = match (denied, call.name.as_str(), args.as_ref()) {
+            (Err(reason), _, _) => json!({"status":"error","code":"PERMISSION_DENIED","reason":reason}),
+            (Ok(()), _, Err(err)) => json!({"status":"error","code":"INVALID_ARGUMENT","reason":err.to_string()}),
+            (Ok(()), "read", Ok(args)) => compact::read(&self.ctx, &mut self.journal, run, args)?,
+            (Ok(()), "exec", Ok(args)) if args["background"] == true => self.start_background(run, &call.operation, args)?,
+            (Ok(()), "exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()), &self.limits)?,
+            (Ok(()), "job", Ok(args)) => self.handle_job(run, args)?,
+            (Ok(()), "edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
+            (Ok(()), "skill", Ok(args)) if !self.skills.is_empty() => self.execute_skill(run, &call.operation, args)?,
+            (Ok(()), name, Ok(args)) if self.mcp.has_tool(name) => self.execute_mcp(run, &call.operation, name, args)?,
             _ => json!({"status":"error","code":"UNKNOWN_TOOL","reason":"Use an available tool."}),
         };
         self.record_tool_result(run, round, call, attempt, action_args, result, started.elapsed().as_millis(), observer)
@@ -1445,6 +1450,7 @@ impl Session {
         let seq = self.journal.append(run, "tool_result", data)?;
         let mut trace = tool_trace(call, round, &result, elapsed, seq, checkpoint_seq, workspace_changed);
         trace.response_bytes = delivered.as_str().map_or_else(|| json_byte_len(&delivered), str::len);
+        trace.content_preview = tool_result_preview(&delivered, 4096);
         observer.on_tool_call(&trace);
         Ok((function_output(call, &delivered), signal.filter(|s| s["state"] == "pause")))
     }
@@ -1532,11 +1538,30 @@ fn tool_trace(
     ToolCallTrace {
         turn, event_seq, checkpoint_seq, workspace_changed, operation: call.operation.clone(),
         name: call.name.clone(), arguments: call.raw_args.clone(), response_bytes: json_byte_len(result),
+        content_preview: String::new(),
         status: result["status"].as_str().unwrap_or("unknown").to_owned(),
         delivery: result["delivery"].as_str().map(str::to_owned),
         result_ref: result["result_ref"].as_str().map(str::to_owned),
         error_code: result["code"].as_str().map(str::to_owned), duration_ms,
     }
+}
+
+fn tool_result_preview(value: &Value, max_bytes: usize) -> String {
+    let raw = match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("text").and_then(Value::as_str))
+                    .or_else(|| item.get("content").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    truncate_utf8_bytes(&raw, max_bytes).0.to_owned()
 }
 
 pub fn inspect(root: &Path, name: &str, reference: Option<&str>, event: Option<usize>) -> Result<String, String> {

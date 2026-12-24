@@ -173,6 +173,8 @@ pub struct ToolCallTrace {
     pub name: String,
     pub arguments: String,
     pub response_bytes: usize,
+    /// Short plain-text preview of the tool result, for ACP `tool_call_update.content`.
+    pub content_preview: String,
     pub status: String,
     pub delivery: Option<String>,
     pub result_ref: Option<String>,
@@ -206,6 +208,16 @@ pub trait RunObserver {
     fn on_reasoning_delta(&mut self, _delta: &str) {}
     fn on_model_response_usage(&mut self, _usage: Option<&UsageMetrics>) {}
     fn on_tool_start(&mut self, _call_id: &str, _name: &str, _args: &str) {}
+    /// May ask the frontend for approval before a tool executes. Returning `Err`
+    /// denies the call and becomes a `PERMISSION_DENIED` tool result.
+    fn approve_tool(&mut self, _call_id: &str, _name: &str, _args: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether `approve_tool` may block on user input for this call. Observers
+    /// that need approval keep those calls out of parallel batches.
+    fn requires_tool_approval(&self, _name: &str, _args: &str) -> bool {
+        false
+    }
     fn on_tool_progress(&mut self, _name: &str, _target: &str, _elapsed_ms: u128, _preview: &str) {}
     fn on_tool_call(&mut self, _trace: &ToolCallTrace) {}
     fn on_handoff(&mut self, _event: &HandoffEvent) {}

@@ -468,6 +468,122 @@ fn normalize_reasoning_effort(raw: &str) -> Option<String> {
     }
 }
 
+/// Model/profile values offered to ACP clients as the `model` config option.
+/// Values are the concrete model ids sent to the gateway; labels carry the
+/// profile name when it differs from the model id.
+pub fn model_choices(root: &Path) -> Vec<(String, String)> {
+    let ws_model = root.join(".sourceharness").join("model.json");
+    let path = if ws_model.is_file() {
+        ws_model
+    } else {
+        match global_config_dir().map(|d| d.join("model.json")).filter(|p| p.is_file()) {
+            Some(path) => path,
+            None => return Vec::new(),
+        }
+    };
+    let Ok(raw) = fs::read_to_string(&path) else { return Vec::new() };
+    let Ok(parsed) = serde_json::from_str::<ModelFile>(&raw) else { return Vec::new() };
+    let mut out: Vec<(String, String)> = Vec::new();
+    if !parsed.models.is_empty() {
+        for (profile, entry) in &parsed.models {
+            let value = entry
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(profile.as_str())
+                .to_owned();
+            let name = if value == *profile {
+                profile.clone()
+            } else {
+                format!("{value} ({profile})")
+            };
+            if !out.iter().any(|(existing, _)| existing == &value) {
+                out.push((value, name));
+            }
+        }
+    } else if let Some(model) = parsed
+        .single
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push((model.to_owned(), model.to_owned()));
+    }
+    out
+}
+
+/// Applies an ACP `model` config option value by matching a `model.json`
+/// profile (or flat model) and copying its gateway settings onto `cfg`.
+pub fn apply_model_choice(root: &Path, cfg: &mut GatewayConfig, value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if cfg.model == value {
+        return true;
+    }
+    let ws_model = root.join(".sourceharness").join("model.json");
+    let path = if ws_model.is_file() {
+        ws_model
+    } else {
+        match global_config_dir().map(|d| d.join("model.json")).filter(|p| p.is_file()) {
+            Some(path) => path,
+            None => return false,
+        }
+    };
+    let Ok(raw) = fs::read_to_string(&path) else { return false };
+    let Ok(parsed) = serde_json::from_str::<ModelFile>(&raw) else { return false };
+    let entry = if !parsed.models.is_empty() {
+        parsed.models.iter().find_map(|(profile, entry)| {
+            let model = entry
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(profile.as_str());
+            (model == value || profile.as_str() == value).then_some(entry)
+        })
+    } else {
+        let model = parsed
+            .single
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        (model == Some(value)).then_some(&parsed.single)
+    };
+    let Some(entry) = entry else { return false };
+    if let Some(url) = entry.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.base_url = url.to_owned();
+    }
+    if let Some(key) = entry.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.api_key = key.to_owned();
+    } else if let Some(var) = entry.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = std::env::var(var) {
+            let val = val.trim();
+            if !val.is_empty() {
+                cfg.api_key = val.to_owned();
+            }
+        }
+    }
+    cfg.model = value.to_owned();
+    if let Some(effort) = entry.reasoning_effort.as_deref() {
+        cfg.reasoning_effort = normalize_reasoning_effort(effort);
+    }
+    if let Some(cw) = entry.context_window {
+        cfg.context_window = cw;
+    }
+    if let Some(t) = entry.timeout_secs.filter(|&v| v > 0) {
+        cfg.timeout_secs = t;
+    }
+    if let Some(vision) = entry.vision {
+        cfg.vision = vision;
+    }
+    true
+}
+
 /// Returns the global SourceHarness configuration directory:
 /// `$SOURCE_HARNESS_HOME` when set, otherwise `~/.sourceharness`.
 pub fn global_config_dir() -> Option<PathBuf> {
