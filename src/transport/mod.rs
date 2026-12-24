@@ -378,6 +378,19 @@ impl ResponsesClient {
         body
     }
 
+    /// Build a request with an explicit effort for out-of-band calls (for example
+    /// handoff summaries) without inheriting the interactive session's effort.
+    pub(crate) fn request_body_with_effort(
+        &self, input: &[Value], instructions: Option<&str>, tools: &[Value], effort: &str,
+    ) -> Value {
+        let mut body = self.request_body(input, instructions, tools);
+        body["reasoning"] = json!({"effort": effort});
+        if body.get("include").is_none() {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+        body
+    }
+
     pub(crate) fn send_turn(
         &self, body: &Value, observer: &mut dyn RunObserver, cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<ParsedResponse, TransportError> {
@@ -551,6 +564,17 @@ mod tests {
         let body = client.request_body(&[], None, &[]);
         assert_eq!(body["reasoning"]["effort"], "low");
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    }
+
+    #[test]
+    fn request_body_with_effort_overrides_config_and_enables_replay_include() {
+        for configured in [Some("max".to_owned()), None] {
+            let config = GatewayConfig { reasoning_effort: configured, ..GatewayConfig::from_env() };
+            let client = ResponsesClient::new(config);
+            let body = client.request_body_with_effort(&[], None, &[], "low");
+            assert_eq!(body["reasoning"]["effort"], "low");
+            assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        }
     }
 
     #[test]

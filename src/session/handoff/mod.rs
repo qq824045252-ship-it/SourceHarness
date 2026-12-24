@@ -419,7 +419,10 @@ impl Session {
         // costs more than the prompt's "do not call tools" instruction saves.
         let definitions = self.tool_definitions();
         let instructions = self.instructions();
-        let body = client.request_body(&input, Some(&instructions), &definitions);
+        // The handoff JSON is a short structured summary, so it must not inherit
+        // the interactive session's effort (e.g. `max`): one long reasoning burst
+        // there can stall or time out the handoff while the main loop holds its tools.
+        let body = client.request_body_with_effort(&input, Some(&instructions), &definitions, "low");
         for attempt in 1..=crate::transport::MAX_REQUEST_ATTEMPTS {
             if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return (None, true, None);

@@ -441,9 +441,8 @@ fn unterminated_heredoc_reply(delimiter: &str) -> Value {
     })
 }
 
-/// Rejections that must happen before a process exists: the ignored-directory
-/// scan guard, the suite-pipe guard, and the static heredoc check. Every exec
-/// entry point shares them, so a shape cannot pass one door and fail another.
+/// Rejection that must happen before a process exists: the static heredoc check.
+/// Every exec entry point shares it, so a shape cannot pass one door and fail another.
 fn preflight_command(args: &Args) -> Option<Value> {
     if let Some(delimiter) = args.command.as_deref().and_then(unterminated_heredoc) {
         return Some(unterminated_heredoc_reply(&delimiter));
