@@ -1338,7 +1338,6 @@ struct AcpObserver {
     streamed_text: String,
     assistant_message_id: Option<String>,
     thought_message_id: Option<String>,
-    message_seq: u64,
     total_usage: UsageMetrics,
     usage_reported: bool,
 }
@@ -1370,7 +1369,6 @@ impl AcpObserver {
             streamed_text: String::new(),
             assistant_message_id: None,
             thought_message_id: None,
-            message_seq: 0,
             total_usage: UsageMetrics::default(),
             usage_reported: false,
         }
@@ -1398,8 +1396,21 @@ impl AcpObserver {
     }
 
     fn next_message_id(&mut self, prefix: &str) -> String {
-        self.message_seq = self.message_seq.saturating_add(1);
-        format!("{}-{prefix}-{}", self.session_id, self.message_seq)
+        // Orca maps `messageId` to a named message stream and drops chunks
+        // whose id was already settled in an earlier turn. A per-observer
+        // counter restarts at 1 on every prompt (and on agent restart), so
+        // ids must include a process-wide unique component.
+        static GLOBAL: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+        let seq = GLOBAL
+            .get_or_init(|| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                AtomicU64::new((now_ms << 16) | u64::from(std::process::id()))
+            })
+            .fetch_add(1, Ordering::Relaxed);
+        format!("{}-{prefix}-{seq}", self.session_id)
     }
 
     fn send_tool_status(&self, call_id: &str, status: &str) {
@@ -2374,6 +2385,26 @@ mod tests {
             frames[0]["params"]["update"]["messageId"],
             frames[1]["params"]["update"]["messageId"]
         );
+    }
+
+    #[test]
+    fn message_ids_are_unique_across_prompts_and_observers() {
+        let log = SharedLog::default();
+        let mut first = test_observer(&log, PermissionMode::FullAccess);
+        first.on_reasoning_delta("thinking 1");
+        first.on_text_delta("answer 1");
+        let mut second = test_observer(&log, PermissionMode::FullAccess);
+        second.on_reasoning_delta("thinking 2");
+        second.on_text_delta("answer 2");
+
+        let frames = emitted(&log);
+        let ids: Vec<&str> = frames
+            .iter()
+            .map(|frame| frame["params"]["update"]["messageId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 4);
+        let unique: BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 4, "messageIds must never be reused: {ids:?}");
     }
 
     #[test]
