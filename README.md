@@ -97,36 +97,22 @@ source_harness acp [--profile <name>] [--model <m>] [--base-url <url>] [--api-ke
 
 - Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout. stdout carries
   protocol frames only; logs go to stderr. No TCP listener and no daemon.
-- Methods: `initialize`, `session/new`, `session/resume`, `session/options`,
-  `session/prompt`, `session/cancel`, `session/close`, `session/list`,
-  `session/delete`, `session/set_title`, `session/set_config_option`, and
-  legacy `session/set_mode`. `session/prompt` runs on a worker thread so
-  cancellation, `$/cancel_request`, and close requests are served while a model
-  or tool call is in flight.
-- Session config: `session/new`/`session/resume`/`session/options` return
-  `configOptions` for `model` (`category: "model"`), `effort`
-  (`category: "thought_level"`), and permission `mode` (`category: "mode"`);
-  `session/set_config_option` updates them. Default permission mode keeps the
-  previous full-access behavior (`auto`); clients such as Orca can switch to
-  `approve`/`smart_approve` at handshake.
+- Methods: `initialize`, `session/new`, `session/resume`, `session/prompt`,
+  `session/cancel`, `session/close`. `session/prompt` runs on a worker thread so
+  cancellation and close requests are served while a model or tool call is in
+  flight.
 - Each `session/new` uses the ACP `cwd` as the workspace root, creates a durable
   SourceHarness session there, and merges ACP `mcpServers` over that workspace's
   `mcp.json`. Tools stay the built-in `read`/`edit`/`write`/`exec`/`job`
   kernel (plus `skill` when skills are discovered); the agent does not call back into ACP `fs/*` or
-  `terminal/*`. In `approve`/`smart_approve` modes it asks the client via
-  `session/request_permission` before mutating tools (`edit`/`write`/`exec` and
-  MCP tools) run, and supports allow/deny once or for the rest of the session.
+  `terminal/*` yet.
 - `session/resume` reopens that durable session in a new process without
   replaying the transcript, so clients that start one ACP process per turn
   (MyBuddy) keep the full journal and model context. A pending cancelled run is
   continued by the next prompt instead of being rejected.
 - Streaming: text and reasoning map to `agent_message_chunk` /
-  `agent_thought_chunk` (with message IDs), tool activity to
-  `tool_call` / `tool_call_update` with text previews, session titles to
-  `session_info_update`, and per-turn token usage to `usage_update`.
-- `session/list`, `session/delete`, and `session/set_title` operate on the
-  workspace's durable SourceHarness sessions; `session/delete` also lets Orca
-  dispose of its disposable model-listing session.
+  `agent_thought_chunk`, tool activity to `tool_call` / `tool_call_update`, and
+  per-turn token usage to `usage_update`.
 - Exit codes follow the CLI contract; closing stdin cancels in-flight runs and
   exits cleanly.
 

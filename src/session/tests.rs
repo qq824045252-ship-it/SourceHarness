@@ -714,17 +714,9 @@ fn parallel_scheduler_batches_read_only_execs_without_validation_checks() {
         call("1.1.1", "exec", json!({"command": "grep -n fn src/main.rs"})),
         call("1.1.2", "exec", json!({"command": "sed -n 1,5p README.md"})),
     ]);
-    assert_eq!(
-        session.parallel_prefix_len(&pending, &crate::transport::NoopRunObserver),
-        2,
-        "two read-only execs must form a batch even with no validate tool"
-    );
+    assert_eq!(session.parallel_prefix_len(&pending), 2, "two read-only execs must form a batch even with no validate tool");
     pending.push_back(call("1.1.3", "exec", json!({"command": "cargo test"})));
-    assert_eq!(
-        session.parallel_prefix_len(&pending, &crate::transport::NoopRunObserver),
-        2,
-        "a mutating command ends the parallel prefix"
-    );
+    assert_eq!(session.parallel_prefix_len(&pending), 2, "a mutating command ends the parallel prefix");
 }
 
 #[test]
