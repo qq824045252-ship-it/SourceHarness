@@ -1325,7 +1325,7 @@ pub(super) fn inspect_artifact_content(artifact: &Artifact, load: impl Fn(&str) 
 }
 
 fn conflict(journal: &mut Journal, run: usize, path: &str, before: &Option<String>, actual: Option<&[u8]>) -> Reply {
-    let mut error = rejected("REVISION_CONFLICT", "Review the current content before changing this file.");
+    let mut error = rejected("REVISION_CONFLICT", "Review the current content before changing this file (exec edits do not update observed_revision; read first).");
     error["path"] = json!(path);
     error["expected_revision"] = json!(before);
     if let Some(bytes) = actual {

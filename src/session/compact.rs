@@ -511,7 +511,7 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usi
             if code == "REVISION_CONFLICT" {
                 reason = if result["current_revision"].is_null() {
                     "The live file is absent. Read the path to confirm before recreating it.".to_owned()
-                } else { "The live file differs from the observed version. Read it before writing.".to_owned() };
+                } else { "The live file differs from the observed version. Read it before writing (exec edits do not update observed_revision; read first).".to_owned() };
             } else if code == "FILE_NOT_FOUND" && tool == "read" {
                 // `r1023` is a stored-output reference, not a workspace path:
                 // pointing at `write` sends the model to create a file named
