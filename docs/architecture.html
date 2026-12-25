@@ -214,7 +214,7 @@
         <td>循环护栏：<code>REPEATED_FAILURE</code>、<code>EDIT_ERROR_STREAK</code>、
             <code>EXEC_WITHOUT_PROGRESS</code>、<code>VALIDATION_OSCILLATION</code></td></tr>
     <tr><td class="file">session/inbox.rs</td>
-        <td>运行中消息收件箱（<code>inbox.jsonl</code>）：排队或 <code>:steer</code> 抢跑打断</td></tr>
+        <td>运行中消息收件箱（<code>inbox.jsonl</code>）：排队或 <code>/steer</code> 抢跑打断</td></tr>
     <tr><td class="file">session/manage.rs</td>
         <td>会话管理：list / show / switch / rename / pin / archive / delete / prune / export，以及 meta 同步</td></tr>
   </tbody>
@@ -291,7 +291,7 @@
     └── sessions/&lt;name&gt;/
         ├── <span class="k">session.db</span>          <span class="c"># 单会话 SQLite WAL 数据库（events + blobs 表）</span>
         ├── <span class="k">meta.json</span>           <span class="c"># 标题、置顶、归档与事件计数摘要缓存</span>
-        ├── <span class="k">inbox.jsonl</span>         <span class="c"># 运行中注入的消息（:steer / 排队）</span>
+        ├── <span class="k">inbox.jsonl</span>         <span class="c"># 运行中注入的消息（/steer / 排队）</span>
         └── <span class="k">session.lock</span>        <span class="c"># 单写者互斥，防多会话写冲突</span></pre>
 <p>单会话 SQLite + WAL 带来两个直接好处：<b>崩溃恢复</b>靠事务原子性保证零孤儿残留；
 <b>无锁并发读</b>让 TUI / <code>history</code> / 导出脚本在会话运行时安全读取。</p>
@@ -306,7 +306,7 @@
   <tbody>
     <tr><td>上下文压缩</td><td class="file">handoff</td>
         <td>接近窗口阈值时把任务、台账与工作集渲染成确定性的 L0/L1 seed，开启新 epoch</td></tr>
-    <tr><td>运行期纠偏</td><td class="file">:steer</td>
+    <tr><td>运行期纠偏</td><td class="file">/steer</td>
         <td>在不中断回合的前提下向 inbox 注入消息，在当前轮次边界并入</td></tr>
     <tr><td>前台/后台执行</td><td class="file">exec / job</td>
         <td>同步命令或后台 job，进程树清理与输出折叠由 <code>output.rs</code> 统一处理</td></tr>

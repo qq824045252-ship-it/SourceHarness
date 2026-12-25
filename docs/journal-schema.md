@@ -10,7 +10,7 @@
 <workspace>/.sourceharness/sessions/<name>/
 ├── session.db      # 单会话 SQLite 数据库（WAL 模式），events + blobs 唯一事实来源
 ├── meta.json       # 会话元数据与事件计数摘要缓存（标题、置顶、归档等）
-├── inbox.jsonl     # :steer 注入队列
+├── inbox.jsonl     # /steer 注入队列
 └── session.lock    # 会话写者互斥锁（勿递归扫描，见 §6）
 ```
 
