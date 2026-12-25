@@ -27,6 +27,8 @@ pub(super) const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     // ChildGuard kills the process tree on exit (KILL_ON_JOB_CLOSE / process group),
     // which terminates officecli's background resident before flush (resident_died_dirty).
     ("OFFICECLI_NO_AUTO_RESIDENT", "1"),
+    // Signal non-interactive AI agent execution to CLIs that support agent-friendly output (e.g. DuckDB 2.0).
+    ("AI_AGENT", "1"),
 ];
 
 /// An empty stdin that a child can read to EOF and that is not a terminal.
@@ -1128,9 +1130,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let command = if cfg!(windows) {
-            "echo CI=%CI% GIT=%GIT_TERMINAL_PROMPT% NC=%NO_COLOR% OVER=%SH_TEST_VAR% KEY=%OPENAI_API_KEY%"
+            "echo CI=%CI% GIT=%GIT_TERMINAL_PROMPT% NC=%NO_COLOR% AI=%AI_AGENT% OVER=%SH_TEST_VAR% KEY=%OPENAI_API_KEY%"
         } else {
-            "printf 'CI=%s GIT=%s NC=%s OVER=%s KEY=%s' \"$CI\" \"$GIT_TERMINAL_PROMPT\" \"$NO_COLOR\" \"$SH_TEST_VAR\" \"$OPENAI_API_KEY\""
+            "printf 'CI=%s GIT=%s NC=%s AI=%s OVER=%s KEY=%s' \"$CI\" \"$GIT_TERMINAL_PROMPT\" \"$NO_COLOR\" \"$AI_AGENT\" \"$SH_TEST_VAR\" \"$OPENAI_API_KEY\""
         };
         std::env::set_var("OPENAI_API_KEY", "secret");
         let overrides = vec![("SH_TEST_VAR".to_owned(), "ok".to_owned())];
@@ -1151,6 +1153,7 @@ mod tests {
         assert!(text.contains("CI=true"), "{text}");
         assert!(text.contains("GIT=0"), "{text}");
         assert!(text.contains("NC=1"), "{text}");
+        assert!(text.contains("AI=1"), "{text}");
         assert!(text.contains("OVER=ok"), "{text}");
         // The point of the assertion is that the secret never reaches the child.
         // What "scrubbed" looks like differs by platform: unix `printf` expands the
