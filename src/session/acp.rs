@@ -5,13 +5,12 @@
 //! prompt turn runs on a worker thread so `session/cancel` and `session/close`
 //! keep being served while a model or tool call is in flight.
 
-use super::manage;
-use super::{Options, Session};
+use super::{handoff, manage, Options, Session};
 use crate::budget::truncate_utf8_bytes;
 use crate::config::{apply_model_choice, load_gateway_config_with_profile, model_choices, GatewayOverrides};
 use crate::mcp::{McpConfigFile, McpServerConfig};
 use crate::transport::sse::UsageMetrics;
-use crate::transport::{GatewayConfig, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
+use crate::transport::{GatewayConfig, HandoffEvent, ResponsesClient, RunObserver, ToolCallTrace, TurnMetrics};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Write};
@@ -191,6 +190,7 @@ struct AcpSession {
     session: Option<Session>,
     busy: bool,
     closing: bool,
+    active_request_id: Option<Value>,
 }
 
 struct Agent {
@@ -247,7 +247,24 @@ impl Agent {
                 self.frames.error(&Value::Null, INVALID_REQUEST, "id must not be null; notifications omit id")
             }
             Some(id) => match self.handle_request(&id, method, params.as_ref()) {
-                Reply::Immediate(Ok(result)) => self.frames.result(&id, result),
+                Reply::Immediate(Ok(result)) => {
+                    let announced_session = match method {
+                        "session/new" => result.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+                        "session/resume" => params
+                            .as_ref()
+                            .and_then(|p| p.get("sessionId"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        _ => None,
+                    };
+                    let ok = self.frames.result(&id, result);
+                    if ok {
+                        if let Some(session_id) = announced_session {
+                            self.emit_available_commands(&session_id);
+                        }
+                    }
+                    ok
+                }
                 Reply::Immediate(Err(err)) => self.frames.error(&id, err.code, err.message),
                 Reply::Deferred => true,
             },
@@ -263,10 +280,18 @@ impl Agent {
     }
 
     fn handle_notification(&mut self, method: &str, params: Option<&Value>) {
-        if method == "session/cancel" {
-            if let Ok(params) = params_object(params) {
-                self.cancel_session(&params);
+        match method {
+            "session/cancel" => {
+                if let Ok(params) = params_object(params) {
+                    self.cancel_session(&params);
+                }
             }
+            "$/cancel_request" => {
+                if let Ok(params) = params_object(params) {
+                    self.cancel_request(&params);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -334,6 +359,7 @@ impl Agent {
                 session: Some(session),
                 busy: false,
                 closing: false,
+                active_request_id: None,
             },
         );
         Ok(json!({ "sessionId": session_id, "configOptions": config_options }))
@@ -375,6 +401,7 @@ impl Agent {
                 session: Some(session),
                 busy: false,
                 closing: false,
+                active_request_id: None,
             },
         );
         Ok(json!({ "configOptions": config_options }))
@@ -456,6 +483,7 @@ impl Agent {
             return Reply::Immediate(Err(RpcError::new(BUSY, "Session already has a prompt in flight")));
         };
         entry.busy = true;
+        entry.active_request_id = Some(id.clone());
         // A cancelled previous turn leaves both flags set; a new prompt starts
         // a fresh turn and must not inherit that cancellation.
         entry.cancel_requested.store(false, Ordering::Relaxed);
@@ -476,9 +504,23 @@ impl Agent {
                 config.context_window,
                 root,
             );
-            // A resumed session may have a pending run from a cancelled turn;
-            // continue it with this prompt instead of rejecting the new turn.
-            let result = if session.is_pending().unwrap_or(false) {
+            let result = if let Some(note) = parse_compact_command(&text) {
+                match handoff::perform_manual_with_client(&mut session, &client, note, &mut observer) {
+                    Ok(info) => {
+                        observer.emit_compacted_usage(info.seed_bytes);
+                        Ok(format!(
+                            "Context compacted (epoch {}, seed {} bytes).",
+                            info.epoch, info.seed_bytes
+                        ))
+                    }
+                    Err(err) if err.contains("No active run to hand off") => {
+                        Ok("Nothing to compact.".to_owned())
+                    }
+                    Err(err) => Err(err),
+                }
+            } else if session.is_pending().unwrap_or(false) {
+                // A resumed session may have a pending run from a cancelled turn;
+                // continue it with this prompt instead of rejecting the new turn.
                 session.continue_pending_observed(&client, Some(&text), &mut observer)
             } else {
                 session.run_observed(&client, Some(&text), &mut observer, &mut || None)
@@ -507,6 +549,7 @@ impl Agent {
         let closing = match self.sessions.get_mut(&done.session_id) {
             Some(entry) => {
                 entry.busy = false;
+                entry.active_request_id = None;
                 if entry.closing {
                     true
                 } else {
@@ -549,6 +592,25 @@ impl Agent {
         Ok(json!({}))
     }
 
+    fn emit_available_commands(&self, session_id: &str) {
+        self.frames.notify(
+            "session/update",
+            json!({
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {
+                            "name": "compact",
+                            "description": "Compact the session context into a fresh handoff seed",
+                            "input": { "hint": "Optional note to preserve across compaction" }
+                        }
+                    ]
+                }
+            }),
+        );
+    }
+
     fn cancel_session(&mut self, params: &Map<String, Value>) {
         let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
             return;
@@ -557,6 +619,19 @@ impl Agent {
             entry.cancel_requested.store(true, Ordering::Relaxed);
             entry.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn cancel_request(&mut self, params: &Map<String, Value>) {
+        if let Some(target_id) = params.get("id") {
+            for entry in self.sessions.values_mut() {
+                if entry.active_request_id.as_ref() == Some(target_id) {
+                    entry.cancel_requested.store(true, Ordering::Relaxed);
+                    entry.cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        self.cancel_session(params);
     }
 
     fn cancel_all(&mut self) {
@@ -953,6 +1028,20 @@ impl AcpObserver {
         }
     }
 
+    fn emit_compacted_usage(&self, seed_bytes: usize) {
+        let used = (seed_bytes / 4) as u64;
+        let size = if self.context_window == 0 {
+            used
+        } else {
+            self.context_window as u64
+        };
+        self.notify(json!({
+            "sessionUpdate": "usage_update",
+            "used": used,
+            "size": size,
+        }));
+    }
+
     fn prompt_usage(&self) -> Option<Value> {
         if !self.usage_reported {
             return None;
@@ -1108,6 +1197,25 @@ impl RunObserver for AcpObserver {
             "size": size,
         }));
     }
+
+    fn on_handoff(&mut self, event: &HandoffEvent) {
+        self.emit_compacted_usage(event.seed_bytes);
+    }
+}
+
+fn parse_compact_command(text: &str) -> Option<Option<&str>> {
+    let trimmed = text.trim();
+    if trimmed == "/compact" || trimmed == "/handoff" {
+        return Some(None);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/compact ")
+        .or_else(|| trimmed.strip_prefix("/handoff "))
+    {
+        let note = rest.trim();
+        return Some((!note.is_empty()).then_some(note));
+    }
+    None
 }
 
 fn skip_leading_shell_assignment(s: &str) -> Option<&str> {
@@ -1366,11 +1474,16 @@ mod tests {
         });
         assert!(agent.handle_line(&set_effort.to_string()));
         let frames = emitted(&log);
-        let options = frames[1]["result"]["configOptions"].as_array().unwrap();
+        assert_eq!(frames[1]["method"], "session/update");
+        assert_eq!(frames[1]["params"]["update"]["sessionUpdate"], "available_commands_update");
+        assert_eq!(frames[1]["params"]["update"]["availableCommands"][0]["name"], "compact");
+        let mode_reply = frames.iter().find(|f| f["id"] == 22).unwrap();
+        let options = mode_reply["result"]["configOptions"].as_array().unwrap();
         assert!(options
             .iter()
             .any(|o| o["id"] == "mode" && o["currentValue"] == "approve"));
-        let options = frames[2]["result"]["configOptions"].as_array().unwrap();
+        let effort_reply = frames.iter().find(|f| f["id"] == 23).unwrap();
+        let options = effort_reply["result"]["configOptions"].as_array().unwrap();
         assert!(options
             .iter()
             .any(|o| o["id"] == "effort" && o["currentValue"] == "low"));
@@ -1401,7 +1514,21 @@ mod tests {
         });
         assert!(agent.handle_line(&missing.to_string()));
         let frames = emitted(&log);
-        assert_eq!(frames[1]["error"]["code"], RESOURCE_NOT_FOUND, "{frames:?}");
+        assert_eq!(frames[1]["method"], "session/update");
+        assert_eq!(frames[1]["params"]["update"]["sessionUpdate"], "available_commands_update");
+        let err_reply = frames.iter().find(|f| f["id"] == 12).unwrap();
+        assert_eq!(err_reply["error"]["code"], RESOURCE_NOT_FOUND, "{frames:?}");
+    }
+
+    #[test]
+    fn compact_command_parser_accepts_compact_and_handoff_with_optional_note() {
+        assert_eq!(parse_compact_command("/compact"), Some(None));
+        assert_eq!(parse_compact_command("  /compact  "), Some(None));
+        assert_eq!(parse_compact_command("/compact keep tests"), Some(Some("keep tests")));
+        assert_eq!(parse_compact_command("/handoff"), Some(None));
+        assert_eq!(parse_compact_command("/handoff focus on bug"), Some(Some("focus on bug")));
+        assert_eq!(parse_compact_command("/compactness"), None);
+        assert_eq!(parse_compact_command("please /compact"), None);
     }
 
     #[test]

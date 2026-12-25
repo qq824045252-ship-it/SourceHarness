@@ -1117,7 +1117,7 @@ fn the_help_overlay_lists_the_hidden_keys_and_every_command() {
     let screen = render_at(110, 32, &mut state);
     assert!(screen.contains("Ctrl+Y"), "the overlay lists the copy key");
     assert!(screen.contains("/switch"), "the overlay lists every command");
-    assert!(screen.contains("manual handoff"), "the timeline keys are listed too");
+    assert!(screen.contains("compact context"), "the timeline keys are listed too");
 
     state.help_open = false;
     let plain = render_at(110, 32, &mut state);

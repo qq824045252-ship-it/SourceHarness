@@ -146,18 +146,20 @@ pub struct TimelineChildNode {
 ///
 /// One table feeds both the popup and the `?` cheat sheet, so a new command cannot appear in one
 /// place and be forgotten in the other.
-pub const COMMAND_TABLE: [(&str, &str, bool); 12] = [
+pub const COMMAND_TABLE: [(&str, &str, bool); 14] = [
+    ("/compact", "compact context into a fresh seed", false),
+    ("/clear", "start a fresh session", true),
+    ("/new", "start a new session", true),
     ("/resume", "resume a paused run", false),
     ("/stop", "stop the running turn", false),
-    ("/handoff", "hand the context to a fresh run", false),
     ("/copy", "copy the last answer", false),
     ("/sessions", "open the session picker", false),
-    ("/new", "start a new session", true),
     ("/switch", "switch to another session", true),
     ("/rename", "rename this session", true),
     ("/title", "set the session title", true),
     ("/archive", "archive this session", false),
-    ("/delete", "delete this session", false),
+    ("/delete", "delete a session", true),
+    ("/help", "show keys and commands", false),
     ("/quit", "leave the TUI", false),
 ];
 

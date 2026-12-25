@@ -205,8 +205,22 @@ pub(crate) fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if trimmed == "/handoff" {
-                let _ = backend.send_handoff(None);
+            if trimmed == "/compact"
+                || trimmed.starts_with("/compact ")
+                || trimmed == "/handoff"
+                || trimmed.starts_with("/handoff ")
+            {
+                let arg = trimmed
+                    .strip_prefix("/compact")
+                    .or_else(|| trimmed.strip_prefix("/handoff"))
+                    .unwrap_or("")
+                    .trim();
+                let note_opt = (!arg.is_empty()).then_some(arg);
+                let _ = backend.send_handoff(note_opt);
+                return KeyOutcome::Continue;
+            }
+            if trimmed == "/help" {
+                state.help_open = true;
                 return KeyOutcome::Continue;
             }
             if trimmed == "/copy" {
@@ -221,16 +235,24 @@ pub(crate) fn handle_key(
                 open_session_picker(state, backend);
                 return KeyOutcome::Continue;
             }
-            if trimmed == "/new" || trimmed.starts_with("/new ") {
-                let arg = trimmed.strip_prefix("/new").unwrap_or("").trim();
+            if trimmed == "/new"
+                || trimmed.starts_with("/new ")
+                || trimmed == "/clear"
+                || trimmed.starts_with("/clear ")
+            {
+                let arg = trimmed
+                    .strip_prefix("/new")
+                    .or_else(|| trimmed.strip_prefix("/clear"))
+                    .unwrap_or("")
+                    .trim();
                 let name_opt = (!arg.is_empty()).then_some(arg);
                 if let Err(err) = backend.send_new_session(name_opt, None, None) {
                     state.push_system(format!("✗ new session failed: {err}"));
                 }
                 return KeyOutcome::Continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("/switch ") {
-                let target = rest.trim();
+            if trimmed == "/switch" || trimmed.starts_with("/switch ") {
+                let target = trimmed.strip_prefix("/switch").unwrap_or("").trim();
                 if target.is_empty() {
                     state.push_system("Usage: /switch <session-name>".to_owned());
                 } else if let Err(err) = backend.send_switch_session(target, false) {
@@ -238,8 +260,8 @@ pub(crate) fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("/rename ") {
-                let new_name = rest.trim();
+            if trimmed == "/rename" || trimmed.starts_with("/rename ") {
+                let new_name = trimmed.strip_prefix("/rename").unwrap_or("").trim();
                 if new_name.is_empty() {
                     state.push_system("Usage: /rename <new-name>".to_owned());
                 } else if let Err(err) = backend.send_rename_session(None, new_name) {
@@ -247,8 +269,8 @@ pub(crate) fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("/title ") {
-                let title = rest.trim().to_owned();
+            if trimmed == "/title" || trimmed.starts_with("/title ") {
+                let title = trimmed.strip_prefix("/title").unwrap_or("").trim().to_owned();
                 let patch = MetaPatch {
                     title: Some((!title.is_empty()).then_some(title)),
                     ..Default::default()
@@ -268,8 +290,8 @@ pub(crate) fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("/delete ") {
-                let target = rest.trim();
+            if trimmed == "/delete" || trimmed.starts_with("/delete ") {
+                let target = trimmed.strip_prefix("/delete").unwrap_or("").trim();
                 if target.is_empty() {
                     state.push_system("Usage: /delete <session-name>".to_owned());
                 } else if let Err(err) = backend.send_delete_session(target, false) {

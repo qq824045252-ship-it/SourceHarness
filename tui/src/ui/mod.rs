@@ -148,7 +148,7 @@ fn render_help_overlay(frame: &mut Frame) {
         ("? / F1", "this cheat sheet"),
     ];
     const TIMELINE: [(&str, &str); 1] = [
-        ("h", "manual handoff"),
+        ("h", "compact context"),
     ];
 
     let mut left: Vec<Line<'static>> =
