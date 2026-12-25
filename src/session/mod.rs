@@ -535,13 +535,13 @@ impl Session {
                 self.kill_all_jobs();
                 self.journal.append(run, "paused", json!({"reason":"USER_CANCELLED","round":cp.round}))?;
                 observer.on_paused("USER_CANCELLED", cp.round);
-                return Err("Run cancelled by user. Use :resume or send a new prompt to continue.".to_owned());
+                return Err("Run cancelled by user. Use /resume or send a new prompt to continue.".to_owned());
             }
             self.collect_steering(&mut cp, poll_steering)?;
             if let Some(details) = new_pause.filter(|_| cp.queued_steering.is_empty()) {
                 self.journal.append(run, "paused", json!({"reason":"LOOP_GUARD_TRIGGERED","round":cp.round,"guard":details}))?;
                 observer.on_paused("LOOP_GUARD_TRIGGERED", cp.round);
-                return Err("Loop guard paused this run. Use :steer with guidance in chat or --continue --prompt with a correction.".to_owned());
+                return Err("Loop guard paused this run. Use /steer with guidance in chat or --continue --prompt with a correction.".to_owned());
             }
             if self.journal.events.len() >= meta_synced + 16 {
                 let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
@@ -651,7 +651,7 @@ impl Session {
                     }))?;
                     let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
                     observer.on_paused("REPEATED_PARTIAL_RESPONSE", cp.round);
-                    return Err("Model response was interrupted 3 times in a row before completion. Use :resume to continue.".to_owned());
+                    return Err("Model response was interrupted 3 times in a row before completion. Use /resume to continue.".to_owned());
                 }
                 let backoff = Duration::from_secs((consecutive_partials as u64).saturating_mul(2));
                 if sleep_cancellable(backoff, &self.cancel) {
@@ -679,7 +679,7 @@ impl Session {
         self.journal.append(run, "paused", json!({"reason":"USER_CANCELLED","round":round}))?;
         let _ = manage::sync_session_meta(self.journal.dir(), &self.journal.events);
         observer.on_paused("USER_CANCELLED", round);
-        Ok("Run cancelled by user. Use :resume or send a new prompt to continue.".to_owned())
+        Ok("Run cancelled by user. Use /resume or send a new prompt to continue.".to_owned())
     }
 
     fn request(&mut self, client: &ResponsesClient, cp: &Checkpoint, body: &Value, observer: &mut dyn RunObserver) -> Result<(usize, ParsedResponse, u128), RequestFailure> {

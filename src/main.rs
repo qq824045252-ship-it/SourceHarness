@@ -429,13 +429,13 @@ fn run_session_chat(mut session: Session, client: ResponsesClient) -> Result<(),
             let text = line.trim();
             let signal = match text {
                 "" => continue,
-                ":quit" | ":exit" => {
+                "/quit" | "/exit" => {
                     let _ = sender.send(Ok(ChatSignal::Exit));
                     break;
                 }
-                ":resume" => ChatSignal::Resume,
-                ":steer" => {
-                    eprintln!("Supply the instruction after :steer.");
+                "/resume" => ChatSignal::Resume,
+                "/steer" => {
+                    eprintln!("Supply the instruction after /steer.");
                     continue;
                 }
                 _ => {
@@ -453,7 +453,7 @@ fn run_session_chat(mut session: Session, client: ResponsesClient) -> Result<(),
             }
         }
     });
-    eprintln!("Use :steer <instruction> to redirect an active run, :resume to resume, or :quit to exit.");
+    eprintln!("Use /steer <instruction> to redirect an active run, /resume to resume, or /quit to exit.");
     if session.is_pending()? && (!session.is_loop_paused()? || session.has_inbox_steering()?) {
         run_chat_turn(&mut session, &client, None);
     }
@@ -478,7 +478,7 @@ enum ChatSignal { Prompt, Correction, Resume, Exit }
 fn steer_text(text: &str) -> Option<&str> {
     let (cmd, rest) = text.split_once(char::is_whitespace)?;
     let rest = rest.trim();
-    (cmd == ":steer" && !rest.is_empty()).then_some(rest)
+    (cmd == "/steer" && !rest.is_empty()).then_some(rest)
 }
 
 fn run_chat_turn(session: &mut Session, client: &ResponsesClient, prompt: Option<usize>) {

@@ -174,7 +174,7 @@ fn acknowledged_prompt_and_steer_survive_a_stop_during_the_model_request() {
     blocked.recv_timeout(Duration::from_secs(10)).unwrap();
     writeln!(stdin, "Task B").unwrap();
     await_log(&logs, "Message received.");
-    writeln!(stdin, ":steer Correct A").unwrap();
+    writeln!(stdin, "/steer Correct A").unwrap();
     await_log(&logs, "Correction received.");
     child.kill().unwrap();
     child.wait().unwrap();
@@ -258,7 +258,7 @@ fn a_followup_waits_until_a_paused_run_resumes_and_finishes() {
     await_log(&logs, "Model turn limit reached");
     let pending = session_events(root.path());
     assert_eq!(pending.iter().filter(|e| e["kind"] == "user").count(), 1);
-    writeln!(stdin, ":resume").unwrap();
+    writeln!(stdin, "/resume").unwrap();
     drop(stdin);
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
@@ -306,11 +306,11 @@ fn continuation_preserves_sent_and_queued_steer_positions() {
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, "Task A").unwrap();
     assert_eq!(started.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
-    writeln!(stdin, ":steer First correction").unwrap();
+    writeln!(stdin, "/steer First correction").unwrap();
     await_log(&logs, "Correction received.");
     release.send(()).unwrap();
     assert_eq!(started.recv_timeout(Duration::from_secs(10)).unwrap(), 2);
-    writeln!(stdin, ":steer Second correction").unwrap();
+    writeln!(stdin, "/steer Second correction").unwrap();
     await_log(&logs, "Correction received.");
     child.kill().unwrap();
     child.wait().unwrap();
@@ -360,7 +360,7 @@ fn a_journal_written_before_the_reasoning_filter_still_replays_its_steering() {
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, "Task A").unwrap();
     assert_eq!(started.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
-    writeln!(stdin, ":steer Keep the prefix").unwrap();
+    writeln!(stdin, "/steer Keep the prefix").unwrap();
     await_log(&logs, "Correction received.");
     release.send(()).unwrap();
     server.join().unwrap();
@@ -461,7 +461,7 @@ fn streams_a_running_session_and_steers_without_starting_queued_writes() {
     });
     writeln!(stdin, "Write the original files").unwrap();
     assert_eq!(lines.recv_timeout(Duration::from_secs(10)).unwrap(), "Working on the original files");
-    writeln!(stdin, ":steer Write corrected.txt instead").unwrap();
+    writeln!(stdin, "/steer Write corrected.txt instead").unwrap();
     while logs.recv_timeout(Duration::from_secs(10)).unwrap() != "Correction received." {}
     release.send(()).unwrap();
     drop(stdin);

@@ -471,7 +471,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                     Style::default().fg(ROSE),
                 ),
                 Some(RunOutcome::Paused { round, .. }) => Span::styled(
-                    format!(" ⏸ Paused at T{round} · type :resume or prompt"),
+                    format!(" ⏸ Paused at T{round} · type /resume or prompt"),
                     Style::default().fg(AMBER),
                 ),
                 None => Span::styled(" ○ Idle · Ready for next prompt", Style::default().fg(FG_FAINT)),

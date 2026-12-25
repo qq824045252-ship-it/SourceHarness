@@ -142,23 +142,23 @@ pub struct TimelineChildNode {
     pub entry_idx: Option<usize>,
 }
 
-/// Every `:` command the input line understands, with the argument rule the completion uses.
+/// Every `/` command the input line understands, with the argument rule the completion uses.
 ///
 /// One table feeds both the popup and the `?` cheat sheet, so a new command cannot appear in one
 /// place and be forgotten in the other.
 pub const COMMAND_TABLE: [(&str, &str, bool); 12] = [
-    (":resume", "resume a paused run", false),
-    (":stop", "stop the running turn", false),
-    (":handoff", "hand the context to a fresh run", false),
-    (":copy", "copy the last answer", false),
-    (":sessions", "open the session picker", false),
-    (":new", "start a new session", true),
-    (":switch", "switch to another session", true),
-    (":rename", "rename this session", true),
-    (":title", "set the session title", true),
-    (":archive", "archive this session", false),
-    (":delete", "delete this session", false),
-    (":quit", "leave the TUI", false),
+    ("/resume", "resume a paused run", false),
+    ("/stop", "stop the running turn", false),
+    ("/handoff", "hand the context to a fresh run", false),
+    ("/copy", "copy the last answer", false),
+    ("/sessions", "open the session picker", false),
+    ("/new", "start a new session", true),
+    ("/switch", "switch to another session", true),
+    ("/rename", "rename this session", true),
+    ("/title", "set the session title", true),
+    ("/archive", "archive this session", false),
+    ("/delete", "delete this session", false),
+    ("/quit", "leave the TUI", false),
 ];
 
 /// One row of the completion popup.

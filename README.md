@@ -11,7 +11,7 @@ SourceHarness is a cross-platform (Windows, Linux, macOS) Responses API coding a
   - **Path Safety & `exec` Boundary**: `read`, `edit`, and `write` allow workspace-relative paths and explicit absolute paths while blocking `..` relative escapes and reserved paths (`.git`, `.sourceharness`, `.env`). By design, **`exec` is NOT OS-sandboxed**: it runs native toolchain commands under the current user's permissions with `cwd` set to the workspace root (OS-specific sandboxes like `bwrap`/`seccomp`/`landlock` are explicitly disallowed by `scripts/check_repo_invariants.py` so Windows, Linux, and macOS stay uniform). Do not run untrusted prompts on sensitive hosts without external isolation.
   - `job`: Manages background `exec` jobs (`poll` / `wait` / `kill` / `list`).
 - **Durable SQLite WAL & Guard (`journal.rs`, `inbox.rs`, `guard.rs`)**:
-  - Single-session SQLite database (`sessions/<name>/session.db` in WAL mode with atomic `events` + SHA-256 content-addressed `blobs` tables) supporting concurrent read-only inspection, crash recovery (`--resume`, `--continue`), and interactive chat steering (`:steer`). The formal event contract (schema, inline text vs blob references, prune/replay boundaries) is documented in `docs/journal-schema.md`.
+  - Single-session SQLite database (`sessions/<name>/session.db` in WAL mode with atomic `events` + SHA-256 content-addressed `blobs` tables) supporting concurrent read-only inspection, crash recovery (`--resume`, `--continue`), and interactive chat steering (`/steer`). The formal event contract (schema, inline text vs blob references, prune/replay boundaries) is documented in `docs/journal-schema.md`.
   - Loop guard detecting `REPEATED_FAILURE`, `EDIT_ERROR_STREAK`, and `EXEC_WITHOUT_PROGRESS` while preserving static `instructions`, `tools`, and append-only `input` prefixes for prompt caching.
 - **Responses Transport (`src/transport/`)**:
   - Stateless SSE client over the OpenAI Responses API with `reasoning`, `function_call`, and `function_call_output` replay and incremental terminal streaming.
@@ -57,7 +57,7 @@ source_harness skills check [--root <dir>]
 - Unknown flags are rejected (exit code `2`), and nested subcommands accept flags in any order (e.g. `session --root <dir> list`).
 - Exit codes: `0` ok, `1` runtime error, `2` CLI usage/argument error, `3` configuration/check error, `4` upstream transport/HTTP error, `5` paused (turn limit, loop guard, or user cancel).
 - Disk retention: `source_harness session prune [--dry-run]` defaults to `--days 14 --keep 10 --prune-requests` (reclaiming redundant full-prefix `model_request` blobs inside `session.db` while preserving checkpoints, artifacts, and replayability).
-- Interactive `chat` accepts `:steer <instruction>` to redirect an active run, `:resume` to resume a paused run, and `:quit`/`:exit` to leave.
+- Interactive `chat` accepts `/steer <instruction>` to redirect an active run, `/resume` to resume a paused run, and `/quit`/`/exit` to leave.
 
 ## TUI (single process) & Headless Stdio
 

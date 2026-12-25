@@ -192,12 +192,12 @@ pub(crate) fn handle_key(
             if trimmed.is_empty() {
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":resume" {
+            if trimmed == "/resume" {
                 let _ = backend.send_resume();
                 state.push_system("Resuming session...".to_owned());
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":stop" || trimmed == ":cancel" {
+            if trimmed == "/stop" || trimmed == "/cancel" {
                 if let Err(err) = backend.send_cancel() {
                     state.push_system(format!("✗ cancel failed: {err}"));
                 } else {
@@ -205,11 +205,11 @@ pub(crate) fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":handoff" {
+            if trimmed == "/handoff" {
                 let _ = backend.send_handoff(None);
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":copy" {
+            if trimmed == "/copy" {
                 if let Some(text) = state.latest_assistant_text().map(str::to_owned) {
                     copy_and_report(state, &text);
                 } else {
@@ -217,37 +217,37 @@ pub(crate) fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":sessions" {
+            if trimmed == "/sessions" {
                 open_session_picker(state, backend);
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":new" || trimmed.starts_with(":new ") {
-                let arg = trimmed.strip_prefix(":new").unwrap_or("").trim();
+            if trimmed == "/new" || trimmed.starts_with("/new ") {
+                let arg = trimmed.strip_prefix("/new").unwrap_or("").trim();
                 let name_opt = (!arg.is_empty()).then_some(arg);
                 if let Err(err) = backend.send_new_session(name_opt, None, None) {
                     state.push_system(format!("✗ new session failed: {err}"));
                 }
                 return KeyOutcome::Continue;
             }
-            if let Some(rest) = trimmed.strip_prefix(":switch ") {
+            if let Some(rest) = trimmed.strip_prefix("/switch ") {
                 let target = rest.trim();
                 if target.is_empty() {
-                    state.push_system("Usage: :switch <session-name>".to_owned());
+                    state.push_system("Usage: /switch <session-name>".to_owned());
                 } else if let Err(err) = backend.send_switch_session(target, false) {
                     state.push_system(format!("✗ switch failed: {err}"));
                 }
                 return KeyOutcome::Continue;
             }
-            if let Some(rest) = trimmed.strip_prefix(":rename ") {
+            if let Some(rest) = trimmed.strip_prefix("/rename ") {
                 let new_name = rest.trim();
                 if new_name.is_empty() {
-                    state.push_system("Usage: :rename <new-name>".to_owned());
+                    state.push_system("Usage: /rename <new-name>".to_owned());
                 } else if let Err(err) = backend.send_rename_session(None, new_name) {
                     state.push_system(format!("✗ rename failed: {err}"));
                 }
                 return KeyOutcome::Continue;
             }
-            if let Some(rest) = trimmed.strip_prefix(":title ") {
+            if let Some(rest) = trimmed.strip_prefix("/title ") {
                 let title = rest.trim().to_owned();
                 let patch = MetaPatch {
                     title: Some((!title.is_empty()).then_some(title)),
@@ -258,7 +258,7 @@ pub(crate) fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":archive" {
+            if trimmed == "/archive" {
                 let patch = MetaPatch {
                     archived: Some(true),
                     ..Default::default()
@@ -268,16 +268,16 @@ pub(crate) fn handle_key(
                 }
                 return KeyOutcome::Continue;
             }
-            if let Some(rest) = trimmed.strip_prefix(":delete ") {
+            if let Some(rest) = trimmed.strip_prefix("/delete ") {
                 let target = rest.trim();
                 if target.is_empty() {
-                    state.push_system("Usage: :delete <session-name>".to_owned());
+                    state.push_system("Usage: /delete <session-name>".to_owned());
                 } else if let Err(err) = backend.send_delete_session(target, false) {
                     state.push_system(format!("✗ delete failed: {err}"));
                 }
                 return KeyOutcome::Continue;
             }
-            if trimmed == ":quit" || trimmed == ":exit" {
+            if trimmed == "/quit" || trimmed == "/exit" {
                 return KeyOutcome::Quit;
             }
             if state.is_running()

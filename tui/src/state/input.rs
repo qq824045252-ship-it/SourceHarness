@@ -88,10 +88,10 @@ impl AppState {
         self.sync_file_completion(cursor);
     }
 
-    /// Offers the `:` commands; returns whether the input is a command line at all.
+    /// Offers the `/` commands; returns whether the input is a command line at all.
     fn sync_command_completion(&mut self, cursor: usize) -> bool {
         let head = &self.input[..cursor];
-        if !head.starts_with(':') || head.contains(char::is_whitespace) {
+        if !head.starts_with('/') || head.contains(char::is_whitespace) || head[1..].contains('/') {
             return false;
         }
         // A command typed out in full is not a query for a list of one.

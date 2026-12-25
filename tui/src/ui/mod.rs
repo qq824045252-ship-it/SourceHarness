@@ -137,7 +137,7 @@ fn help_row(key: &str, detail: &str) -> Line<'static> {
     ])
 }
 
-/// The cheat sheet lists the keys that never appear in the chrome, next to every `:` command.
+/// The cheat sheet lists the keys that never appear in the chrome, next to every `/` command.
 fn render_help_overlay(frame: &mut Frame) {
     const GLOBAL: [(&str, &str); 6] = [
         ("Ctrl+S", "session picker"),
