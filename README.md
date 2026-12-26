@@ -104,8 +104,9 @@ source_harness acp [--profile <name>] [--model <m>] [--base-url <url>] [--api-ke
 - Each `session/new` uses the ACP `cwd` as the workspace root, creates a durable
   SourceHarness session there, and merges ACP `mcpServers` over that workspace's
   `mcp.json`. Tools stay the built-in `read`/`edit`/`write`/`exec`/`job`
-  kernel (plus `skill` when skills are discovered); the agent does not call back into ACP `fs/*` or
-  `terminal/*` yet.
+  kernel; discovered skills are loaded through `read(path=...)` on the SKILL.md
+  path shown in the catalog (workspace skill files get a read-only carve-out),
+  and the agent does not call back into ACP `fs/*` or `terminal/*` yet.
 - `session/resume` reopens that durable session in a new process without
   replaying the transcript, so clients that start one ACP process per turn
   (MyBuddy) keep the full journal and model context. A pending cancelled run is

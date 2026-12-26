@@ -489,11 +489,6 @@ fn model_facing_tools_remain_permissive_to_unknown_arguments() {
             def["name"]
         );
     }
-    assert_eq!(
-        crate::skills::SkillRegistry::tool_definition()["parameters"]["additionalProperties"],
-        json!(true),
-        "skill tool schema must keep additionalProperties=true"
-    );
 
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("demo.txt"), "hello\n").unwrap();

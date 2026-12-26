@@ -106,7 +106,7 @@ for line in sys.stdin:
     .unwrap();
 
     // 4. Start a mock Responses API gateway that verifies auto-loaded skill catalog + tools,
-    //    then calls both `skill` and `mcp__local__ping`.
+    //    then loads the skill via `read(path=...)` and calls `mcp__local__ping`.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let gateway = format!("http://{addr}/v1");
@@ -129,14 +129,18 @@ for line in sys.stdin:
     )
     .unwrap();
 
+    let skill_path = skill_dir.join("SKILL.md").to_string_lossy().into_owned();
     let server = thread::spawn(move || {
-        // Turn 1: assert instructions include deploy-check, tools include skill & mcp__local__ping.
+        // Turn 1: assert instructions include deploy-check with its SKILL.md path,
+        // no separate `skill` tool is registered, and `read` + `mcp__local__ping` are present.
         let (mut s1, _) = listener.accept().unwrap();
         let req1 = read_request(&mut s1);
         assert_eq!(req1["model"], "mock-from-home");
         let instructions = req1["instructions"].as_str().unwrap_or("");
         assert!(
-            instructions.contains("deploy-check") && instructions.contains("Verify release checklist"),
+            instructions.contains("deploy-check")
+                && instructions.contains("Verify release checklist")
+                && instructions.contains("SKILL.md"),
             "instructions missing auto-loaded skill: {instructions}"
         );
         let tool_names: Vec<&str> = req1["tools"]
@@ -145,12 +149,13 @@ for line in sys.stdin:
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert!(tool_names.contains(&"skill"), "tools: {tool_names:?}");
+        assert!(!tool_names.contains(&"skill"), "unexpected skill tool: {tool_names:?}");
+        assert!(tool_names.contains(&"read"), "tools: {tool_names:?}");
         assert!(tool_names.contains(&"mcp__local__ping"), "tools: {tool_names:?}");
         send_response(
             s1,
             vec![
-                json!({"type":"function_call","call_id":"c1","name":"skill","arguments":json!({"name":"deploy-check"}).to_string()}),
+                json!({"type":"function_call","call_id":"c1","name":"read","arguments":json!({"path":skill_path}).to_string()}),
                 json!({"type":"function_call","call_id":"c2","name":"mcp__local__ping","arguments":json!({"who":"harness"}).to_string()}),
             ],
         );

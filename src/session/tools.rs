@@ -298,6 +298,18 @@ pub(super) fn file_text_lossy(path: &Path, limit: usize) -> Result<Option<(Vec<u
     Ok(Some((text.into_bytes(), replacements)))
 }
 
+/// Workspace skills live under `<root>/.sourceharness/skills/<name>/SKILL.md`,
+/// a reserved directory for edit/write. The skill catalog tells the model to
+/// load them with `read(path=...)`, so reads get a narrow carve-out while
+/// writes stay blocked.
+fn workspace_skill_file(ctx: &WorkspaceContext, candidate: &Path) -> Option<(PathBuf, String, bool)> {
+    let canonical = crate::workspace::canonicalize_clean(candidate).ok()?;
+    let skills = crate::workspace::canonicalize_clean(&ctx.root().join(".sourceharness").join("skills")).ok()?;
+    if !canonical.starts_with(&skills) || !canonical.is_file() { return None; }
+    let label = ctx.relative_display(&canonical);
+    Some((canonical, label, false))
+}
+
 /// Relative paths and absolute paths inside the workspace stay workspace-scoped;
 /// absolute paths outside the workspace are read-only external documents.
 pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf, String, bool), Value> {
@@ -308,12 +320,18 @@ pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf
                 "External files must be read with an absolute path (not a relative '..' path).",
             ));
         }
+        if let Some(found) = workspace_skill_file(ctx, &ctx.root().join(path)) {
+            return Ok(found);
+        }
         let (file, label) = workspace_path(ctx, path, ResolvePath::Existing)?;
         return Ok((file, label, false));
     }
     let canonical = crate::workspace::canonicalize_clean(Path::new(path))
         .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?;
     if let Ok(rel) = canonical.strip_prefix(ctx.root()) {
+        if let Some(found) = workspace_skill_file(ctx, &canonical) {
+            return Ok(found);
+        }
         let rel_str = if rel.as_os_str().is_empty() { ".".to_owned() } else { rel.to_string_lossy().replace('\\', "/") };
         let (file, label) = workspace_path(ctx, &rel_str, ResolvePath::Existing)?;
         return Ok((file, label, false));

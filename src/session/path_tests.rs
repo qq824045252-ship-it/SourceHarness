@@ -118,6 +118,27 @@ fn edit_and_write_allow_absolute_paths_outside_workspace_while_blocking_relative
 }
 
 #[test]
+fn read_allows_workspace_skill_files_while_edit_and_write_stay_blocked() {
+    let root = tempfile::tempdir().unwrap();
+    let skill = root.path().join(".sourceharness/skills/demo");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "---\nname: demo\ndescription: Demo.\n---\nBODY\n").unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness/sessions/skill")).unwrap();
+
+    let relative = read(&ctx, &mut journal, 1, &json!({"path": ".sourceharness/skills/demo/SKILL.md"})).unwrap();
+    assert_eq!(relative["status"], "ok", "{relative}");
+    assert!(relative["content"].as_str().unwrap().contains("BODY"), "{relative}");
+
+    let absolute = skill.join("SKILL.md").to_string_lossy().into_owned();
+    let abs = read(&ctx, &mut journal, 1, &json!({"path": absolute})).unwrap();
+    assert_eq!(abs["status"], "ok", "{abs}");
+
+    let blocked = edit(&ctx, &mut journal, ".sourceharness/skills/demo/SKILL.md", "BODY", "CHANGED");
+    assert_eq!(blocked["code"], "INVALID_PATH", "{blocked}");
+}
+
+#[test]
 fn edit_and_write_reject_reserved_directories_by_absolute_path() {
     let root = tempfile::tempdir().unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();

@@ -105,7 +105,7 @@
     <span class="chip">语言 <b>Rust 2021</b></span>
     <span class="chip">Crate <b>source_harness + tui</b></span>
     <span class="chip">内核 <b>src/session</b></span>
-    <span class="chip">模型工具 <b>5 个</b>（+ 条件 skill）</span>
+    <span class="chip">模型工具 <b>5 个</b></span>
     <span class="chip">许可证 <b>MIT</b></span>
     <span class="chip">依赖 <b>diffy · regex · rusqlite · serde · sha2 · ureq</b></span>
   </div>
@@ -262,7 +262,7 @@
         <td>SSE 流解析：<code>reasoning</code> / <code>function_call</code> / <code>function_call_output</code>
             的增量与回放；<code>SseObserver</code> 支持边收边显示</td></tr>
     <tr><td class="file">skills.rs</td>
-        <td>Agent Skills 发现与加载：<code>~/.sourceharness/skills</code> &lt; <code>~/.agents/skills</code> &lt; 工作区目录、0 依赖 frontmatter 解析、<code>x-cli-bin</code> 激活期探活、工作区白黑名单隔离与 <code>warnings</code> 通道</td></tr>
+        <td>Agent Skills 发现与加载：<code>~/.sourceharness/skills</code> &lt; <code>~/.agents/skills</code> &lt; 工作区目录、0 依赖 frontmatter 解析、目录注入 SKILL.md 路径（由 <code>read</code> 加载）、工作区白黑名单隔离与 <code>warnings</code> 通道</td></tr>
     <tr><td class="file">mcp.rs</td>
         <td>MCP 三层配置结算（全局 &lt; 工作区 <code>inherit_global</code>/<code>enable</code>/<code>disable</code> &lt; ACP <code>extra_mcp</code>）、stdio 子进程与 Streamable HTTP 客户端</td></tr>
   </tbody>
@@ -297,7 +297,7 @@
 <b>无锁并发读</b>让 TUI / <code>history</code> / 导出脚本在会话运行时安全读取。</p>
 
 <h2>5. 工具边界与设计取舍</h2>
-<p>v4.0 起内核刻意保持最小：模型只看到 <code>read</code> / <code>edit</code> / <code>write</code> / <code>exec</code> / <code>job</code>（发现 skill 时再加 <code>skill</code>）。
+<p>v4.0 起内核刻意保持最小：模型只看到 <code>read</code> / <code>edit</code> / <code>write</code> / <code>exec</code> / <code>job</code>（发现的 skill 通过 <code>read(path=...)</code> 加载）。
 <code>validate</code>、<code>rollback</code>、<code>fork</code>、<code>branch</code>、<code>orchestrate</code>、<code>worker</code> 与全工作区快照均已移除，
 会话不再在打开、每轮或 <code>exec</code> 前后遍历工作区；模型看命令改了什么文件继续依靠 <code>git status</code> / <code>git diff</code>。
 <code>edit</code> 的单文件哈希校验（<code>REVISION_CONFLICT</code>）仍提供写入前的并发保护。</p>

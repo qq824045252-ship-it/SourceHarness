@@ -9,20 +9,19 @@
 //!
 //! To preserve the append-only static prompt prefix for KV-cache hits,
 //! the skill catalog is sorted deterministically by name and appended once to the static
-//! instructions; full `SKILL.md` bodies and bundled files are loaded on demand via the
-//! `skill` tool. Non-compliant skills are still loaded leniently, with diagnostics
+//! instructions with each skill's `SKILL.md` path; full `SKILL.md` bodies and bundled
+//! files are loaded on demand via the `read` tool. Non-compliant skills are still loaded
+//! leniently, with diagnostics
 //! surfaced through `warnings()` rather than injected into system instructions.
 
 use crate::budget::truncate_utf8_bytes;
 use crate::config::{global_config_dir, user_home_dir, RuntimeLimits};
 use crate::workspace::canonicalize_clean;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const MAX_CATALOG_DESC_BYTES: usize = 600;
 const MAX_SKILL_NAME_LEN: usize = 64;
@@ -240,18 +239,22 @@ impl SkillRegistry {
         format!("{:x}", hasher.finalize())
     }
 
-    /// Appends a deterministic skill catalog to the base system instructions.
-    /// Returns `base` verbatim when no skills are installed.
+    /// Appends a deterministic skill catalog with each skill's `SKILL.md` path
+    /// to the base system instructions. Returns `base` verbatim when no skills
+    /// are installed.
     pub fn format_instructions(&self, base: &str) -> String {
         if self.entries.is_empty() {
             return base.to_owned();
         }
         let mut out = String::from(base);
-        out.push_str("\n\nAvailable skills (if a skill matches the user's request, call `skill(name=\"...\")` to load its full SKILL.md instructions before proceeding):");
+        out.push_str("\n\nAvailable skills (if a skill matches the user's request, call `read(path=\"...\")` on its SKILL.md path below before proceeding; relative paths referenced inside SKILL.md resolve from that file's directory):");
         for entry in self.entries.values() {
             let (desc, clipped) = truncate_utf8_bytes(&entry.description, MAX_CATALOG_DESC_BYTES);
             out.push_str("\n- ");
             out.push_str(&entry.name);
+            out.push_str(" (`");
+            out.push_str(&entry.skill_file.to_string_lossy());
+            out.push_str("`)");
             if !desc.is_empty() {
                 out.push_str(": ");
                 out.push_str(desc);
@@ -262,125 +265,6 @@ impl SkillRegistry {
         }
         out
     }
-
-    /// Tool definition for loading skills on demand.
-    pub fn tool_definition() -> Value {
-        json!({
-            "type": "function",
-            "name": "skill",
-            "description": "Load the full SKILL.md instructions for an available skill, or read a relative supporting file inside that skill's directory.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "Skill name from the available skills list."},
-                    "path": {"type": "string", "description": "Optional relative path inside the skill directory (defaults to SKILL.md)."}
-                },
-                "required": ["name"],
-                "additionalProperties": true
-            }
-        })
-    }
-
-    /// Reads either `SKILL.md` or a contained relative file inside a skill directory.
-    pub fn read_skill(&self, args: &Value, max_file_bytes: usize) -> Result<SkillReadOutput, Value> {
-        let path_env = std::env::var_os("PATH");
-        self.read_skill_with_path_env(args, max_file_bytes, path_env.as_deref())
-    }
-
-    pub fn read_skill_with_path_env(
-        &self,
-        args: &Value,
-        max_file_bytes: usize,
-        path_env: Option<&OsStr>,
-    ) -> Result<SkillReadOutput, Value> {
-        #[derive(Deserialize)]
-        struct SkillArgs {
-            name: String,
-            path: Option<String>,
-        }
-        let parsed: SkillArgs = serde_json::from_value(args.clone()).map_err(|err| {
-            json!({"status": "error", "code": "INVALID_ARGUMENT", "reason": err.to_string()})
-        })?;
-        let name = parsed.name.trim();
-        let Some(entry) = self.entries.get(name) else {
-            let available = self.entries.keys().cloned().collect::<Vec<_>>().join(", ");
-            return Err(json!({
-                "status": "error",
-                "code": "UNKNOWN_SKILL",
-                "reason": format!("Unknown skill `{name}`. Available skills: {available}")
-            }));
-        };
-        let requested_subpath = parsed.path.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let is_skill_activation = requested_subpath.is_none()
-            || requested_subpath.is_some_and(|p| p.eq_ignore_ascii_case("SKILL.md"));
-        let target = match requested_subpath {
-            None => entry.skill_file.clone(),
-            Some(rel) => resolve_contained_skill_path(&entry.dir, rel)?,
-        };
-        let meta = fs::metadata(&target).map_err(|err| {
-            json!({
-                "status": "error",
-                "code": "FILE_NOT_FOUND",
-                "reason": format!("Skill file unavailable: {err}")
-            })
-        })?;
-        if !meta.is_file() {
-            return Err(json!({
-                "status": "error",
-                "code": "INVALID_PATH",
-                "reason": "Requested skill path is not a regular file."
-            }));
-        }
-        if meta.len() as usize > max_file_bytes {
-            return Err(json!({
-                "status": "error",
-                "code": "FILE_TOO_LARGE",
-                "reason": format!("Skill file exceeds max_file_bytes ({max_file_bytes} bytes).")
-            }));
-        }
-        let content = fs::read_to_string(&target).map_err(|err| {
-            json!({
-                "status": "error",
-                "code": "READ_ERROR",
-                "reason": format!("Failed to read skill file as UTF-8: {err}")
-            })
-        })?;
-        let warning = if is_skill_activation {
-            entry.cli_bin.as_deref().and_then(|bin| {
-                if binary_on_path(bin, path_env) {
-                    None
-                } else {
-                    Some(format!(
-                        "WARNING: CLI binary `{bin}` declared by skill `{}` (`x-cli-bin`) was not found in PATH.",
-                        entry.name
-                    ))
-                }
-            })
-        } else {
-            None
-        };
-        let display_rel = target
-            .strip_prefix(&entry.dir)
-            .unwrap_or(&target)
-            .to_string_lossy()
-            .replace('\\', "/");
-        Ok(SkillReadOutput {
-            skill: entry.name.clone(),
-            skill_dir: entry.dir.to_string_lossy().into_owned(),
-            relative_path: display_rel,
-            content,
-            warning,
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SkillReadOutput {
-    pub skill: String,
-    pub skill_dir: String,
-    pub relative_path: String,
-    pub content: String,
-    pub warning: Option<String>,
 }
 
 fn scan_dir_into(
@@ -506,57 +390,6 @@ fn validate_skill_compliance(
     warnings
 }
 
-fn binary_on_path(bin: &str, path_env: Option<&OsStr>) -> bool {
-    let candidate = Path::new(bin);
-    if candidate.is_absolute() || candidate.components().count() > 1 {
-        return is_executable_file(candidate);
-    }
-    let Some(path_var) = path_env else {
-        return false;
-    };
-    #[cfg(windows)]
-    let exts: Vec<String> = {
-        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_owned());
-        raw.split(';')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    for dir in std::env::split_paths(path_var) {
-        let direct = dir.join(bin);
-        if is_executable_file(&direct) {
-            return true;
-        }
-        #[cfg(windows)]
-        if candidate.extension().is_none() {
-            for ext in &exts {
-                if is_executable_file(&dir.join(format!("{bin}{ext}"))) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn find_skill_file(dir: &Path) -> Option<PathBuf> {
     let upper = dir.join("SKILL.md");
     if upper.is_file() {
@@ -577,41 +410,6 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
-}
-
-fn resolve_contained_skill_path(skill_dir: &Path, rel: &str) -> Result<PathBuf, Value> {
-    let rel_path = Path::new(rel);
-    let safe = rel_path.components().all(|c| match c {
-        Component::CurDir => true,
-        Component::Normal(n) => {
-            let s = n.to_string_lossy();
-            !s.contains([':', '\\']) && !s.ends_with(['.', ' '])
-        }
-        _ => false,
-    });
-    if rel.is_empty() || !safe {
-        return Err(json!({
-            "status": "error",
-            "code": "INVALID_PATH",
-            "reason": "Use a relative path inside the skill directory."
-        }));
-    }
-    let candidate = skill_dir.join(rel_path);
-    let canonical = canonicalize_clean(&candidate).map_err(|err| {
-        json!({
-            "status": "error",
-            "code": "FILE_NOT_FOUND",
-            "reason": format!("Skill path not found: {err}")
-        })
-    })?;
-    if !canonical.starts_with(skill_dir) {
-        return Err(json!({
-            "status": "error",
-            "code": "INVALID_PATH",
-            "reason": "Resolved path leaves the skill directory."
-        }));
-    }
-    Ok(canonical)
 }
 
 struct LineSlice<'a> {
@@ -1065,34 +863,15 @@ mod tests {
         assert_eq!(beta.description, "Multi-line beta description");
 
         let prompt = reg.format_instructions("Base.");
-        assert!(prompt.contains("- alpha: Workspace override alpha"));
-        assert!(prompt.contains("- beta: Multi-line beta description"));
-    }
-
-    #[test]
-    fn reads_skill_body_and_blocks_path_traversal() {
-        let global = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let dir = global.path().join("skills/demo");
-        fs::create_dir_all(dir.join("refs")).unwrap();
-        fs::write(dir.join("SKILL.md"), "# Demo\nFollow these steps.").unwrap();
-        fs::write(dir.join("refs/guide.md"), "Extra reference").unwrap();
-        fs::write(global.path().join("secret.txt"), "top secret").unwrap();
-
-        let reg = SkillRegistry::load_with_global(ws.path(), Some(global.path()));
-        let main = reg.read_skill(&json!({"name": "demo"}), 1024 * 1024).unwrap();
-        assert!(main.content.contains("Follow these steps."));
-        assert_eq!(main.relative_path, "SKILL.md");
-
-        let sub = reg
-            .read_skill(&json!({"name": "demo", "path": "refs/guide.md"}), 1024 * 1024)
-            .unwrap();
-        assert_eq!(sub.content, "Extra reference");
-
-        let escaped = reg
-            .read_skill(&json!({"name": "demo", "path": "../../secret.txt"}), 1024 * 1024)
-            .unwrap_err();
-        assert_eq!(escaped["code"], "INVALID_PATH");
+        assert!(prompt.contains("read(path="), "{prompt}");
+        assert!(prompt.contains(&format!(
+            "- alpha (`{}`): Workspace override alpha",
+            alpha.skill_file.to_string_lossy()
+        )), "{prompt}");
+        assert!(prompt.contains(&format!(
+            "- beta (`{}`): Multi-line beta description",
+            beta.skill_file.to_string_lossy()
+        )), "{prompt}");
     }
 
     #[test]
@@ -1230,57 +1009,6 @@ mod tests {
         );
         assert!(filtered.get("blocked").is_none());
         assert!(filtered.get("global-only").is_some());
-    }
-
-    #[test]
-    fn x_cli_bin_warns_only_at_activation_and_never_drifts_revision() {
-        let ws = tempfile::tempdir().unwrap();
-        let bin_dir = tempfile::tempdir().unwrap();
-        let skill_dir = ws.path().join(".sourceharness/skills/office-cli");
-        fs::create_dir_all(&skill_dir).unwrap();
-        fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: office-cli\ndescription: Run officecli for docx/xlsx.\nmetadata:\n  x-cli-bin: \"my-niche-cli\"\n---\nUse my-niche-cli.\n",
-        )
-        .unwrap();
-
-        let reg = SkillRegistry::load_with_dirs(ws.path(), None, None, &SkillFilter::default());
-        assert_eq!(reg.len(), 1);
-        assert!(reg.warnings().is_empty(), "{:?}", reg.warnings());
-        let rev_before = reg.revision();
-
-        // Missing on empty PATH -> warning on activation, still loads body cleanly.
-        let empty_path = OsStr::new("");
-        let out_missing = reg
-            .read_skill_with_path_env(&json!({"name": "office-cli"}), 1024 * 1024, Some(empty_path))
-            .unwrap();
-        assert!(
-            out_missing
-                .warning
-                .as_deref()
-                .is_some_and(|w| w.contains("my-niche-cli") && w.contains("PATH")),
-            "expected PATH warning, got: {:?}",
-            out_missing.warning
-        );
-        assert!(out_missing.content.contains("Use my-niche-cli."));
-
-        // Present on PATH -> no warning, and revision stays identical.
-        let fake_bin = bin_dir.path().join("my-niche-cli");
-        fs::write(&fake_bin, "#!/bin/sh\necho ok\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let out_present = reg
-            .read_skill_with_path_env(
-                &json!({"name": "office-cli"}),
-                1024 * 1024,
-                Some(bin_dir.path().as_os_str()),
-            )
-            .unwrap();
-        assert!(out_present.warning.is_none(), "{:?}", out_present.warning);
-        assert_eq!(reg.revision(), rev_before, "revision must not depend on PATH");
     }
 
     #[test]

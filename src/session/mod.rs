@@ -331,9 +331,6 @@ impl Session {
 
     pub(super) fn tool_definitions(&self) -> Vec<Value> {
         let mut defs = compact::definitions(&self.limits);
-        if !self.skills.is_empty() {
-            defs.push(SkillRegistry::tool_definition());
-        }
         defs.extend(self.mcp.tool_definitions());
         defs
     }
@@ -1101,7 +1098,6 @@ impl Session {
             ("exec", Ok(args)) => exec::run(&self.ctx, &mut self.journal, run, &call.operation, args, observer, Some(self.cancel.as_ref()), &self.limits)?,
             ("job", Ok(args)) => self.handle_job(run, args)?,
             ("edit" | "write", Ok(args)) => compact::modify(&self.ctx, &mut self.journal, run, &call.operation, &call.name, args)?,
-            ("skill", Ok(args)) if !self.skills.is_empty() => self.execute_skill(run, &call.operation, args)?,
             (name, Ok(args)) if self.mcp.has_tool(name) => self.execute_mcp(run, &call.operation, name, args)?,
             _ => json!({"status":"error","code":"UNKNOWN_TOOL","reason":"Use an available tool."}),
         };
@@ -1354,31 +1350,6 @@ impl Session {
                 "total_bytes": total_bytes,
                 "total_lines": total_lines
             }))
-        }
-    }
-
-    fn execute_skill(&mut self, run: usize, operation: &str, args: &Value) -> Result<Value, String> {
-        match self.skills.read_skill(args, self.limits.max_file_bytes) {
-            Ok(read) => {
-                let text = match read.warning {
-                    Some(warn) => format!(
-                        "# Skill: {} ({})\nSkill dir: {}\n\n{warn}\n\n{}",
-                        read.skill, read.relative_path, read.skill_dir, read.content
-                    ),
-                    None => format!(
-                        "# Skill: {} ({})\nSkill dir: {}\n\n{}",
-                        read.skill, read.relative_path, read.skill_dir, read.content
-                    ),
-                };
-                let source = json!({
-                    "kind": "skill",
-                    "skill": read.skill,
-                    "path": read.relative_path,
-                    "operation": operation
-                });
-                self.fold_text_output(run, source, text)
-            }
-            Err(err_val) => Ok(err_val),
         }
     }
 
