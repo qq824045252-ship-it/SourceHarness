@@ -58,7 +58,7 @@ pub(super) enum Launch<'a> {
 /// Unwraps standard POSIX shell wrappers (`bash`/`sh` with `-c`/`-lc`/`-cl`)
 /// into their inner script so `runner::run` routes every shell invocation
 /// through one dispatch boundary (`mini_shell` -> Git Bash -> `cmd` on Windows,
-/// `/bin/sh` on Unix) instead of letting `Launch::Direct` bypass `mini_shell`
+/// `bash`/`/bin/sh` on Unix) instead of letting `Launch::Direct` bypass `mini_shell`
 /// or fall into Windows' WSL2 `System32\bash.exe` shim.
 pub(super) fn unwrap_posix_shell_launch<'a>(program: &Path, args: &'a [String]) -> Option<&'a str> {
     if args.len() != 2 {
@@ -337,7 +337,7 @@ pub(super) fn run(spec: &mut RunSpec<'_>) -> Result<RunOutcome, String> {
             }
             #[cfg(not(windows))]
             {
-                (shell_command(command), "sh")
+                unix_shell_command(command)
             }
         }
         Launch::Direct { program, args } => {
@@ -500,7 +500,7 @@ pub(super) fn start(spec: &mut RunSpec<'_>) -> Result<BackgroundJob, String> {
             }
             #[cfg(not(windows))]
             {
-                (shell_command(command), "sh")
+                unix_shell_command(command)
             }
         }
         Launch::Direct { program, args } => {
@@ -535,21 +535,27 @@ pub(super) fn start(spec: &mut RunSpec<'_>) -> Result<BackgroundJob, String> {
     })
 }
 
+#[cfg(unix)]
+fn unix_shell_command(command: &str) -> (Command, &'static str) {
+    for path in ["/bin/bash", "/usr/bin/bash"] {
+        if Path::new(path).is_file() {
+            let mut cmd = Command::new(path);
+            cmd.args(["-c", command]);
+            return (cmd, "bash");
+        }
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", command]);
+    (cmd, "sh")
+}
+
+#[cfg(windows)]
 fn shell_command(command: &str) -> Command {
-    #[cfg(unix)]
-    {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", command]);
-        cmd
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/D", "/S", "/C"]);
-        cmd.raw_arg(format!("\"{command}\""));
-        cmd
-    }
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/D", "/S", "/C"]);
+    cmd.raw_arg(format!("\"{command}\""));
+    cmd
 }
 
 #[cfg(windows)]
@@ -1221,6 +1227,31 @@ mod tests {
             assert_eq!(out.exit_code, Some(0), "{:?}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_prefers_bash_over_posix_sh() {
+        if !Path::new("/bin/bash").is_file() && !Path::new("/usr/bin/bash").is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Process substitution `<(...)` fails under `/bin/sh` even when `/bin/sh` symlinks to bash (POSIX mode).
+        let out = run(&mut RunSpec {
+            launch: Launch::Shell("cat <(printf 'bash-ok')"),
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(20),
+            stdin: None,
+            stream_limit: 64 * 1024,
+            env_overrides: &[],
+            cancel: None,
+            on_progress: None,
+        })
+        .unwrap();
+        assert_eq!(out.backend, "bash");
+        assert_eq!(out.exit_code, Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "bash-ok");
     }
 
     #[test]

@@ -203,6 +203,7 @@ fn non_windows_exec_description_is_posix_sh() {
     let defs = compact::definitions(&crate::config::RuntimeLimits::default());
     let exec = defs.iter().find(|def| def["name"] == "exec").unwrap();
     let desc = exec["description"].as_str().unwrap();
+    assert!(desc.contains("bash"), "{desc}");
     assert!(desc.contains("/bin/sh"), "{desc}");
     assert!(desc.contains("automatically stripped"), "{desc}");
     assert!(!desc.contains("allow_large_scan"), "{desc}");
