@@ -1621,4 +1621,42 @@ mod tests {
         assert!(seed.contains("TURN_20_MARKER"), "newest user turn must survive overflow truncation: {seed}");
         assert!(!seed.contains("TURN_01_MARKER"), "oldest steering entry should be dropped first: {seed}");
     }
+
+    #[test]
+    fn handoff_strips_orca_carryover_wrapper_and_pins_latest_request() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = open(root.path());
+        let carryover = "[Conversation context carried over from an earlier agent in this chat]\n[user] 你好\n[assistant] 你好！\n[user unsent] 合并所有gittree分支并清理，只保留主线。\n[End of prior conversation context. Respond to the user's message below.]\n\n合并所有gittree分支并清理，只保留主线。";
+        session.journal.append(1, "user", json!({"text": carryover, "profile": {}})).unwrap();
+        session.journal.append(2, "user", json!({"text": "linux下截图卡爆了", "profile": {}})).unwrap();
+        session.journal.append(3, "user", json!({"text": "后台图标怎么没了", "profile": {}})).unwrap();
+
+        let cp = session.checkpoint().unwrap();
+        record(&mut session, &cp, HandoffTrigger::Manual, None, false, None, None).unwrap();
+        let seed = seed_text(&session);
+        assert!(!seed.contains("[Conversation context carried over"), "carryover preamble must be stripped: {seed}");
+        assert!(!seed.contains("[user unsent]"), "unsent draft marker must be stripped: {seed}");
+        assert!(!seed.contains("Respond to the user's message below."), "stale directive must be stripped: {seed}");
+        assert!(seed.contains("# Original Task
+合并所有gittree分支并清理，只保留主线。"), "{seed}");
+        let current_idx = seed.find("# Current User Request
+").expect("missing Current User Request section");
+        assert!(seed[current_idx..].contains("后台图标怎么没了"), "latest user message must be pinned at end: {seed}");
+    }
+
+    #[test]
+    fn carryover_wrapper_without_tail_does_not_resurrect_unsent_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = open(root.path());
+        let wrapper_only = "[Conversation context carried over from an earlier agent in this chat]\n[user] 你好\n[user unsent] 草稿DRAFT_SHOULD_NOT_SURVIVE\n[End of prior conversation context. Respond to the user's message below.]";
+        session.journal.append(1, "user", json!({"text": wrapper_only, "profile": {}})).unwrap();
+        session.journal.append(2, "user", json!({"text": "真正的任务", "profile": {}})).unwrap();
+
+        let cp = session.checkpoint().unwrap();
+        record(&mut session, &cp, HandoffTrigger::Manual, None, false, None, None).unwrap();
+        let seed = seed_text(&session);
+        assert!(!seed.contains("DRAFT_SHOULD_NOT_SURVIVE"), "tail-less wrapper must be dropped: {seed}");
+        assert!(!seed.contains("[user unsent]"), "unsent draft marker must be stripped: {seed}");
+        assert!(seed.contains("# Original Task\n真正的任务"), "next real user message takes over as the task: {seed}");
+    }
 }

@@ -221,6 +221,28 @@ pub(super) fn kernel_facts(session: &mut Session, cp: &Checkpoint, from_event: u
     })
 }
 
+/// Strip Orca's one-shot agent-switch carry-over preamble (`[Conversation context carried over...]`
+/// through `[End of prior conversation context. ...]`) so stale `[user unsent]` drafts and
+/// `Respond to the user's message below.` directives are never replayed inside `# Original Task`
+/// after a later handoff.
+fn strip_carryover_wrapper(text: &str) -> &str {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("[Conversation context carried over") {
+        return trimmed;
+    }
+    const END_MARKER: &str = "[End of prior conversation context.";
+    let Some(marker_pos) = trimmed.find(END_MARKER) else {
+        return trimmed;
+    };
+    let after_marker = &trimmed[marker_pos + END_MARKER.len()..];
+    let Some(close_bracket) = after_marker.find(']') else {
+        return trimmed;
+    };
+    // A pure switch wrapper carries nothing the next epoch needs: returning the empty tail
+    // lets callers drop the event entirely instead of resurrecting its `[user unsent]` draft.
+    after_marker[close_bracket + 1..].trim()
+}
+
 /// Collect the root user prompt and every subsequent user/steer instruction across the session
 /// chronologically (covering both `--continue` links and multi-turn `Start::Prompt` chats).
 fn extract_prompts_and_steering(events: &[Event], active_run: usize) -> Result<(String, Vec<String>), String> {
@@ -238,12 +260,16 @@ fn extract_prompts_and_steering(events: &[Event], active_run: usize) -> Result<(
                 if event.data["continuation"].is_object() {
                     if let Some(corr) = event.data["continuation"]["correction"]
                         .as_str()
-                        .map(str::trim)
+                        .map(strip_carryover_wrapper)
                         .filter(|s| !s.is_empty())
                     {
                         followups.push(corr.to_owned());
                     }
-                } else if let Some(text) = event.data["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                } else if let Some(text) = event.data["text"]
+                    .as_str()
+                    .map(strip_carryover_wrapper)
+                    .filter(|s| !s.is_empty())
+                {
                     if original.is_none() {
                         original = Some(text.to_owned());
                     } else {
@@ -252,7 +278,11 @@ fn extract_prompts_and_steering(events: &[Event], active_run: usize) -> Result<(
                 }
             }
             "steer" => {
-                if let Some(text) = event.data["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(text) = event.data["text"]
+                    .as_str()
+                    .map(strip_carryover_wrapper)
+                    .filter(|s| !s.is_empty())
+                {
                     followups.push(text.to_owned());
                 }
             }
@@ -260,7 +290,7 @@ fn extract_prompts_and_steering(events: &[Event], active_run: usize) -> Result<(
         }
     }
     let root_prompt = original.unwrap_or_else(|| {
-        active_user.data["text"].as_str().unwrap_or_default().trim().to_owned()
+        strip_carryover_wrapper(active_user.data["text"].as_str().unwrap_or_default()).to_owned()
     });
     let total = followups.len();
     let capped = followups
@@ -894,6 +924,12 @@ fn compose(
         out.push_str(" (event ");
         out.push_str(&anchor.event_seq.to_string());
         out.push_str(")\n");
+    }
+    if let Some(current) = steering.last().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        out.push_str("\n# Current User Request\n");
+        out.push_str("(Respond to this latest user message; earlier messages under # Original Task and # User Corrections are historical context unless still open.)\n");
+        out.push_str(current);
+        out.push('\n');
     }
     out
 }
