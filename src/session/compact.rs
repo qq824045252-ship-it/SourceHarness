@@ -15,7 +15,7 @@ macro_rules! instructions_with_host {
             "Inspect relevant context before changing anything, and verify changes with builds, tests, or concrete checks when applicable. ",
             "Batch independent read-only inspections in parallel in a single turn. ",
             "Prefer read for reading live files (workspace or absolute external paths), batch-reading known files (paths=[...]), directory listing, workspace search (pattern), inspecting result_ref/history, and checking exact line numbers, line endings, and revisions before edit. ",
-            "Use exec for builds, tests, git, CLI tools, and scripts, and avoid unsolicited live-desktop GUI/window/cursor manipulation or full-screen screenshots unless requested by the user. ",
+            "Use exec for builds, tests, git, and CLI tools, and avoid unsolicited live-desktop GUI/window/cursor manipulation or full-screen screenshots unless requested by the user. ",
             "Use edit for targeted changes to existing files and write for new files or full rewrites; clean up any temporary files you create. ",
             "If the user requests a strict output format, match it exactly; otherwise respond concisely with what changed and what was verified.",
             $host
@@ -52,22 +52,18 @@ pub(super) fn definitions(limits: &RuntimeLimits) -> Vec<Value> {
     let max_timeout = limits.exec_max_timeout_seconds.max(1);
     let default_timeout = limits.exec_default_timeout_seconds.clamp(1, max_timeout);
     #[cfg(windows)]
-    let exec_desc = "Run a command in the workspace. Supply command (preferred: POSIX shell string executed by the built-in cross-platform shell with chains, pipes, redirections, ~, and globs). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\"). Set background=true for long builds/tests; it returns a job id to poll with the job tool. Piping cargo test/nextest, pytest, or unittest through head/tail is automatically stripped so exec can distill full suite summaries; other cargo subcommands piped into head stay untouched. A receipt's pipeline_stage_failures lists stages whose failure was masked by a later exit 0.";
+    let exec_desc = "Run a shell command in the workspace (builds, tests, git, CLI tools) via the built-in cross-platform POSIX shell with chains, pipes, redirections, ~, and globs. Pass optional stdin when a command reads standard input. Use edit or write for direct file changes. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Piping cargo test/nextest, pytest, or unittest through head/tail is automatically stripped so exec can distill full suite summaries; other cargo subcommands piped into head stay untouched. A receipt's pipeline_stage_failures lists stages whose failure was masked by a later exit 0.";
     #[cfg(not(windows))]
-    let exec_desc = "Run a command in the workspace. Supply command (preferred: shell string executed by bash (falling back to /bin/sh) with chains, pipes, redirections, ~, and globs). Pass optional stdin (e.g. command=\"python -\", stdin=\"...\"). Set background=true for long builds/tests; it returns a job id to poll with the job tool. Piping cargo test/nextest, pytest, or unittest through head/tail is automatically stripped so exec can distill full suite summaries; other cargo subcommands piped into head stay untouched.";
+    let exec_desc = "Run a shell command in the workspace (builds, tests, git, CLI tools) via bash (falling back to /bin/sh) with chains, pipes, redirections, ~, and globs. Pass optional stdin when a command reads standard input. Use edit or write for direct file changes. Set background=true for long builds/tests; it returns a job id to poll with the job tool. Piping cargo test/nextest, pytest, or unittest through head/tail is automatically stripped so exec can distill full suite summaries; other cargo subcommands piped into head stay untouched.";
     let mut definitions = vec![
-        // `read` leads: inspection is the first step of nearly every task, and
-        // the order the tools are offered in nudges that choice.
+        // `read` -> `edit` -> `write` lead before `exec`: the order tools are
+        // offered in nudges the model to inspect and edit files directly rather
+        // than reaching for shell scripts first.
         definition("read", "Read a live file with exact line numbers and line endings (lf/crlf) before edit (workspace path or absolute external path), batch up to 32 known files via paths (each entry may append :start-end for its own line range, e.g. paths=[\"src/a.rs:10-20\",\"src/b.rs:30-40\"]; shared start_line/end_line/force apply as defaults), inspect a local image (.png/.jpg/.webp) visually, read a saved result_ref, or pass history=true to view recorded edits and exec receipts. Unchanged live reads already in context return a compact pointer unless force=true. Also supports directory listing (path=\".\") and text search (pattern, regex, ignore_case, context_lines).",
             json!({"path":text,"paths":{"type":"array","items":text,"minItems":1,"maxItems":MAX_READ_PATHS},
                 "result_ref":text,"pattern":text,"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},
                 "context_lines":{"type":"integer","minimum":0,"maximum":5},"force":{"type":"boolean"},
                 "history":{"type":"boolean"},"start_line":line,"end_line":line,"start_byte":byte,"end_byte":byte}), &[]),
-        definition("exec", exec_desc,
-            json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
-                "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
-                "background":{"type":"boolean"},
-                "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
         definition("edit", "Apply exact, non-overlapping replacements to an existing file (workspace path or absolute external path, via path + changes), or atomically update multiple files together via files=[{path, changes}] (all-or-nothing preflight). Prefer edit over write for modifying existing files. Each old_text must appear once. Existing line endings (CRLF or LF) are preserved, so edit is the safe tool for Windows files.",
             json!({"path":text,
                 "changes":{"type":"array","items":{"type":"object","properties":{"old_text":text,"new_text":text},"required":["old_text","new_text"]}},
@@ -76,6 +72,11 @@ pub(super) fn definitions(limits: &RuntimeLimits) -> Vec<Value> {
                     },"required":["path","changes"]}}}), &[]),
         definition("write", "Create a new UTF-8 file or replace a file completely (workspace path or absolute external path). Prefer edit for targeted updates to existing files.",
             json!({"path":text,"content":text}), &["path","content"]),
+        definition("exec", exec_desc,
+            json!({"command":{"type":"string","maxLength":exec::MAX_COMMAND_BYTES},
+                "stdin":{"type":"string","maxLength":exec::MAX_STDIN_BYTES},
+                "background":{"type":"boolean"},
+                "timeout_seconds":{"type":"integer","minimum":1,"maximum":max_timeout,"default":default_timeout}}), &[]),
     ];
     definitions.push(definition("job", &format!("Manage background exec jobs started with background=true. action=poll returns a finished command's output or its current runtime; action=wait waits up to timeout_seconds (default 30, max {JOB_WAIT_MAX_SECONDS}); action=kill terminates the process tree; action=list shows running jobs. A finished job returns its full receipt once; later poll/wait calls replay an idempotent summary that points at the same result_ref, across session restarts too."),
         json!({"id":text,"action":{"type":"string","enum":["poll","wait","kill","list"]},"timeout_seconds":{"type":"integer","minimum":1,"maximum":JOB_WAIT_MAX_SECONDS}}), &["action"]));
@@ -1217,5 +1218,17 @@ mod tests {
         assert!(!INSTRUCTIONS.contains("avoid cat/sed substitutes for read"));
         assert!(!INSTRUCTIONS.contains("prefer stdin over heredocs"));
         assert!(INSTRUCTIONS.contains("GUI/window/cursor manipulation"));
+        assert!(!INSTRUCTIONS.contains("and scripts"));
+    }
+
+    #[test]
+    fn definitions_place_file_tools_before_exec_without_python_priming() {
+        let defs = definitions(&RuntimeLimits::default());
+        let names: Vec<&str> = defs.iter().filter_map(|d| d["name"].as_str()).collect();
+        let pos = |name: &str| names.iter().position(|&n| n == name).unwrap();
+        assert!(pos("read") < pos("edit") && pos("edit") < pos("write") && pos("write") < pos("exec"), "{names:?}");
+        let exec_desc = defs[pos("exec")]["description"].as_str().unwrap();
+        assert!(!exec_desc.contains("python -"), "{exec_desc}");
+        assert!(exec_desc.contains("Use edit or write for direct file changes."), "{exec_desc}");
     }
 }
