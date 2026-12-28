@@ -564,7 +564,7 @@ pub fn serve_stdio(
 }
 
 /// Drops the active session and its `ActiveSlot::inbox` clone so every OS file handle
-/// (`session.db`, `inbox.jsonl`, `session.lock`, `workspace.lock`) is released
+/// (`session.db`, `inbox.jsonl`, `session.lock`) is released
 /// before opening a different session or mutating the session directory on disk.
 fn release_active_session(session: &mut Option<Session>, slot: &Arc<Mutex<ActiveSlot>>) {
     if let Ok(mut guard) = slot.lock() {

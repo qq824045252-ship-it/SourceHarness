@@ -24,15 +24,10 @@ use std::time::{Duration, Instant};
 /// How long a caller is willing to queue behind the current holder.
 pub(super) const LOCK_POLL: Duration = Duration::from_millis(25);
 
-/// The workspace lock is held per active run (and per workspace-mutating
-/// command), not for the lifetime of an open session, so idle ACP/serve
-/// sessions can share a workspace. The wait only has to outlast the teardown
-/// of a run that just dropped; two seconds is far longer than that and far
-/// shorter than a human deciding to retype a command.
-pub(super) const RUN_WAIT: Duration = Duration::from_secs(2);
-
-/// The journal lock is a backstop behind the workspace lock, never contended on
-/// its own, so it only has to cover that same teardown window.
+/// Per-session journal lock (`<session_dir>/session.lock`). Two distinct
+/// sessions may run concurrently in the same workspace (with single-file
+/// `REVISION_CONFLICT` guarding edits), while opening the same session twice
+/// is serialized by this lock with a short bounded teardown wait.
 pub(super) const JOURNAL_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -91,13 +86,13 @@ mod tests {
     fn a_short_holder_is_waited_out_instead_of_failing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".sourceharness/workspace.lock");
-        let guard = acquire(&path, RUN_WAIT).unwrap();
+        let guard = acquire(&path, JOURNAL_WAIT).unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(120));
             drop(guard);
         });
         let started = Instant::now();
-        let taken = acquire(&path, RUN_WAIT).expect("a released lock must be acquired");
+        let taken = acquire(&path, JOURNAL_WAIT).expect("a released lock must be acquired");
         assert!(started.elapsed() >= Duration::from_millis(100), "{:?}", started.elapsed());
         drop(taken);
         release.join().unwrap();
@@ -107,7 +102,7 @@ mod tests {
     fn a_holder_that_outlasts_the_wait_reports_busy_not_io() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("held.lock");
-        let _guard = acquire(&path, RUN_WAIT).unwrap();
+        let _guard = acquire(&path, JOURNAL_WAIT).unwrap();
         let error = acquire(&path, Duration::from_millis(60)).expect_err("still held");
         assert!(matches!(error, LockError::Busy(_)), "{error:?}");
         assert!(error.describe().contains("would block"), "{}", error.describe());
@@ -118,7 +113,7 @@ mod tests {
         // The exact shape of the CI flake: close a session, immediately reopen.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.lock");
-        drop(acquire(&path, RUN_WAIT).unwrap());
-        drop(acquire(&path, RUN_WAIT).expect("a dropped guard must not leave the lock held"));
+        drop(acquire(&path, JOURNAL_WAIT).unwrap());
+        drop(acquire(&path, JOURNAL_WAIT).expect("a dropped guard must not leave the lock held"));
     }
 }
