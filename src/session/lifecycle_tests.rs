@@ -37,7 +37,7 @@ fn continuation_uses_neutral_prompt_after_user_cancelled_with_message() {
 fn historical_input_image_sliding_window_and_cross_run_downgrade_match_replay() {
     let root = tempfile::tempdir().unwrap();
     let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
-    for idx in 1..=3 {
+    for idx in 1..=13 {
         fs::write(root.path().join(format!("img{idx}.png")), png).unwrap();
     }
     let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
@@ -52,7 +52,7 @@ fn historical_input_image_sliding_window_and_cross_run_downgrade_match_replay() 
         raw_args: json!({"path": format!("img{idx}.png")}).to_string(),
     };
     let mut calls_json = Vec::new();
-    for idx in 1..=3 {
+    for idx in 1..=13 {
         calls_json.push(json!({
             "type": "function_call",
             "call_id": format!("call_{idx}"),
@@ -64,15 +64,15 @@ fn historical_input_image_sliding_window_and_cross_run_downgrade_match_replay() 
     session.journal.append(1, "model_response", json!({"request": 1, "round": 1, "output": resp, "raw_response": resp, "final_text": null})).unwrap();
     cp.round = 1;
     cp.input.extend(calls_json);
-    for idx in 1..=3 {
+    for idx in 1..=13 {
         let c = call(&format!("1.1.{idx}"), idx);
         let (out, _) = session.execute(1, 1, &c, &mut crate::transport::NoopRunObserver).unwrap();
         cp.push_tool_output(out);
     }
 
-    // At most 2 inline input_image tool outputs stay active; img1 was downgraded, img2 & img3 stay inline.
+    // At most 12 inline input_image tool outputs stay active; img1 was downgraded, img2..img13 stay inline.
     let inline_count = cp.input.iter().filter(|item| crate::transport::is_image_tool_output(item)).count();
-    assert_eq!(inline_count, 2, "{:?}", cp.input);
+    assert_eq!(inline_count, 12, "{:?}", cp.input);
     fn output_for<'a>(input: &'a [Value], id: &str) -> &'a Value {
         input.iter().find(|i| i["type"] == "function_call_output" && i["call_id"] == id).unwrap()
     }
@@ -80,7 +80,7 @@ fn historical_input_image_sliding_window_and_cross_run_downgrade_match_replay() 
     assert!(img1_out.contains("img1.png"), "{img1_out}");
     assert!(img1_out.contains("historical image omitted from active context"), "{img1_out}");
     assert!(crate::transport::is_image_tool_output(output_for(&cp.input, "call_2")));
-    assert!(crate::transport::is_image_tool_output(output_for(&cp.input, "call_3")));
+    assert!(crate::transport::is_image_tool_output(output_for(&cp.input, "call_13")));
 
     // Cold journal replay must produce the exact same cp.input.
     let replayed = session.checkpoint().unwrap();
@@ -96,7 +96,7 @@ fn historical_input_image_sliding_window_and_cross_run_downgrade_match_replay() 
     let mut cont_cp = session.checkpoint().unwrap();
     let cont_seq = session.journal.events.len() + 1;
     session.apply_user(&mut cont_cp, 2, cont_seq, &cont_data).unwrap();
-    assert_eq!(cont_cp.input.iter().filter(|item| crate::transport::is_image_tool_output(item)).count(), 2);
+    assert_eq!(cont_cp.input.iter().filter(|item| crate::transport::is_image_tool_output(item)).count(), 12);
 
     // Finish run 1 with usage, then start non-continuation run 2: remaining images are downgraded and last_input_tokens resets.
     let done = session.journal.store_json(&json!([])).unwrap();

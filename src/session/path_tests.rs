@@ -290,3 +290,44 @@ fn stale_revision_does_not_mask_ambiguous_or_missing_anchors() {
     ).unwrap();
     assert_eq!(missing["code"], "REVISION_CONFLICT", "{missing}");
 }
+
+#[test]
+fn edit_fuzzy_matches_trailing_whitespace_and_unicode_dash() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+    let path = root.path().join("notes.txt");
+    fs::write(&path, "Read lines 1\u{2013}2.   \nkeep\n").unwrap();
+
+    let result = edit(&ctx, &mut journal, "notes.txt", "Read lines 1-2.", "Read lines 3-4.");
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Read lines 3-4.\nkeep\n");
+}
+
+#[test]
+fn edit_fuzzy_still_rejects_ambiguous_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+    let path = root.path().join("notes.txt");
+    fs::write(&path, "alpha \u{2013} beta  \nalpha \u{2013} beta\n").unwrap();
+
+    let result = edit(&ctx, &mut journal, "notes.txt", "alpha - beta", "gamma");
+    assert_eq!(result["code"], "AMBIGUOUS_MATCH", "{result}");
+    assert_eq!(result["match_lines"], json!([1, 2]), "{result}");
+    assert_eq!(result["match_byte_starts"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha \u{2013} beta  \nalpha \u{2013} beta\n");
+}
+
+#[test]
+fn edit_fuzzy_does_not_ignore_leading_indentation() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+    let path = root.path().join("notes.txt");
+    fs::write(&path, "  alpha \u{2013} beta\n").unwrap();
+
+    let result = edit(&ctx, &mut journal, "notes.txt", "alpha - beta", "gamma");
+    assert_eq!(result["code"], "TEXT_NOT_FOUND", "{result}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "  alpha \u{2013} beta\n");
+}

@@ -1,8 +1,11 @@
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 import subprocess
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from check_repo_invariants import check_repo, check_tracked_artifacts
 
 

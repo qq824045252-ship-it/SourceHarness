@@ -3,7 +3,7 @@ use super::seed::SemanticNote;
 use serde::{Deserialize, Serialize};
 
 /// Maximum rendered UTF-8 bytes for active ledger entries (excluding section headers).
-pub(super) const MAX_LEDGER_BYTES: usize = 6 * 1024;
+pub(super) const MAX_LEDGER_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

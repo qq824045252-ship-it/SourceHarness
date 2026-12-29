@@ -728,10 +728,10 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs, journal: &Journal
     let outline_path = is_full_workspace_read
         .then(|| artifact.source["path"].as_str())
         .flatten();
-    let page_limit = if is_full_workspace_read { 65_536 } else { 196_608 };
+    let page_limit = 196_608;
     let mut content = truncate_utf8_bytes(&text[start..end], page_limit).0;
     if start + content.len() < end && outline_path.is_some() {
-        content = truncate_utf8_bytes(&text[start..end], 61_440).0;
+        content = truncate_utf8_bytes(&text[start..end], 192_512).0;
     }
     let stop_preview = start + content.len();
     if artifact.source["kind"] == "workspace"
@@ -1333,7 +1333,7 @@ pub(super) fn inspect_artifact_content(artifact: &Artifact, load: impl Fn(&str) 
 }
 
 fn conflict(journal: &mut Journal, run: usize, path: &str, before: &Option<String>, actual: Option<&[u8]>) -> Reply {
-    let mut error = rejected("REVISION_CONFLICT", "Review the current content before changing this file (exec edits do not update observed_revision; read first).");
+    let mut error = rejected("REVISION_CONFLICT", "The live file changed and old_text no longer matches; read the file before retrying.");
     error["path"] = json!(path);
     error["expected_revision"] = json!(before);
     if let Some(bytes) = actual {
@@ -1351,6 +1351,12 @@ fn conflict(journal: &mut Journal, run: usize, path: &str, before: &Option<Strin
     Ok(error)
 }
 
+fn conflict_write(journal: &mut Journal, run: usize, path: &str, before: &Option<String>, actual: Option<&[u8]>) -> Reply {
+    let mut reply = conflict(journal, run, path, before, actual)?;
+    reply["reason"] = json!("The live file differs from the observed version. Read it before writing.");
+    Ok(reply)
+}
+
 pub(super) fn add_conflict_diff(journal: &mut Journal, run: usize, result: &mut Value) -> Result<(), String> {
     let (Some(before), Some(after)) = (result["expected_revision"].as_str(), result["current_revision"].as_str()) else { return Ok(()); };
     let (prev, curr) = (journal.get(before)?, journal.get(after)?);
@@ -1363,6 +1369,85 @@ pub(super) fn add_conflict_diff(journal: &mut Journal, run: usize, result: &mut 
     result["diff"] = json!(preview);
     if clipped { result["diff_ref"] = json!(artifact.result_ref); }
     Ok(())
+}
+
+/// Trim trailing padding and fold the common Unicode look-alikes Pi's fuzzy
+/// matcher accepts. Leading indentation is deliberately preserved.
+fn normalize_fuzzy_line(line: &str) -> String {
+    line.trim_end()
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Line-window fuzzy lookup used only after an exact `old.find(&needle)` miss.
+/// Returns original byte ranges so replacements never land on normalized offsets.
+fn fuzzy_locate_lines(old: &str, needle: &str) -> Vec<(usize, usize)> {
+    if old.is_empty() || needle.is_empty() { return Vec::new(); }
+    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for part in old.split_inclusive('\n') {
+        let end_with_eol = start + part.len();
+        let end_no_eol = if part.ends_with("\r\n") {
+            end_with_eol - 2
+        } else if part.ends_with('\n') {
+            end_with_eol - 1
+        } else {
+            end_with_eol
+        };
+        lines.push((start, end_no_eol, end_with_eol));
+        start = end_with_eol;
+    }
+    if lines.is_empty() { return Vec::new(); }
+
+    let needle_has_eol = needle.ends_with('\n');
+    let body = if let Some(rest) = needle.strip_suffix("\r\n") {
+        rest
+    } else if let Some(rest) = needle.strip_suffix('\n') {
+        rest
+    } else {
+        needle
+    };
+    if body.is_empty() { return Vec::new(); }
+    let needle_lines: Vec<String> = body
+        .split('\n')
+        .map(|line| normalize_fuzzy_line(line.strip_suffix('\r').unwrap_or(line)))
+        .collect();
+    if needle_lines.is_empty() || lines.len() < needle_lines.len() { return Vec::new(); }
+
+    let k = needle_lines.len();
+    let normalized: Vec<String> = lines
+        .iter()
+        .map(|&(s, e, _)| normalize_fuzzy_line(&old[s..e]))
+        .collect();
+    let mut hits = Vec::new();
+    for i in 0..=normalized.len() - k {
+        if normalized[i..i + k].iter().zip(needle_lines.iter()).all(|(a, b)| a == b) {
+            let orig_start = lines[i].0;
+            let orig_end = if needle_has_eol { lines[i + k - 1].2 } else { lines[i + k - 1].1 };
+            hits.push((orig_start, orig_end));
+        }
+    }
+    hits
+}
+
+fn ambiguous_match_error(old: &str, starts: &[usize]) -> Value {
+    let offsets = line_offsets(old);
+    let match_lines: Vec<usize> = starts
+        .iter()
+        .map(|&start| line_location(&offsets, start))
+        .collect();
+    let mut error = rejected("AMBIGUOUS_MATCH", "old_text matches more than once. Include unique context.");
+    error["match_lines"] = json!(match_lines);
+    error["match_byte_starts"] = json!(starts);
+    attach_edit_context(&mut error, old, &match_lines);
+    error
 }
 
 fn edit_text(old: &str, changes: Vec<TextChange>) -> Result<String, Value> {
@@ -1381,18 +1466,26 @@ fn edit_text(old: &str, changes: Vec<TextChange>) -> Result<String, Value> {
         } else {
             change.new_text
         };
-        let Some(start) = old.find(&needle) else { return Err(missing_text_error(old, &needle)); };
-        let next = start + needle.chars().next().expect("nonempty").len_utf8();
-        if let Some(other) = old[next..].find(&needle).map(|o| next + o) {
-            let offsets = line_offsets(old);
-            let mut error = rejected("AMBIGUOUS_MATCH", "old_text matches more than once. Include unique context.");
-            let match_lines = [line_location(&offsets, start), line_location(&offsets, other)];
-            error["match_lines"] = json!(match_lines);
-            error["match_byte_starts"] = json!([start, other]);
-            attach_edit_context(&mut error, old, &match_lines);
-            return Err(error);
+        if let Some(start) = old.find(&needle) {
+            let next = start + needle.chars().next().expect("nonempty").len_utf8();
+            if let Some(other) = old[next..].find(&needle).map(|o| next + o) {
+                return Err(ambiguous_match_error(old, &[start, other]));
+            }
+            located.push((start, start + needle.len(), replacement));
+        } else {
+            let hits = fuzzy_locate_lines(old, &needle);
+            match hits.len() {
+                0 => return Err(missing_text_error(old, &needle)),
+                1 => {
+                    let (start, end) = hits[0];
+                    located.push((start, end, replacement));
+                }
+                _ => {
+                    let starts: Vec<usize> = hits.iter().map(|&(start, _)| start).collect();
+                    return Err(ambiguous_match_error(old, &starts));
+                }
+            }
         }
-        located.push((start, start + needle.len(), replacement));
     }
     located.sort_by_key(|edit| (edit.0, edit.1));
     let (mut cursor, mut candidate) = (0, String::new());
@@ -1501,7 +1594,7 @@ pub(super) fn apply_edit(
     let stale_expected = expected.filter(|exp| *exp != before);
     if matches!(edit, Edit::Write(_)) {
         if let Some(expected) = stale_expected {
-            return conflict(journal, run, &path, &expected, origin.as_deref());
+            return conflict_write(journal, run, &path, &expected, origin.as_deref());
         }
     }
     if before.is_none() && !matches!(edit, Edit::Write(_)) {
@@ -1594,7 +1687,7 @@ pub(super) fn apply_changeset(
         let stale_expected = item.expected.filter(|exp| *exp != before);
         if matches!(item.edit, Edit::Write(_)) {
             if let Some(expected) = stale_expected {
-                let mut err = conflict(journal, run, &item.path, &expected, origin.as_deref())?;
+                let mut err = conflict_write(journal, run, &item.path, &expected, origin.as_deref())?;
                 err["failed_path"] = json!(item.path);
                 err["failed_index"] = json!(idx);
                 failures.push(err);

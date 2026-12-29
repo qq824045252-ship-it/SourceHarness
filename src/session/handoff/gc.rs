@@ -22,7 +22,7 @@ const HARD_INPUT_BYTES_PER_TOKEN: usize = 5;
 const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_200;
 
 /// Computes `(non_image_json_bytes, inline_image_count)` across `cp.input`, excluding `input_image`
-/// `image_url` base64 payloads so a newly read screenshot (up to 4 MiB raw / 8 MiB batch) is never
+/// `image_url` base64 payloads so a newly read screenshot (up to 10 MiB raw / 20 MiB batch) is never
 /// wiped by `maybe_handoff` before the model sees it.
 fn non_image_input_footprint(input: &[serde_json::Value]) -> (usize, usize) {
     if input.is_empty() {

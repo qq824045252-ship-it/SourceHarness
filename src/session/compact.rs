@@ -34,7 +34,7 @@ pub(super) const INSTRUCTIONS: &str = instructions_with_host!(" Host OS: Linux."
 const MAX_READ_PATHS: usize = 32;
 /// Per-file byte cap inside a batch `read(paths=[...])` so one large file cannot
 /// starve sibling files while the batch as a whole uses up to `MAX_RESPONSE_BYTES`.
-const BATCH_FILE_MAX_BYTES: usize = 50 * 1024;
+const BATCH_FILE_MAX_BYTES: usize = 196_608;
 /// Total inline image bytes attached to a single tool response (e.g. a batch
 /// `read(paths=[...])`). Individual images are capped by `MAX_IMAGE_BYTES`;
 /// this caps the sum so several large images cannot blow past the transport's
@@ -508,7 +508,11 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usi
             if code == "REVISION_CONFLICT" {
                 reason = if result["current_revision"].is_null() {
                     "The live file is absent. Read the path to confirm before recreating it.".to_owned()
-                } else { "The live file differs from the observed version. Read it before writing (exec edits do not update observed_revision; read first).".to_owned() };
+                } else if tool == "write" {
+                    "The live file differs from the observed version. Read it before writing.".to_owned()
+                } else {
+                    "The live file changed and old_text no longer matches; read the file before retrying.".to_owned()
+                };
             } else if code == "FILE_NOT_FOUND" && tool == "read" {
                 // `r1023` is a stored-output reference, not a workspace path:
                 // pointing at `write` sends the model to create a file named
@@ -806,7 +810,7 @@ mod tests {
             } else {
                 let name = format!("large_{i:02}.rs");
                 let mut body = format!("pub fn large_head_{i}() {{\n");
-                for line in 0..1100 {
+                for line in 0..3500 {
                     body.push_str(&format!("    let _slot_{line} = {line}; // padding payload for batch read test\n"));
                 }
                 body.push_str(&format!("}}\n\npub fn large_tail_symbol_{i}() -> usize {{ {i} }}\n"));

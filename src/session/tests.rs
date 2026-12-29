@@ -258,10 +258,11 @@ fn head_tail_truncation_preserves_head_and_tail_within_budget_and_utf8() {
 fn folded_read_attaches_remaining_symbol_outline_and_compact_presents_it() {
     let root = tempfile::tempdir().unwrap();
     let mut src = String::from("pub fn first_fn() {\n");
-    for i in 0..1200 {
+    for i in 0..3500 {
         src.push_str(&format!("    let _x_{i} = {i}; // padding comment to force folding across page boundary\n"));
     }
     src.push_str("}\n\npub(crate) struct HiddenState {\n    pub count: usize,\n}\n\nimpl HiddenState {\n    pub fn tail_helper(&self) -> usize { self.count }\n}\n");
+    assert!(src.len() > 200_000, "size={}", src.len());
     fs::write(root.path().join("big.rs"), &src).unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
@@ -901,33 +902,37 @@ fn empty_stdin_shapes_finish_instead_of_blocking_python() {
 fn unranged_read_folds_with_cfg_test_outline_while_ranged_read_and_batch_respect_tiers() {
     let root = tempfile::tempdir().unwrap();
     let mut src = String::from("pub fn core_fn() {\n");
-    for i in 0..1200 {
-        src.push_str(&format!("    let _v_{i} = {i}; // padding line to exceed 64 KiB unranged cap\n"));
+    for i in 0..3500 {
+        src.push_str(&format!("    let _v_{i} = {i}; // padding line to exceed 192 KiB unranged cap\n"));
     }
     src.push_str("}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn sample() {}\n}\n");
-    assert!(src.len() > 68_000 && src.len() < 150_000, "size={}", src.len());
+    assert!(src.len() > 200_000, "size={}", src.len());
     fs::write(root.path().join("lib.rs"), &src).unwrap();
     fs::write(root.path().join("b.rs"), &src).unwrap();
     fs::write(root.path().join("c.rs"), &src).unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
 
-    // Unranged browse folds at ~60-64 KiB and includes #[cfg(test)] in outline.
+    // Unranged browse folds above 192 KiB and includes #[cfg(test)] in outline.
     let browse = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs"})).unwrap();
     assert_eq!(browse["delivery"], "folded");
     let outline = browse["outline"].as_array().expect("outline expected");
     let outline_text = outline.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
     assert!(outline_text.contains("#[cfg(test)]"), "{outline_text}");
 
-    // Explicit line range read returns the full file inline without folding.
-    let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "end_line": 1300})).unwrap();
+    // A full explicit range also folds at the 192 KiB page cap.
+    let full_range = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "end_line": 3600})).unwrap();
+    assert_eq!(full_range["delivery"], "folded");
+
+    // A small explicit range stays inline.
+    let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "end_line": 400})).unwrap();
     assert_eq!(ranged["delivery"], "inline");
 
     // Batch read presentation can use up to MAX_RESPONSE_BYTES (256 KiB).
     let batch = compact::read(&ctx, &mut journal, 1, &json!({"paths": ["lib.rs", "b.rs", "c.rs"]})).unwrap();
     let presented = compact::present("read", &batch, None).as_str().unwrap().to_owned();
     assert!(presented.len() <= crate::budget::MAX_RESPONSE_BYTES, "batch len {} exceeded 256 KiB", presented.len());
-    assert!(presented.len() > 65_536, "3 folded files should exceed 64 KiB: {}", presented.len());
+    assert!(presented.len() > 65_536, "3 large files should exceed 64 KiB: {}", presented.len());
 }
 
 #[test]
@@ -981,27 +986,27 @@ fn batch_read_journals_delivered_ranges_end_to_end_through_the_session() {
 #[test]
 fn single_read_journals_rendered_bytes_when_the_page_is_budget_truncated() {
     let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("short-lines.txt"), "\n".repeat(60_000)).unwrap();
+    fs::write(root.path().join("short-lines.txt"), "\n".repeat(300_000)).unwrap();
     let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
     let call = |operation: &str, args: Value| super::Call {
         operation: operation.to_owned(), call_id: format!("call-{operation}"),
         name: "read".to_owned(), raw_args: args.to_string(),
     };
     let page = call("1.1.1", json!({
-        "path": "short-lines.txt", "start_line": 1, "end_line": 60000
+        "path": "short-lines.txt", "start_line": 1, "end_line": 300000
     }));
     let (output, _) = session.execute(1, 1, &page, &mut crate::transport::NoopRunObserver).unwrap();
     let text = output["output"].as_str().unwrap();
-    assert!(!text.contains("lines 1-49152/60000"), "header must report rendered lines: {text}");
+    assert!(!text.contains("lines 1-196608/300000"), "header must report rendered lines: {text}");
 
     let recorded_end = session.journal.events.iter()
         .find(|event| event.kind == "tool_result" && event.data["operation"] == "1.1.1")
         .and_then(|event| event.data["read_range"][1].as_u64())
         .expect("single live read must journal read_range");
-    assert!(recorded_end < 60_000, "journal claimed undelivered bytes: {recorded_end}");
+    assert!(recorded_end < 300_000, "journal claimed undelivered bytes: {recorded_end}");
 
     let tail_start = recorded_end + 100;
-    let tail_end = (tail_start + 2000).min(60_000);
+    let tail_end = (tail_start + 2000).min(300_000);
     let tail = call("1.1.2", json!({
         "path": "short-lines.txt", "start_byte": tail_start, "end_byte": tail_end
     }));

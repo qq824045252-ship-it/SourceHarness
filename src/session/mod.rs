@@ -170,7 +170,7 @@ struct Checkpoint {
 }
 
 /// Maximum number of inline `input_image` tool outputs retained simultaneously in `cp.input`.
-const MAX_ACTIVE_INLINE_IMAGES: usize = 2;
+const MAX_ACTIVE_INLINE_IMAGES: usize = 12;
 const HISTORICAL_IMAGE_OMITTED_NOTE: &str =
     "[historical image omitted from active context; call read(result_ref=...) if visual re-inspection is needed]";
 

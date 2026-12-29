@@ -29,9 +29,9 @@ Be concrete and name exact file paths, symbols, error messages, and reasons (avo
 /// Bounds applied to model-written note fields so a runaway answer cannot flood the seed.
 /// Maximum UTF-8 JSON bytes of verbatim recent turns preserved after compaction
 /// (Pi-style sliding-window compaction so the model keeps hot working context).
-const VERBATIM_TAIL_MAX_BYTES: usize = 96 * 1024;
+const VERBATIM_TAIL_MAX_BYTES: usize = 256 * 1024;
 const MAX_NOTE_ITEMS: usize = 30;
-const MAX_NOTE_TEXT: usize = 1200;
+const MAX_NOTE_TEXT: usize = 8192;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -825,14 +825,14 @@ mod tests {
     fn ledger_evicts_oldest_entries_above_budget_after_applying_supersedes() {
         let mut prev = Ledger::default();
         let first_batch = SemanticNote {
-            decisions: (1..=6).map(|i| format!("Decision {i}: {}", "a".repeat(1100))).collect(),
+            decisions: (1..=30).map(|i| format!("Decision {i}: {}", "a".repeat(1100))).collect(),
             ..SemanticNote::default()
         };
         prev = merge_ledger(prev, Some(&first_batch), 1);
         assert!(rendered_ledger_bytes(&prev.entries) <= MAX_LEDGER_BYTES);
-        // 6 * ~580B > MAX_LEDGER_BYTES, so smallest ID (D1) was evicted while newest (D6) survived.
+        // 30 * ~1.1KB > 32 KiB, so smallest ID (D1) was evicted while newest (D30) survived.
         assert!(!prev.entries.iter().any(|e| e.id == "D1"));
-        assert!(prev.entries.iter().any(|e| e.id == "D6"));
+        assert!(prev.entries.iter().any(|e| e.id == "D30"));
 
         // Superseding an already-evicted ID (D1) is recorded as ignored, not fatal.
         let second_batch = SemanticNote {
@@ -843,7 +843,7 @@ mod tests {
         let merged = merge_ledger(prev, Some(&second_batch), 2);
         assert_eq!(merged.ignored_supersedes, vec!["D1".to_owned()]);
         assert!(!merged.entries.iter().any(|e| e.id == "D6"));
-        assert!(merged.entries.iter().any(|e| e.id == "D7" && e.text == "Final architecture"));
+        assert!(merged.entries.iter().any(|e| e.id == "D31" && e.text == "Final architecture"));
         assert!(rendered_ledger_bytes(&merged.entries) <= MAX_LEDGER_BYTES);
     }
 
@@ -971,10 +971,11 @@ mod tests {
         assert!(seed.contains("## f1.rs (1 lines, full)"), "{seed}");
         assert!(seed.contains("pub fn f1() -> i32 { 1 }"), "{seed}");
         assert!(seed.contains("## f4.rs (1 lines, full)"), "{seed}");
-        assert!(!seed.contains("## f5.rs"), "cap of 4 working set files must exclude the 5th candidate: {seed}");
-        assert!(!seed.contains("## alpha.rs"), "the cap excludes the later touched-file candidate alpha.rs: {seed}");
+        assert!(seed.contains("## f5.rs (1 lines, full)"), "{seed}");
+        assert!(seed.contains("## f8.rs (1 lines, full)"), "{seed}");
+        assert!(!seed.contains("## alpha.rs"), "the cap of 8 excludes the later touched-file candidate alpha.rs: {seed}");
         let packet = stored_packet(&session);
-        assert_eq!(packet["working_set"]["files"].as_array().unwrap().len(), 4);
+        assert_eq!(packet["working_set"]["files"].as_array().unwrap().len(), 8);
 
         // Reopen replay stays byte-identical even if disk changes afterward.
         let before = serde_json::to_vec(&session.checkpoint().unwrap().input).unwrap();
@@ -1021,7 +1022,7 @@ mod tests {
                 workspace_revision: "rev1".to_owned(),
                 touched_files: (0..150)
                     .map(|i| TouchedFile {
-                        path: format!("src/mod_{i:03}/{}.rs", "path_".repeat(90)),
+                        path: format!("src/mod_{i:03}/{}.rs", "path_".repeat(300)),
                         change: "modified".to_owned(),
                         lines: Some(10),
                         bytes: Some(200),
@@ -1333,7 +1334,7 @@ mod tests {
         big_round.round = 0;
         assert_eq!(should_handoff(&cfg, &big_round, &session.journal), Some(HandoffTrigger::HardBudget));
 
-        // Multi-megabyte inline `input_image` base64 (up to 4 MiB raw / 8 MiB batch) must NOT
+        // Multi-megabyte inline `input_image` base64 (up to 10 MiB raw / 20 MiB batch) must NOT
         // trigger HARD_INPUT_BYTES or inflate effective_input_tokens when last_input_tokens == 0.
         let large_b64 = format!("data:image/png;base64,{}", "A".repeat(4_500_000));
         let fresh_image_cp = Checkpoint {
@@ -1667,7 +1668,7 @@ mod tests {
     #[test]
     fn seed_overflow_keeps_newest_steering_entries() {
         let mut steering = Vec::new();
-        for i in 1..=20 {
+        for i in 1..=60 {
             steering.push(format!("TURN_{i:02}_MARKER {}", "x".repeat(4000)));
         }
         let packet = HandoffPacket {
@@ -1693,7 +1694,7 @@ mod tests {
         };
         let seed = render_seed(&packet);
         assert!(seed.len() <= super::seed::MAX_SEED_BYTES);
-        assert!(seed.contains("TURN_20_MARKER"), "newest user turn must survive overflow truncation: {seed}");
+        assert!(seed.contains("TURN_60_MARKER"), "newest user turn must survive overflow truncation: {seed}");
         assert!(!seed.contains("TURN_01_MARKER"), "oldest steering entry should be dropped first: {seed}");
     }
 

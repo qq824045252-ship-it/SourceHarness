@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Hard ceiling for the rendered seed. Deterministic truncation keeps replays byte-identical.
-pub(super) const MAX_SEED_BYTES: usize = 64 * 1024;
+pub(super) const MAX_SEED_BYTES: usize = 192 * 1024;
 /// Above this many changed files only the first entries are rendered; the full list becomes an artifact.
 const MAX_TOUCHED_FILES: usize = 150;
 /// Generous safety ceiling for on-demand `git status` during handoff (only guards against hung mounts).
@@ -25,18 +25,18 @@ const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cap on uncommitted git entries outside `edit`/`write` rendered in the seed.
 const MAX_GIT_STATUS_ENTRIES: usize = 30;
 /// Per-entry cap for earlier follow-up user/steer turns so a single pasted log cannot evict WorkingSet.
-const MAX_FOLLOWUP_USER_BYTES: usize = 2 * 1024;
+const MAX_FOLLOWUP_USER_BYTES: usize = 16 * 1024;
 /// Larger per-entry cap for the latest follow-up user/steer turn.
-const MAX_CURRENT_USER_BYTES: usize = 4 * 1024;
+const MAX_CURRENT_USER_BYTES: usize = 32 * 1024;
 
 /// Maximum rendered UTF-8 bytes for L1 working set preloads (excluding section header).
-const MAX_WORKING_SET_BYTES: usize = 16 * 1024;
+const MAX_WORKING_SET_BYTES: usize = 64 * 1024;
 /// Maximum bytes per preloaded workspace file snippet in L1.
-const MAX_WORKING_FILE_BYTES: usize = 6 * 1024;
+const MAX_WORKING_FILE_BYTES: usize = 16 * 1024;
 /// Maximum workspace files preloaded into L1.
-const MAX_WORKING_FILES: usize = 4;
+const MAX_WORKING_FILES: usize = 8;
 /// Maximum bytes for the latest failed non-stale validation preview in L1.
-const MAX_WORKING_FAILURE_BYTES: usize = 6 * 1024;
+const MAX_WORKING_FAILURE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct WorkingSet {
