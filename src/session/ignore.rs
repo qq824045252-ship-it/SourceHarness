@@ -17,10 +17,9 @@ struct Rule {
     directory_only: bool,
 }
 
-/// Directories that tools must neither read nor modify and snapshots skip.
-/// `target` stays reserved so build output is never editable as source.
+/// Directories that edit/write must never modify (`.git` and `.sourceharness` session store).
 pub(super) const RESERVED_DIRS: &[&str] = &[
-    ".git", ".sourceharness", "target", ".env", ".env.local",
+    ".git", ".sourceharness",
 ];
 
 /// Heavy build/dependency/output directories used by the exec recursive-scan
@@ -187,7 +186,10 @@ mod tests {
         assert!(is_reserved_name(".git"));
         assert!(is_reserved_name(".sourceharness-write-probe"));
         assert!(!is_reserved_name("build"));
-        assert!(is_reserved_name(".env.local"));
+        assert!(!is_reserved_name(".env.local"));
+        assert!(!is_reserved_name(".env"));
+        assert!(!is_reserved_name("target"));
+        assert!(is_reserved_name(".sourceharness"));
         assert!(!is_reserved_name("dist"));
         assert!(is_heavy_build_dir("build"));
         assert!(is_heavy_build_dir("ARTIFACTS"));

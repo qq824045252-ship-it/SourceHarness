@@ -40,16 +40,16 @@ fn documented_limits_match_the_kernel_contract() {
     let limits = read("docs/config-limits.md");
     let architecture = read("docs/architecture.html");
 
-    for needle in ["16 KiB browse pages", "48 KiB", "32 live files", "128 KiB", "1 MiB", "4 MiB"] {
+    for needle in ["64 KiB browse pages", "192 KiB", "32 live files", "256 KiB", "1 MiB", "4 MiB", "10 MiB"] {
         assert!(readme.contains(needle), "README.md is missing `{needle}`");
     }
-    for needle in ["16 KiB", "48 KiB", "32 KiB", "131072", "1048576", "64 KiB"] {
+    for needle in ["64 KiB", "192 KiB", "256 KiB", "262144", "1048576", "50 KiB"] {
         assert!(limits.contains(needle), "docs/config-limits.md is missing `{needle}`");
     }
     assert!(architecture.contains("批量最多 32 文件"), "architecture read contract drifted");
     assert!(architecture.contains("MAX_SEED_BYTES = 64 KiB"), "architecture seed contract drifted");
 
-    assert_eq!(source_harness::budget::MAX_RESPONSE_BYTES, 131_072);
+    assert_eq!(source_harness::budget::MAX_RESPONSE_BYTES, 262_144);
     let defaults = source_harness::config::RuntimeLimits::default();
     assert_eq!(defaults.exec_default_timeout_seconds, 300);
     assert_eq!(defaults.exec_max_timeout_seconds, 1800);

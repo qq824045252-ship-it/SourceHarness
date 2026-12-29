@@ -327,7 +327,7 @@
 <table>
   <thead><tr><th>工具</th><th>关键约束</th></tr></thead>
   <tbody>
-    <tr><td class="file">read</td><td>16 KiB 盲读页（带 outline 14 KiB）/ 48 KiB 指定范围 + 行/字节/行尾/<code>rN</code> 头部；支持 `.png`/`.jpg`/`.webp` 视觉读取（≤4 MiB，非视觉优雅降级）、批量最多 32 文件（可共享行范围，单条路径可加 <code>:start-end</code> 指定独立行段）、按 <code>result_ref</code> 翻页、<code>history</code> 查看因果时间线，以及目录列举与文本/正则搜索</td></tr>
+    <tr><td class="file">read</td><td>64 KiB 盲读页（带 outline 60 KiB）/ 192 KiB 指定范围 + 行/字节/行尾/<code>rN</code> 头部；支持 `.png`/`.jpg`/`.webp` 视觉读取（≤10 MiB，非视觉优雅降级）、批量最多 32 文件（可共享行范围，单条路径可加 <code>:start-end</code> 指定独立行段）、按 <code>result_ref</code> 翻页、<code>history</code> 查看因果时间线，以及目录列举与文本/正则搜索</td></tr>
     <tr><td class="file">edit / write</td><td>单文件编辑与多文件原子变更集（全成功或全不生效）；必填锚点唯一匹配；自动保留 CRLF；冲突给统一 diff；空操作显式拒绝</td></tr>
     <tr><td class="file">exec</td><td>128 KiB 命令上限、可选 stdin ≤1 MiB、默认 300 s / 上限 1800 s 超时并清理整棵进程树、双流各 4 MiB 捕获</td></tr>
     <tr><td class="file">(护栏)</td><td>非工具，运行期在会话层生效：暂停并说明原因，而非静默重试</td></tr>

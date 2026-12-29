@@ -2,33 +2,8 @@ use super::journal::{revision, Journal};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-pub(super) fn compact_candidate(tool: &str, args: &Value, result: &Value) -> bool {
-    result["status"] == "error"
-        || result["code"] == "JOB_ALREADY_FINISHED"
-        || (tool == "exec" && empty_lookup(args, result))
-}
-
-fn empty_lookup(args: &Value, result: &Value) -> bool {
-    if result["status"] != "ok" || result["preview"] != "" || result["output_complete"] != true {
-        return false;
-    }
-    if let Some(argv) = args["argv"].as_array() {
-        let program = argv
-            .first()
-            .and_then(Value::as_str)
-            .and_then(|name| name.rsplit(['/', '\\']).next());
-        return program == Some("find")
-            && !argv.iter().skip(1).filter_map(Value::as_str).any(|w| {
-                matches!(w, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-quit")
-            });
-    }
-    let Some(command) = args["command"].as_str() else { return false };
-    let mut words = command.split_ascii_whitespace();
-    let program = words.next().and_then(|name| name.rsplit(['/', '\\']).next());
-    // Quiet grep can find a match cleanly; simple find lookups can return empty with exit 0.
-    program == Some("find")
-        && !command.contains([';', '|', '&', '<', '>', '$', '\x60', '\n'])
-        && !words.any(|w| matches!(w, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-quit"))
+pub(super) fn compact_candidate(_tool: &str, _args: &Value, result: &Value) -> bool {
+    result["status"] == "error" || result["code"] == "JOB_ALREADY_FINISHED"
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,29 +12,13 @@ pub(super) fn compact_signal(
     pause_threshold: usize,
 ) -> Value {
     let pause_threshold = pause_threshold.max(2);
-    let stall = match tool {
-        // A failed exec that still changed the workspace made progress (e.g. a
-        // compound command whose early segments committed work before the tail
-        // failed); it must not feed the no-progress stall counter.
-        "exec" if (matches!(result["code"].as_str(), Some("EXEC_FAILED" | "EXEC_TIMEOUT")) || empty_lookup(args, result))
-            && result["changed"].as_array().is_none_or(Vec::is_empty) => {
-            Some("EXEC_WITHOUT_PROGRESS")
-        }
-        "job" if result["code"] == "JOB_ALREADY_FINISHED" => Some("EXEC_WITHOUT_PROGRESS"),
-        "edit" => Some("EDIT_ERROR_STREAK"),
-        _ => None,
-    };
     let detail = json!({"tool":tool,"args":args,"code":result["code"],"exit":result["exit_code"],"streams":result["streams"]});
     let diagnostic = revision(detail.to_string().as_bytes());
     let fingerprint = diagnostic.clone();
     let mut exact = HashSet::from([round as u64]);
-    let mut job_rounds = HashSet::from([round as u64]);
-    let mut stalled = exact.clone();
-    let (mut same_exact, mut same_stall) = (true, stall.is_some());
     for event in journal.events.iter().rev().take_while(|e| e.run == run) {
         if matches!(event.kind.as_str(), "steer" | "paused" | "handoff")
             || (matches!(event.kind.as_str(), "edit_receipt" | "changeset_receipt") && event.data["status"] == "ok")
-            || (event.kind == "exec_receipt" && event.data["changed"].as_array().is_some_and(|a| !a.is_empty()))
         {
             break;
         }
@@ -67,45 +26,16 @@ pub(super) fn compact_signal(
         let Some(prior) = event.data["round"].as_u64() else { continue };
         if prior == round as u64 { continue; }
         let prev = &event.data["guard"];
-        same_exact &= prev["fingerprint"] == fingerprint;
-        if tool == "exec" && stall == Some("EXEC_WITHOUT_PROGRESS") && prev.is_null() {
-            // A non-mutating exit-0 exec (`guard: null`, empty `changed`) made no workspace
-            // progress; break exact consecutive-command repetition, not the stall counter.
+        if prev["fingerprint"] == fingerprint {
+            exact.insert(prior);
         } else {
-            same_stall &= prev["stall"].as_str() == stall;
-            if same_stall { stalled.insert(prior); }
-        }
-        if tool == "job" && prev["fingerprint"] == fingerprint {
-            job_rounds.insert(prior);
-        }
-        if same_exact { exact.insert(prior); }
-        if !same_exact && !same_stall { break; }
-    }
-    let (mut kind, mut count, mut state) = ("REPEATED_FAILURE", exact.len(), guard_state(exact.len(), pause_threshold));
-    if let Some(stall) = stall {
-        if tool == "job" {
-            // The fingerprint includes the job id, so `exact` keeps b1 and b2
-            // separate. Counting `stalled` here would let one extra poll of two
-            // different finished jobs masquerade as a single stuck loop.
-            let job_state = guard_state(job_rounds.len(), pause_threshold.min(3));
-            if job_state > state {
-                kind = stall;
-                count = job_rounds.len();
-                state = job_state;
-            }
-        } else {
-            let exec_threshold = pause_threshold.saturating_mul(2);
-            let threshold = if tool == "exec" { exec_threshold } else { pause_threshold };
-            let stalled_state = guard_state(stalled.len(), threshold);
-            if stalled_state > state {
-                kind = stall;
-                count = stalled.len();
-                state = stalled_state;
-            }
+            break;
         }
     }
-    json!({"kind":kind,"state":state.label(),"count":count,
-        "diagnostic":diagnostic,"fingerprint":fingerprint,"stall":stall})
+    let count = exact.len();
+    let state = guard_state(count, pause_threshold);
+    json!({"kind":"REPEATED_FAILURE","state":state.label(),"count":count,
+        "diagnostic":diagnostic,"fingerprint":fingerprint,"stall":Value::Null})
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -145,103 +75,15 @@ mod tests {
     }
 
     #[test]
-    fn compact_detects_edit_error_streak_across_different_errors() {
+    fn different_errors_do_not_trigger_stall_pause() {
         let dir = tempfile::tempdir().unwrap();
         let mut journal = Journal::open(dir.path()).unwrap();
-        for (round, code, kind, expected) in [
-            (1, "TEXT_NOT_FOUND", "REPEATED_FAILURE", "observe"),
-            (2, "INVALID_ARGUMENT", "REPEATED_FAILURE", "observe"),
-            (3, "AMBIGUOUS_MATCH", "REPEATED_FAILURE", "observe"),
-            (4, "NO_OP_EDIT", "EDIT_ERROR_STREAK", "warn"),
-            (5, "TEXT_NOT_FOUND", "EDIT_ERROR_STREAK", "pause"),
-        ] {
+        for (round, code) in [(1, "TEXT_NOT_FOUND"), (2, "INVALID_ARGUMENT"), (3, "AMBIGUOUS_MATCH"), (4, "NO_OP_EDIT"), (5, "TEXT_NOT_FOUND")] {
             let res = json!({"status":"error","code":code});
             let signal = compact_signal(&journal, 1, round, "edit", &json!({"path":"app.py","round":round}), &res, 5);
-            assert_eq!(signal["kind"], kind);
-            assert_eq!(signal["state"], expected);
+            assert_eq!(signal["state"], "observe");
+            assert_eq!(signal["count"], 1);
             journal.append(1, "tool_result", json!({"name":"edit","round":round,"guard":signal})).unwrap();
         }
-    }
-
-    #[test]
-    fn compact_treats_repeated_finished_job_polls_as_stalled() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::open(dir.path()).unwrap();
-        let args = json!({"action":"poll","id":"b1"});
-        let result = json!({"status":"ok","code":"JOB_ALREADY_FINISHED","exit_code":0});
-        for (round, expected) in [(1, "observe"), (2, "warn"), (3, "pause")] {
-            let signal = compact_signal(&journal, 1, round, "job", &args, &result, 5);
-            assert_eq!(signal["state"], expected, "{signal}");
-            if expected != "observe" {
-                assert_eq!(signal["kind"], "EXEC_WITHOUT_PROGRESS", "{signal}");
-            }
-            journal.append(1, "tool_result", json!({"name":"job","round":round,"guard":signal})).unwrap();
-        }
-    }
-
-    #[test]
-    fn finished_job_stall_does_not_cross_different_job_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::open(dir.path()).unwrap();
-        let first = json!({"action":"poll","id":"b1"});
-        let second = json!({"action":"poll","id":"b2"});
-        let result = json!({"status":"ok","code":"JOB_ALREADY_FINISHED","exit_code":0});
-        let first_signal = compact_signal(&journal, 1, 1, "job", &first, &result, 5);
-        journal.append(1, "tool_result", json!({"name":"job","round":1,"guard":first_signal})).unwrap();
-        let second_signal = compact_signal(&journal, 1, 2, "job", &second, &result, 5);
-        assert_eq!(second_signal["state"], "observe", "a different job id must not inherit the stall: {second_signal}");
-        journal.append(1, "tool_result", json!({"name":"job","round":2,"guard":second_signal})).unwrap();
-        let first_again = compact_signal(&journal, 1, 3, "job", &first, &result, 5);
-        assert_eq!(first_again["kind"], "EXEC_WITHOUT_PROGRESS", "{first_again}");
-        assert_eq!(first_again["state"], "warn", "{first_again}");
-    }
-
-    #[test]
-    fn failed_exec_that_changed_the_workspace_is_not_a_no_progress_stall() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(dir.path()).unwrap();
-        let args = json!({"command":"git add . && python failing_tail.py"});
-        let progressed = json!({"status":"error","code":"EXEC_FAILED","exit_code":1,"changed":["a.rs"]});
-        let signal = compact_signal(&journal, 1, 1, "exec", &args, &progressed, 5);
-        assert!(signal["stall"].is_null(), "{signal}");
-        assert_ne!(signal["kind"], "EXEC_WITHOUT_PROGRESS", "{signal}");
-        let stalled = json!({"status":"error","code":"EXEC_FAILED","exit_code":1,"changed":[]});
-        let signal = compact_signal(&journal, 1, 2, "exec", &args, &stalled, 5);
-        assert_eq!(signal["stall"], "EXEC_WITHOUT_PROGRESS", "{signal}");
-    }
-
-    #[test]
-    fn intervening_exit_zero_non_mutating_exec_does_not_clear_exec_without_progress() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::open(dir.path()).unwrap();
-        let stalled_res = json!({"status":"error","code":"EXEC_FAILED","exit_code":1,"changed":[]});
-
-        for (idx, (fail_round, probe_round, expected_state, expected_count)) in [
-            (1, 2, "observe", 1usize),
-            (3, 4, "observe", 1usize),
-            (5, 6, "observe", 1usize),
-            (7, 8, "observe", 1usize),
-            (9, 10, "warn", 5usize),
-            (11, 12, "pause", 6usize),
-        ].into_iter().enumerate() {
-            let cmd = json!({"command": format!("cargo test --test case_{idx}")});
-            let sig = compact_signal(&journal, 1, fail_round, "exec", &cmd, &stalled_res, 3);
-            assert_eq!(sig["state"], expected_state, "round {fail_round}: {sig}");
-            assert_eq!(sig["count"], expected_count, "round {fail_round}: {sig}");
-            if expected_state != "observe" {
-                assert_eq!(sig["kind"], "EXEC_WITHOUT_PROGRESS", "{sig}");
-            }
-            journal.append(1, "exec_receipt", json!({"status":"error","operation":format!("1.{fail_round}.1"),"exit_code":1,"changed":[]})).unwrap();
-            journal.append(1, "tool_result", json!({"name":"exec","round":fail_round,"status":"error","code":"EXEC_FAILED","guard":sig})).unwrap();
-
-            journal.append(1, "exec_receipt", json!({"status":"ok","operation":format!("1.{probe_round}.1"),"exit_code":0,"changed":[]})).unwrap();
-            journal.append(1, "tool_result", json!({"name":"exec","round":probe_round,"status":"ok","guard":Value::Null})).unwrap();
-        }
-
-        journal.append(1, "exec_receipt", json!({"status":"ok","operation":"1.13.1","exit_code":0,"changed":["src/lib.rs"]})).unwrap();
-        journal.append(1, "tool_result", json!({"name":"exec","round":13,"status":"ok","guard":Value::Null})).unwrap();
-        let after_mut = compact_signal(&journal, 1, 14, "exec", &json!({"command":"cargo test"}), &stalled_res, 3);
-        assert_eq!(after_mut["state"], "observe", "{after_mut}");
-        assert_eq!(after_mut["count"], 1, "{after_mut}");
     }
 }

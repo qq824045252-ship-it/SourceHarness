@@ -522,14 +522,12 @@ fn compact_prefix_and_implicit_revision_hold_across_requests_and_followups() {
         fs::write(&file, "keep=2\nlimit=50\n").unwrap();
         respond(stream, edit("stale", "limit=50", "limit=60"));
         let (stream, req) = compact_round(&listener, &mut prior);
-        assert!(last_output(&req).starts_with("REVISION_CONFLICT"));
-        assert!(last_output(&req).contains("+keep=2"));
-        assert_eq!(fs::read_to_string(&file).unwrap(), "keep=2\nlimit=50\n");
+        assert!(last_output(&req).starts_with("Edited policy.txt."), "stale revision with a live anchor must apply: {}", last_output(&req));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep=2\nlimit=60\n");
         respond(stream, call("fresh", "read", json!({"path":"policy.txt","start_line":2})));
         let (stream, req) = compact_round(&listener, &mut prior);
-        assert!(last_output(&req).starts_with("\"policy.txt\" (lines 2-2/2, 16B, lf, r") && last_output(&req).contains(")\n2\tlimit=50\n"), "{}", last_output(&req));
+        assert!(last_output(&req).starts_with("\"policy.txt\" (lines 2-2/2, 16B, lf, r") && last_output(&req).contains(")\n2\tlimit=60\n"), "{}", last_output(&req));
         respond(stream, call("edited", "edit", json!({"path":"policy.txt","changes":[
-            {"old_text":"limit=50","new_text":"limit=60"},
             {"old_text":"keep=2","new_text":"keep=3"}
         ]})));
         let (stream, req) = compact_round(&listener, &mut prior);
@@ -546,9 +544,8 @@ fn compact_prefix_and_implicit_revision_hold_across_requests_and_followups() {
         let (stream, _) = compact_round(&listener, &mut prior);
         respond(stream, edit("across_run_conflict", "limit=75", "limit=90"));
         let (stream, req) = compact_round(&listener, &mut prior);
-        assert!(last_output(&req).starts_with("REVISION_CONFLICT"));
-        assert!(last_output(&req).contains("+keep=4"));
-        assert_eq!(fs::read_to_string(&file).unwrap(), "keep=4\nlimit=75\n");
+        assert!(last_output(&req).starts_with("Edited policy.txt."), "{}", last_output(&req));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep=4\nlimit=90\n");
         fs::remove_file(&file).unwrap();
         respond(stream, call("unconfirmed_create", "write", json!({"path":"policy.txt","content":"limit=90\n"})));
         let (stream, req) = compact_round(&listener, &mut prior);
@@ -583,6 +580,10 @@ fn compact_batch_read_keeps_each_result_and_live_revision() {
     let a = root.path().join("a.txt");
     let b = root.path().join("b.txt");
     let missing = root.path().join("missing.txt");
+    let external = tempfile::tempdir().unwrap();
+    let external_file = external.path().join("outside.txt");
+    let external_check = external_file.clone();
+    let outside_read = format!("../{}-outside.txt", root.path().file_name().unwrap().to_string_lossy());
     fs::write(&a, "alpha=1\n").unwrap();
     fs::write(&b, "beta=1\n").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -592,9 +593,10 @@ fn compact_batch_read_keeps_each_result_and_live_revision() {
         let edit = |id, path, old, new| call(id, "edit", json!({
             "path":path, "changes":[{"old_text":old,"new_text":new}],
         }));
+        let external_write = external_file.clone();
         let (stream, _) = compact_round(&listener, &mut prior);
         respond_many(stream, vec![
-            call("batch", "read", json!({"paths":["a.txt","missing.txt","../outside.txt","./b.txt"],"path":null,"limit":10})),
+            call("batch", "read", json!({"paths":["a.txt","missing.txt",outside_read,"./b.txt"],"path":null,"limit":10})),
             edit("early", "a.txt", "alpha=1", "alpha=2"),
         ]);
         let (stream, req) = compact_round(&listener, &mut prior);
@@ -602,7 +604,7 @@ fn compact_batch_read_keeps_each_result_and_live_revision() {
         let text = items[items.len() - 2]["output"].as_str().unwrap();
         assert!(text.contains("\"a.txt\" (lines 1-1/1, 8B, lf, r") && text.contains(")\n1\talpha=1\n"), "{text}");
         assert!(text.contains("FILE_NOT_FOUND") && text.contains("missing.txt"));
-        assert!(text.contains("INVALID_PATH") && text.contains("../outside.txt"));
+        assert!(text.contains("FILE_NOT_FOUND") && text.contains(&outside_read));
         assert!(text.contains("\"b.txt\" (lines 1-1/1, 7B, lf, r") && text.contains(")\n1\tbeta=1\n"), "{text}");
         assert!(last_output(&req).starts_with("Edited a.txt."));
         assert_eq!(fs::read_to_string(&a).unwrap(), "alpha=2\n");
@@ -611,15 +613,15 @@ fn compact_batch_read_keeps_each_result_and_live_revision() {
         respond_many(stream, vec![
             edit("stale_b", "b.txt", "beta=1", "beta=2"),
             call("stale_absent", "write", json!({"path":"missing.txt","content":"overwrite\n"})),
-            call("outside", "write", json!({"path":"../outside.txt","content":"blocked\n"})),
+            call("outside", "write", json!({"path": external_write.to_str().unwrap(), "content":"blocked\n"})),
         ]);
         let (stream, req) = compact_round(&listener, &mut prior);
         let items = req["input"].as_array().unwrap();
         let stale_b = items[items.len() - 3]["output"].as_str().unwrap();
-        assert!(stale_b.starts_with("REVISION_CONFLICT"));
-        assert!(stale_b.contains("+external=true"));
+        assert!(stale_b.starts_with("Edited b.txt."), "{stale_b}");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "beta=2\nexternal=true\n");
         assert!(items[items.len() - 2]["output"].as_str().unwrap().starts_with("REVISION_CONFLICT"));
-        assert!(last_output(&req).starts_with("INVALID_PATH"));
+        assert!(last_output(&req).starts_with("Wrote "), "{}", last_output(&req));
         assert_eq!(fs::read_to_string(&missing).unwrap(), "externally created\n");
         respond(stream, call("mixed", "read", json!({"paths":["a.txt"],"path":"b.txt"})));
         let (stream, req) = compact_round(&listener, &mut prior);
@@ -630,12 +632,17 @@ fn compact_batch_read_keeps_each_result_and_live_revision() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     server.join().unwrap();
     assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "alpha=2\n");
-    assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "beta=1\nexternal=true\n");
+    assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "beta=2\nexternal=true\n");
+    assert_eq!(fs::read_to_string(&external_check).unwrap(), "blocked\n");
     let events = session_events(root.path());
     let batch = events.iter().find(|event| event["kind"] == "tool_result" && event["data"]["call_id"] == "batch").unwrap();
     let observed = batch["data"]["live_observations"].as_array().unwrap();
-    assert_eq!(observed.len(), 3);
+    assert_eq!(observed.len(), 4);
     assert_eq!(observed[1], json!({"path":"missing.txt","revision":null}));
+    assert!(observed.iter().any(|o| {
+        o["revision"].is_null()
+            && o["path"].as_str().is_some_and(|p| p.ends_with("-outside.txt"))
+    }), "missing external read must be recorded as absent: {observed:?}");
 }
 
 #[test]
@@ -671,7 +678,7 @@ fn compact_exec_runs_in_workspace_handles_timeout_and_folds_output() {
         let (stream, req) = compact_round(&listener, &mut prior);
         let items = req["input"].as_array().unwrap();
         assert!(items[items.len() - 2]["output"].as_str().unwrap().contains("SECRET=placeholder"));
-        assert!(last_output(&req).starts_with("INVALID_PATH"));
+        assert!(last_output(&req).contains("SECRET=1"), "reserved dirs stay readable: {}", last_output(&req));
 
         respond(stream, call("exec", "exec", json!({"command": long_cmd, "note": null})));
         let (stream, req) = compact_round(&listener, &mut prior);
@@ -1226,7 +1233,9 @@ fn context_length_exceeded_400_triggers_emergency_handoff_once() {
         let (mut t2_ok, _) = listener.accept().unwrap();
         let b2_ok = request(&mut t2_ok);
         let items = b2_ok["input"].as_array().unwrap();
-        assert_eq!(items.len(), 1, "emergency handoff must compact input to a single seed item: {b2_ok}");
+        assert_eq!(items.len(), 3, "emergency handoff must keep the seed plus a paired recent tail: {b2_ok}");
+        assert_eq!(items[1]["type"], "function_call");
+        assert_eq!(items[2]["type"], "function_call_output");
         let seed = items[0]["content"].as_str().unwrap_or("");
         assert!(seed.contains("# Original Task"), "expected deterministic handoff seed: {seed}");
         assert!(seed.contains("# Verified Workspace State"), "expected workspace state in seed: {seed}");

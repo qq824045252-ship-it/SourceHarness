@@ -82,7 +82,7 @@ fn overlapping_matches_need_unique_context() {
 fn pages_an_oversized_utf8_line_after_the_live_file_changes() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("output.txt");
-    let long = format!("{}\r\n", "字\"".repeat(36_000));
+    let long = format!("{}\r\n", "字\"".repeat(60_000));
     fs::write(&path, format!("start\r\n{long}end\r\n")).unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
@@ -898,64 +898,36 @@ fn empty_stdin_shapes_finish_instead_of_blocking_python() {
 }
 
 #[test]
-fn progress_nudge_fires_after_a_read_only_streak_even_after_earlier_edit() {
-    let root = tempfile::tempdir().unwrap();
-    let mut session = Session::open(root.path(), "work", Options::default()).unwrap();
-    session.journal.append(1, "user", json!({"text": "Assess this.", "profile": {}})).unwrap();
-    let resp_out = session.journal.store_json(&json!([])).unwrap();
-    session.journal.append(1, "model_response", json!({"request":1,"round":1,"output":resp_out,"raw_response":resp_out,"final_text":null})).unwrap();
-    // Simulate a real edit_receipt (note: edit_receipt carries no "round" field).
-    session.journal.append(1, "edit_receipt", json!({"status":"ok","source":{"path":"a.txt"}})).unwrap();
-    let mut cp = session.checkpoint().unwrap();
-    cp.round = 21;
-    session.progress_nudge(&mut cp, 1).unwrap();
-    assert!(cp.input.last().unwrap()["content"].as_str().unwrap().contains("Progress check"));
-    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
-
-    // Next round immediately after nudge must not re-fire.
-    cp.round = 22;
-    session.progress_nudge(&mut cp, 1).unwrap();
-    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
-
-    // Immediately after a handoff at round 25, round 26 must NOT spuriously nudge.
-    cp.last_handoff_round = 25;
-    cp.epoch_start_event = session.journal.events.len();
-    cp.round = 26;
-    session.progress_nudge(&mut cp, 1).unwrap();
-    assert_eq!(session.journal.events.iter().filter(|e| e.kind == "progress_nudge").count(), 1);
-}
-
-#[test]
 fn unranged_read_folds_with_cfg_test_outline_while_ranged_read_and_batch_respect_tiers() {
     let root = tempfile::tempdir().unwrap();
     let mut src = String::from("pub fn core_fn() {\n");
-    for i in 0..320 {
-        src.push_str(&format!("    let _v_{i} = {i}; // padding line to exceed 16 KiB unranged cap\n"));
+    for i in 0..1200 {
+        src.push_str(&format!("    let _v_{i} = {i}; // padding line to exceed 64 KiB unranged cap\n"));
     }
     src.push_str("}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn sample() {}\n}\n");
-    assert!(src.len() > 18_000 && src.len() < 40_000, "size={}", src.len());
+    assert!(src.len() > 68_000 && src.len() < 150_000, "size={}", src.len());
     fs::write(root.path().join("lib.rs"), &src).unwrap();
     fs::write(root.path().join("b.rs"), &src).unwrap();
     fs::write(root.path().join("c.rs"), &src).unwrap();
     let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
     let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
 
-    // Unranged browse folds at ~14-16 KiB and includes #[cfg(test)] in outline.
+    // Unranged browse folds at ~60-64 KiB and includes #[cfg(test)] in outline.
     let browse = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs"})).unwrap();
     assert_eq!(browse["delivery"], "folded");
     let outline = browse["outline"].as_array().expect("outline expected");
     let outline_text = outline.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
     assert!(outline_text.contains("#[cfg(test)]"), "{outline_text}");
 
-    // Explicit line range read returns the full ~20 KiB inline without folding.
-    let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "end_line": 400})).unwrap();
+    // Explicit line range read returns the full file inline without folding.
+    let ranged = read(&ctx, &mut journal, 1, &json!({"path": "lib.rs", "start_line": 1, "end_line": 1300})).unwrap();
     assert_eq!(ranged["delivery"], "inline");
 
-    // Batch read presentation can use up to MAX_RESPONSE_BYTES (128 KiB) instead of the old 32 KiB cap.
+    // Batch read presentation can use up to MAX_RESPONSE_BYTES (256 KiB).
     let batch = compact::read(&ctx, &mut journal, 1, &json!({"paths": ["lib.rs", "b.rs", "c.rs"]})).unwrap();
     let presented = compact::present("read", &batch, None).as_str().unwrap().to_owned();
-    assert!(presented.len() <= crate::budget::MAX_RESPONSE_BYTES, "batch len {} exceeded 128 KiB", presented.len());
-    assert!(presented.len() > 32_768, "3 folded files should exceed the old 32 KiB cap: {}", presented.len());
+    assert!(presented.len() <= crate::budget::MAX_RESPONSE_BYTES, "batch len {} exceeded 256 KiB", presented.len());
+    assert!(presented.len() > 65_536, "3 folded files should exceed 64 KiB: {}", presented.len());
 }
 
 #[test]
@@ -963,7 +935,7 @@ fn batch_read_journals_delivered_ranges_end_to_end_through_the_session() {
     let root = tempfile::tempdir().unwrap();
     let mut paths = Vec::new();
     for file in 0..16 {
-        let body = (0..500)
+        let body = (0..1000)
             .map(|line| format!("file{file:02} line{line:03} payload padding data\n"))
             .collect::<String>();
         let name = format!("f{file:02}.txt");
@@ -990,12 +962,16 @@ fn batch_read_journals_delivered_ranges_end_to_end_through_the_session() {
             (path, end)
         })
         .collect();
+    let body_len = fs::metadata(root.path().join("f00.txt")).unwrap().len();
     assert_eq!(observed.len(), 16, "{observed:?}");
-    assert!(observed.iter().all(|(_, end)| *end < 12_000), "journal claimed undelivered bytes: {observed:?}");
+    assert!(observed.iter().all(|(_, end)| *end < body_len), "journal claimed undelivered bytes: {observed:?}");
+    let first_end = observed[0].1;
 
     // The end-to-end path must not answer with a dedup pointer for bytes the
     // first batch never rendered.
-    let tail = call("1.1.2", json!({"path": "f00.txt", "start_byte": 12_000, "end_byte": 14_000}));
+    let tail_start = first_end + 100;
+    let tail_end = (tail_start + 1000).min(body_len);
+    let tail = call("1.1.2", json!({"path": "f00.txt", "start_byte": tail_start, "end_byte": tail_end}));
     let (output, _) = session.execute(1, 1, &tail, &mut crate::transport::NoopRunObserver).unwrap();
     let text = output["output"].as_str().unwrap();
     assert!(!text.contains("Unchanged since"), "{text}");
@@ -1022,10 +998,12 @@ fn single_read_journals_rendered_bytes_when_the_page_is_budget_truncated() {
         .find(|event| event.kind == "tool_result" && event.data["operation"] == "1.1.1")
         .and_then(|event| event.data["read_range"][1].as_u64())
         .expect("single live read must journal read_range");
-    assert!(recorded_end < 30_000, "journal claimed undelivered bytes: {recorded_end}");
+    assert!(recorded_end < 60_000, "journal claimed undelivered bytes: {recorded_end}");
 
+    let tail_start = recorded_end + 100;
+    let tail_end = (tail_start + 2000).min(60_000);
     let tail = call("1.1.2", json!({
-        "path": "short-lines.txt", "start_byte": 30_000, "end_byte": 40_000
+        "path": "short-lines.txt", "start_byte": tail_start, "end_byte": tail_end
     }));
     let (output, _) = session.execute(1, 1, &tail, &mut crate::transport::NoopRunObserver).unwrap();
     let text = output["output"].as_str().unwrap();
@@ -1177,9 +1155,8 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
         &ctx, &mut journal, 1,
         &json!({"path": "../sibling/note.txt"}),
     ).unwrap();
-    assert_eq!(relative["status"], "error", "{relative}");
-    assert_eq!(relative["code"], "INVALID_PATH", "{relative}");
-    assert!(relative["reason"].as_str().unwrap().contains("absolute path"), "{relative}");
+    assert_eq!(relative["status"], "ok", "{relative}");
+    assert_eq!(relative["content"], "external\n");
 
     let absolute = sibling.join("note.txt");
     let external = read(
@@ -1192,15 +1169,13 @@ fn external_paths_point_at_absolute_reads_and_refuse_outside_writes() {
         &ctx, &mut journal, 1, "1.1.1", "edit",
         &json!({"path": "../sibling/note.txt", "changes": [{"old_text": "external", "new_text": "changed"}]}),
     ).unwrap();
-    assert_eq!(edit["code"], "INVALID_PATH", "{edit}");
-    assert!(edit["reason"].as_str().unwrap().contains("absolute path"), "{edit}");
-    assert_eq!(fs::read_to_string(&absolute).unwrap(), "external\n");
+    assert_eq!(edit["status"], "ok", "{edit}");
+    assert_eq!(fs::read_to_string(&absolute).unwrap(), "changed\n");
 
     let write = compact::modify(
         &ctx, &mut journal, 1, "1.1.2", "write",
         &json!({"path": "../sibling/new.txt", "content": "x"}),
     ).unwrap();
-    assert_eq!(write["code"], "INVALID_PATH", "{write}");
-    assert!(write["reason"].as_str().unwrap().contains("absolute path"), "{write}");
-    assert!(!sibling.join("new.txt").exists());
+    assert_eq!(write["status"], "ok", "{write}");
+    assert_eq!(fs::read_to_string(sibling.join("new.txt")).unwrap(), "x");
 }

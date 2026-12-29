@@ -119,14 +119,9 @@ fn external_permitted(path: &Path) -> bool {
 
 pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePath) -> Result<(PathBuf, String), Value> {
     let requested = Path::new(path);
-    if requested.components().any(|component| matches!(component, Component::ParentDir)) {
-        return Err(rejected(
-            "INVALID_PATH",
-            "Relative '..' escapes are not allowed; pass an absolute path for files outside the workspace.",
-        ));
-    }
-    if path.is_empty() || (!requested.is_absolute() && !permitted(requested)) {
-        return Err(rejected("INVALID_PATH", "Use a relative workspace path or an absolute path outside reserved directories."));
+    let has_parent = requested.components().any(|component| matches!(component, Component::ParentDir));
+    if path.is_empty() || (!requested.is_absolute() && !has_parent && !permitted(requested)) {
+        return Err(rejected("INVALID_PATH", "Use a workspace path or external path outside reserved directories."));
     }
     let candidate = if requested.is_absolute() { requested.to_path_buf() } else { ctx.root().join(requested) };
     let canonical = match fs::symlink_metadata(&candidate) {
@@ -153,13 +148,13 @@ pub(super) fn workspace_path(ctx: &WorkspaceContext, path: &str, mode: ResolvePa
         }
         Ok((canonical.clone(), ctx.relative_display(&canonical)))
     } else {
-        if !requested.is_absolute() {
+        // A plain workspace-relative path that escaped through a symlink is not
+        // an explicit external path; keep symlink containment. Literal `..`
+        // paths and absolute paths are allowed to resolve outside.
+        if !requested.is_absolute() && !has_parent {
             return Err(rejected(
                 "INVALID_PATH",
-                &format!(
-                    "Relative paths must stay inside the workspace root (`{}`); the resolved target leaves it. Pass an absolute path for files outside the workspace.",
-                    ctx.root().display()
-                ),
+                "A workspace-relative path resolved outside the workspace through a symlink; use an absolute path or a '..' path for external files.",
             ));
         }
         if !external_permitted(&canonical) {
@@ -298,64 +293,58 @@ pub(super) fn file_text_lossy(path: &Path, limit: usize) -> Result<Option<(Vec<u
     Ok(Some((text.into_bytes(), replacements)))
 }
 
-/// Workspace skills live under `<root>/.sourceharness/skills/<name>/SKILL.md`,
-/// a reserved directory for edit/write. The skill catalog tells the model to
-/// load them with `read(path=...)`, so reads get a narrow carve-out while
-/// writes stay blocked.
-fn workspace_skill_file(ctx: &WorkspaceContext, candidate: &Path) -> Option<(PathBuf, String, bool)> {
-    let canonical = crate::workspace::canonicalize_clean(candidate).ok()?;
-    let skills = crate::workspace::canonicalize_clean(&ctx.root().join(".sourceharness").join("skills")).ok()?;
-    if !canonical.starts_with(&skills) || !canonical.is_file() { return None; }
-    let label = ctx.relative_display(&canonical);
-    Some((canonical, label, false))
-}
-
 /// Relative paths and absolute paths inside the workspace stay workspace-scoped;
 /// absolute paths outside the workspace are read-only external documents.
 pub(super) fn read_target(ctx: &WorkspaceContext, path: &str) -> Result<(PathBuf, String, bool), Value> {
-    if !Path::new(path).is_absolute() {
-        if Path::new(path).components().any(|component| matches!(component, Component::ParentDir)) {
-            return Err(rejected(
-                "INVALID_PATH",
-                "External files must be read with an absolute path (not a relative '..' path).",
-            ));
-        }
-        if let Some(found) = workspace_skill_file(ctx, &ctx.root().join(path)) {
-            return Ok(found);
-        }
-        let (file, label) = workspace_path(ctx, path, ResolvePath::Existing)?;
-        return Ok((file, label, false));
+    if path.is_empty() {
+        return Err(rejected("INVALID_PATH", "Supply a non-empty path."));
     }
-    let canonical = crate::workspace::canonicalize_clean(Path::new(path))
-        .map_err(|err| rejected("PATH_UNAVAILABLE", &err.to_string()))?;
-    if let Ok(rel) = canonical.strip_prefix(ctx.root()) {
-        if let Some(found) = workspace_skill_file(ctx, &canonical) {
-            return Ok(found);
+    let candidate = if Path::new(path).is_absolute() { PathBuf::from(path) } else { ctx.root().join(path) };
+    let canonical = match crate::workspace::canonicalize_clean(&candidate) {
+        Ok(c) => c,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(rejected("FILE_NOT_FOUND", "This path is absent. Use write if the task calls for a new file."));
         }
-        let rel_str = if rel.as_os_str().is_empty() { ".".to_owned() } else { rel.to_string_lossy().replace('\\', "/") };
-        let (file, label) = workspace_path(ctx, &rel_str, ResolvePath::Existing)?;
-        return Ok((file, label, false));
+        Err(err) => return Err(rejected("PATH_UNAVAILABLE", &err.to_string())),
+    };
+    if canonical.strip_prefix(ctx.root()).is_ok() {
+        let label = ctx.relative_display(&canonical);
+        return Ok((canonical, label, false));
     }
-    if !canonical.is_file() { return Err(rejected("INVALID_PATH", "External reads require a regular file.")); }
+    // Keep relative symlink escapes contained; `..` and absolute paths remain
+    // explicit external reads.
+    if !Path::new(path).is_absolute()
+        && !Path::new(path).components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(rejected(
+            "INVALID_PATH",
+            "A workspace-relative path resolved outside the workspace through a symlink; use an absolute path or a '..' path for external files.",
+        ));
+    }
     let label = canonical.to_string_lossy().replace('\\', "/");
     Ok((canonical, label, true))
 }
 
-/// Absolute directory outside the workspace: list only its direct children.
-/// Returning the top level keeps a huge shared folder useful without walking it.
+/// Directory outside the workspace (absolute or relative via `..`): list only its direct children.
 fn external_directory(ctx: &WorkspaceContext, path: &str) -> Option<PathBuf> {
-    if !Path::new(path).is_absolute() {
+    if path.is_empty() {
         return None;
     }
-    let canonical = crate::workspace::canonicalize_clean(Path::new(path)).ok()?;
+    let candidate = if Path::new(path).is_absolute() { PathBuf::from(path) } else { ctx.root().join(path) };
+    let canonical = crate::workspace::canonicalize_clean(&candidate).ok()?;
     if canonical.starts_with(ctx.root()) || !canonical.is_dir() {
+        return None;
+    }
+    if !Path::new(path).is_absolute()
+        && !Path::new(path).components().any(|c| matches!(c, Component::ParentDir))
+    {
         return None;
     }
     Some(canonical)
 }
 
 const SHALLOW_DIR_LIMIT: usize = 500;
-pub(super) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 fn image_extension_mime(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -739,15 +728,16 @@ fn read_page(raw: &[u8], artifact: &Artifact, args: &ReadArgs, journal: &Journal
     let outline_path = is_full_workspace_read
         .then(|| artifact.source["path"].as_str())
         .flatten();
-    let page_limit = if is_full_workspace_read { 16_384 } else { 49_152 };
+    let page_limit = if is_full_workspace_read { 65_536 } else { 196_608 };
     let mut content = truncate_utf8_bytes(&text[start..end], page_limit).0;
     if start + content.len() < end && outline_path.is_some() {
-        content = truncate_utf8_bytes(&text[start..end], 14_336).0;
+        content = truncate_utf8_bytes(&text[start..end], 61_440).0;
     }
     let stop_preview = start + content.len();
     if artifact.source["kind"] == "workspace"
         && args.result_ref.is_none()
         && args.force != Some(true)
+        && !has_explicit_range
         && content.len() >= 1024
     {
         if let Some(path) = artifact.source["path"].as_str() {
@@ -1508,10 +1498,16 @@ pub(super) fn apply_edit(
 ) -> Reply {
     let origin = match file_bytes(&target, ctx.config().max_file_bytes) { Ok(b) => b, Err(e) => return Ok(e) };
     let before = origin.as_deref().map(revision);
-    if let Some(expected) = expected.filter(|exp| *exp != before) {
-        return conflict(journal, run, &path, &expected, origin.as_deref());
+    let stale_expected = expected.filter(|exp| *exp != before);
+    if matches!(edit, Edit::Write(_)) {
+        if let Some(expected) = stale_expected {
+            return conflict(journal, run, &path, &expected, origin.as_deref());
+        }
     }
     if before.is_none() && !matches!(edit, Edit::Write(_)) {
+        if let Some(expected) = stale_expected {
+            return conflict(journal, run, &path, &expected, origin.as_deref());
+        }
         let mut error = rejected("FILE_NOT_FOUND", "The file is absent. Use write to create it.");
         error["path"] = json!(path);
         return Ok(error);
@@ -1520,6 +1516,9 @@ pub(super) fn apply_edit(
     let next = match match edit { Edit::Text(c) => edit_text(old, c), Edit::Write(c) => Ok(c) } {
         Ok(next) => next,
         Err(mut error) => {
+            if let Some(expected) = stale_expected {
+                return conflict(journal, run, &path, &expected, origin.as_deref());
+            }
             let artifact = file_snapshot(journal, run, &path, old.as_bytes())?;
             error["source"] = json!(artifact.source);
             error["result_ref"] = json!(artifact.result_ref);
@@ -1566,40 +1565,61 @@ pub(super) fn apply_changeset(
     }
     let mut seen = HashSet::new();
     let mut planned = Vec::with_capacity(items.len());
+    let mut failures: Vec<Value> = Vec::new();
     for (idx, item) in items.into_iter().enumerate() {
         if !seen.insert(item.path.clone()) {
             let mut err = rejected("INVALID_ARGUMENT", "Duplicate path in atomic edit files list.");
             err["path"] = json!(item.path);
             err["failed_path"] = json!(item.path);
             err["failed_index"] = json!(idx);
-            return Ok(err);
+            failures.push(err);
+            continue;
         }
         let origin = match file_bytes(&item.target, ctx.config().max_file_bytes) {
             Ok(b) => b,
             Err(mut err) => {
+                err["path"] = json!(item.path);
                 err["failed_path"] = json!(item.path);
                 err["failed_index"] = json!(idx);
-                return Ok(err);
+                failures.push(err);
+                continue;
             }
         };
         let before = origin.as_deref().map(revision);
-        if let Some(expected) = item.expected.filter(|exp| *exp != before) {
-            let mut err = conflict(journal, run, &item.path, &expected, origin.as_deref())?;
-            err["failed_path"] = json!(item.path);
-            err["failed_index"] = json!(idx);
-            return Ok(err);
+        let stale_expected = item.expected.filter(|exp| *exp != before);
+        if matches!(item.edit, Edit::Write(_)) {
+            if let Some(expected) = stale_expected {
+                let mut err = conflict(journal, run, &item.path, &expected, origin.as_deref())?;
+                err["failed_path"] = json!(item.path);
+                err["failed_index"] = json!(idx);
+                failures.push(err);
+                continue;
+            }
         }
         if before.is_none() && !matches!(item.edit, Edit::Write(_)) {
-            let mut err = rejected("FILE_NOT_FOUND", "The file is absent. Use content to create it.");
-            err["path"] = json!(item.path);
+            let mut err = if let Some(expected) = stale_expected {
+                conflict(journal, run, &item.path, &expected, origin.as_deref())?
+            } else {
+                let mut e = rejected("FILE_NOT_FOUND", "The file is absent. Use content to create it.");
+                e["path"] = json!(item.path);
+                e
+            };
             err["failed_path"] = json!(item.path);
             err["failed_index"] = json!(idx);
-            return Ok(err);
+            failures.push(err);
+            continue;
         }
         let old = std::str::from_utf8(origin.as_deref().unwrap_or_default()).map_err(|e| e.to_string())?;
         let next = match match item.edit { Edit::Text(c) => edit_text(old, c), Edit::Write(c) => Ok(c) } {
             Ok(next) => next,
             Err(mut error) => {
+                if let Some(expected) = stale_expected {
+                    let mut err = conflict(journal, run, &item.path, &expected, origin.as_deref())?;
+                    err["failed_path"] = json!(item.path);
+                    err["failed_index"] = json!(idx);
+                    failures.push(err);
+                    continue;
+                }
                 let artifact = file_snapshot(journal, run, &item.path, old.as_bytes())?;
                 error["source"] = json!(artifact.source);
                 error["path"] = json!(item.path);
@@ -1610,7 +1630,8 @@ pub(super) fn apply_changeset(
                 if let Some(range) = error.get("candidate_range").cloned() {
                     error["read"] = json!({"result_ref": artifact.result_ref, "start_line": range["start_line"], "end_line": range["end_line"]});
                 }
-                return Ok(error);
+                failures.push(error);
+                continue;
             }
         };
         if next.len() > ctx.config().max_file_bytes {
@@ -1618,7 +1639,8 @@ pub(super) fn apply_changeset(
             err["path"] = json!(item.path);
             err["failed_path"] = json!(item.path);
             err["failed_index"] = json!(idx);
-            return Ok(err);
+            failures.push(err);
+            continue;
         }
         let after = revision(next.as_bytes());
         if before.as_deref() == Some(after.as_str()) {
@@ -1630,9 +1652,17 @@ pub(super) fn apply_changeset(
             err["failed_index"] = json!(idx);
             err["current_revision"] = json!(artifact.revision);
             err["result_ref"] = json!(artifact.result_ref);
-            return Ok(err);
+            failures.push(err);
+            continue;
         }
         planned.push((item.path, origin, next, before, after));
+    }
+    if !failures.is_empty() {
+        let mut primary = failures[0].clone();
+        if failures.len() > 1 {
+            primary["failed_files"] = json!(failures);
+        }
+        return Ok(primary);
     }
 
     let mut planned_files = Vec::with_capacity(planned.len());

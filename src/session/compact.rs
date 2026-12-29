@@ -39,7 +39,7 @@ const BATCH_FILE_MAX_BYTES: usize = 50 * 1024;
 /// `read(paths=[...])`). Individual images are capped by `MAX_IMAGE_BYTES`;
 /// this caps the sum so several large images cannot blow past the transport's
 /// request body limit (HTTP 413).
-const MAX_INLINE_IMAGE_BYTES_PER_CALL: usize = 8 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES_PER_CALL: usize = 20 * 1024 * 1024;
 /// Single source of truth for the `job wait` cap: the model-visible schema
 /// and the session's clamp must agree (the 12-09 archive showed a stale
 /// hard-coded limit text drifting from the kernel).
@@ -196,8 +196,20 @@ struct WriteArgs { path: String, content: String }
 
 pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, operation: &str, tool: &str, args: &Value) -> Reply {
     if let Some(result) = tools::resume_edit(ctx, journal, run, operation) { return result; }
-    if tool == "edit" && !args["files"].is_null() {
-        if !args["path"].is_null() || !args["changes"].is_null() {
+    let has_files = match &args["files"] {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        Value::String(raw) => !raw.trim().is_empty() && raw.trim() != "[]",
+        _ => true,
+    };
+    let has_path = args["path"].as_str().is_some_and(|s| !s.trim().is_empty());
+    let has_changes = match &args["changes"] {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    };
+    if tool == "edit" && has_files {
+        if has_path || has_changes {
             return Ok(rejected("INVALID_ARGUMENT", "Use either files=[...] or path+changes, not both."));
         }
         let files: Vec<FileEditArg> = match &args["files"] {
@@ -227,6 +239,9 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
         return Ok(result);
     }
     let (path, edit) = if tool == "edit" {
+        if has_path && !has_changes {
+            return Ok(rejected("INVALID_ARGUMENT", "edit with path requires a non-empty changes array: [{\"old_text\":\"...\",\"new_text\":\"...\"}]."));
+        }
         let a: EditArgs = match parse(args) { Ok(a) => a, Err(e) => return Ok(e) };
         (a.path, Edit::Text(a.changes))
     } else {
@@ -245,18 +260,6 @@ pub(super) fn modify(ctx: &WorkspaceContext, journal: &mut Journal, run: usize, 
 pub(super) fn observed_revision(journal: &Journal, path: &str) -> Option<Option<String>> {
     for event in journal.events.iter().rev() {
         if event.kind == "handoff" { break; }
-        if event.kind == "exec_receipt"
-            && event.data["changed"].as_array().is_some_and(|p| p.iter().any(|s| s == path))
-        {
-            if let Some(ws) = event.data["workspace_revision"].as_str() {
-                if let Ok(bytes) = journal.get(ws) {
-                    if let Ok(map) = serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes) {
-                        return Some(map.get(path).cloned());
-                    }
-                }
-            }
-            break;
-        }
         if event.kind != "tool_result" { continue; }
         if let Some(obs) = event.data["live_observations"].as_array().and_then(|f| f.iter().rev().find(|x| x["path"] == path)) {
             return Some(obs["revision"].as_str().map(str::to_owned));
@@ -289,14 +292,7 @@ pub(super) fn present_with_vision(tool: &str, result: &Value, warning: Option<&V
     if let Some(w) = warning {
         let kind = w["kind"].as_str().unwrap_or("LOOP_WARNING");
         let rounds = &w["count"];
-        match kind {
-            "EXEC_WITHOUT_PROGRESS" => {
-                let _ = write!(footer, "\nEXEC_WITHOUT_PROGRESS: Shell probes made no progress ({rounds} rounds). Stop probing and edit or conclude.");
-            }
-            _ => {
-                let _ = write!(footer, "\n{kind}: Repeated failure ({rounds} rounds). Inspect fresh evidence or try a different approach.");
-            }
-        }
+        let _ = write!(footer, "\n{kind}: Repeated failure ({rounds} rounds). Inspect fresh evidence or try a different approach.");
     }
     let budget = MAX_RESPONSE_BYTES.saturating_sub(footer.len());
     let mut shown_ranges = Vec::new();
@@ -656,38 +652,6 @@ mod tests {
     }
 
     #[test]
-    fn observed_revision_tracks_exec_deletion_so_write_recreates_cleanly() {
-        let (dir, ctx, mut journal) = test_ctx_and_journal();
-        let write1 = modify(
-            &ctx, &mut journal, 1, "1.1.1", "write",
-            &json!({"path": "scratch.py", "content": "print(1)\n"}),
-        ).unwrap();
-        assert_eq!(write1["status"], "ok");
-        journal.append(1, "tool_result", json!({
-            "operation": "1.1.1", "name": "write", "status": "ok",
-            "source": write1["source"], "revision": write1["revision"],
-            "live_observation": true,
-        })).unwrap();
-
-        // Simulate exec deleting scratch.py and recording an empty manifest + changed.
-        fs::remove_file(dir.path().join("scratch.py")).unwrap();
-        let after_ws = journal.put(b"{}").unwrap();
-        journal.append(1, "exec_receipt", json!({
-            "status": "ok", "operation": "1.2.1",
-            "workspace_revision": after_ws,
-            "changed": ["scratch.py"],
-        })).unwrap();
-
-        assert_eq!(observed_revision(&journal, "scratch.py"), Some(None));
-        let write2 = modify(
-            &ctx, &mut journal, 1, "1.3.1", "write",
-            &json!({"path": "scratch.py", "content": "print(2)\n"}),
-        ).unwrap();
-        assert_eq!(write2["status"], "ok", "write after exec rm must succeed: {write2}");
-        assert_eq!(fs::read_to_string(dir.path().join("scratch.py")).unwrap(), "print(2)\n");
-    }
-
-    #[test]
     fn read_respects_gitignore_in_directory_search() {
         let (dir, ctx, mut journal) = test_ctx_and_journal();
         fs::write(dir.path().join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
@@ -750,7 +714,7 @@ mod tests {
         let (dir, ctx, mut journal) = test_ctx_and_journal();
         let mut paths = Vec::new();
         for file in 0..16 {
-            let body = (0..500)
+            let body = (0..2000)
                 .map(|line| format!("file{file:02} line{line:03} payload padding data\n"))
                 .collect::<String>();
             let name = format!("f{file:02}.txt");
@@ -780,19 +744,23 @@ mod tests {
         assert_eq!(header_end, last_rendered, "header must match the last rendered line");
         let files = batch["files"].as_array().unwrap();
         let observations = batch_observations(files, &presentation.shown_ranges);
+        let body_len = fs::metadata(dir.path().join("f00.txt")).unwrap().len();
         assert_eq!(observations.len(), 16, "{observations:?}");
         for (index, observation) in observations.iter().enumerate() {
             let end = observation["read_range"][1].as_u64().unwrap();
-            assert!(end < 12_000, "file {index} claimed bytes it never rendered: {observation}");
+            assert!(end < body_len, "file {index} claimed bytes it never rendered: {observation}");
         }
+        let first_end = observations[0]["read_range"][1].as_u64().unwrap();
         journal.append(1, "tool_result", json!({
             "name": "read", "status": "ok", "live_observations": observations,
         })).unwrap();
 
-        // The rendered share ends well before byte 12,000; a later single read
-        // of [12_000, 14_000) was never in context and must return content.
+        // The rendered share ends well before the file's end; a later single
+        // read beyond that share was never in context and must return content.
+        let tail_start = first_end + 100;
+        let tail_end = (tail_start + 1000).min(body_len);
         let tail = read(&ctx, &mut journal, 1, &json!({
-            "path": "f00.txt", "start_byte": 12_000, "end_byte": 14_000
+            "path": "f00.txt", "start_byte": tail_start, "end_byte": tail_end
         })).unwrap();
         assert_ne!(tail["deduped"], true, "unrendered bytes must not dedup: {tail}");
         assert!(!tail["content"].as_str().unwrap_or("").is_empty(), "{tail}");
@@ -812,7 +780,7 @@ mod tests {
             } else {
                 let name = format!("large_{i:02}.rs");
                 let mut body = format!("pub fn large_head_{i}() {{\n");
-                for line in 0..320 {
+                for line in 0..1100 {
                     body.push_str(&format!("    let _slot_{line} = {line}; // padding payload for batch read test\n"));
                 }
                 body.push_str(&format!("}}\n\npub fn large_tail_symbol_{i}() -> usize {{ {i} }}\n"));
@@ -824,7 +792,7 @@ mod tests {
         assert_eq!(batch["status"], "ok", "{batch}");
         let presented = present("read", &batch, None);
         let rendered = presented.as_str().unwrap();
-        assert!(rendered.len() <= MAX_RESPONSE_BYTES, "batch exceeded 128 KiB: {}", rendered.len());
+        assert!(rendered.len() <= MAX_RESPONSE_BYTES, "batch exceeded 256 KiB: {}", rendered.len());
 
         let mut offsets = Vec::with_capacity(paths.len());
         for name in &paths {
@@ -1184,10 +1152,10 @@ mod tests {
             "content": format!("{name:?} (image image/png, {bytes}B, r1)"),
             "image": {"mime_type": "image/png", "bytes": bytes, "data_url": "data:image/png;base64,AAAA"},
         });
-        let three_mib = 3 * 1024 * 1024;
+        let eight_mib = 8 * 1024 * 1024;
         let batch = json!({
             "status": "ok",
-            "files": [image("a.png", three_mib), image("b.png", three_mib), image("c.png", three_mib)],
+            "files": [image("a.png", eight_mib), image("b.png", eight_mib), image("c.png", eight_mib)],
         });
         let presented = present_with_vision("read", &batch, None, true);
         let parts = presented.text.as_array().expect("batch with images must return blocks");
@@ -1195,18 +1163,19 @@ mod tests {
         let text = parts[0]["text"].as_str().unwrap();
         assert!(text.contains("total limit"), "{text}");
         assert_eq!(presented.shown_ranges.len(), 3);
-        assert_eq!(presented.shown_ranges[0], Some((0, three_mib)));
-        assert_eq!(presented.shown_ranges[1], Some((0, three_mib)));
+        assert_eq!(presented.shown_ranges[0], Some((0, eight_mib)));
+        assert_eq!(presented.shown_ranges[1], Some((0, eight_mib)));
         assert_eq!(presented.shown_ranges[2], None, "degraded image must have delivered=None");
 
-        // Two 3 MiB images fit under the 8 MiB per-call cap and both stay inline.
-        let two = json!({
+        // Three 3 MiB images fit under the 20 MiB per-call cap and all stay inline.
+        let three_mib = 3 * 1024 * 1024;
+        let three = json!({
             "status": "ok",
-            "files": [image("a.png", three_mib), image("b.png", three_mib)],
+            "files": [image("a.png", three_mib), image("b.png", three_mib), image("c.png", three_mib)],
         });
-        let both = present_with_vision("read", &two, None, true);
-        assert_eq!(both.text.as_array().unwrap().len(), 3, "two 3 MiB images must both stay inline");
-        assert!(both.shown_ranges.iter().all(Option::is_some));
+        let all = present_with_vision("read", &three, None, true);
+        assert_eq!(all.text.as_array().unwrap().len(), 4, "three 3 MiB images must all stay inline");
+        assert!(all.shown_ranges.iter().all(Option::is_some));
     }
 
     #[test]

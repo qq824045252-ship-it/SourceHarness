@@ -108,13 +108,12 @@ fn edit_and_write_allow_absolute_paths_outside_workspace_while_blocking_relative
     let blocked = edit(&ctx, &mut journal, git_cfg.to_str().unwrap(), "false", "true");
     assert_eq!(blocked["code"], "INVALID_PATH", "{blocked}");
 
-    // Relative '..' escapes remain blocked.
+    // Relative '..' paths resolve cleanly to the sibling file.
     let relative = read(
         &ctx, &mut journal, 1,
         &json!({"path": "../sibling/note.txt"}),
     ).unwrap();
-    assert_eq!(relative["code"], "INVALID_PATH", "{relative}");
-    assert!(relative["reason"].as_str().unwrap().contains("absolute path"), "{relative}");
+    assert_eq!(relative["status"], "ok", "{relative}");
 }
 
 #[test]
@@ -153,8 +152,8 @@ fn edit_and_write_reject_reserved_directories_by_absolute_path() {
 
     let env = ctx.root().join(".env");
     let result = write_file(&ctx, &mut journal, env.to_str().unwrap(), "SECRET=1\n");
-    assert_eq!(result["code"], "INVALID_PATH", "{result}");
-    assert!(!env.exists());
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(fs::read_to_string(&env).unwrap(), "SECRET=1\n");
 }
 
 #[test]

@@ -11,7 +11,6 @@ mod lock;
 mod manage;
 #[cfg(any(windows, test))]
 mod mini_shell;
-mod nudge;
 mod output;
 mod runner;
 mod serve;
@@ -510,7 +509,6 @@ impl Session {
                 handoff::account_event(&mut cp, &self.journal, &self.journal.events[idx]);
             }
             self.maybe_handoff(client, &mut cp, observer)?;
-            self.progress_nudge(&mut cp, run)?;
             cp.attach_steering();
             let round = cp.round + 1;
             let turn_start = Instant::now();
@@ -1282,7 +1280,7 @@ impl Session {
     }
 
     fn fold_text_output(&mut self, run: usize, source: Value, text: String) -> Result<Value, String> {
-        const INLINE_LIMIT: usize = 65_536;
+        const INLINE_LIMIT: usize = crate::budget::MAX_RESPONSE_BYTES;
         let total_bytes = text.len();
         let total_lines = text.lines().count();
         if total_bytes > INLINE_LIMIT {

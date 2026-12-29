@@ -61,14 +61,13 @@ class RepoInvariantsTests(unittest.TestCase):
         self.addCleanup(td.cleanup)
         root = Path(td.name)
         subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
-        (root / "big.bin").write_bytes(b"x" * (100 * 1024 + 1))
         trace = root / "reports" / "live-new" / "results.jsonl"
         trace.parent.mkdir(parents=True)
         trace.write_text("{}\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(root), "add", "."], check=True)
 
         tags = {v.split("]", 1)[0] for v in check_tracked_artifacts(root)}
-        self.assertIn("[repo-size", tags)
+        self.assertNotIn("[repo-size", tags)
         self.assertIn("[raw-trace", tags)
 
 

@@ -21,22 +21,6 @@ import sys
 from pathlib import Path
 
 TEST_MARKER = "#[cfg(test)]"
-MAX_TRACKED_BYTES = 100 * 1024
-
-# Core execution modules with an explicit higher ceiling (still bounded, unlike
-# LARGE_FILE_WHITELIST which disables size checks completely).
-FILE_SIZE_OVERRIDES = {
-    "src/session/exec.rs": 200 * 1024,
-}
-
-# Corpora and compressed historical case archives are intentional inputs.
-LARGE_FILE_WHITELIST = {
-    "scripts/harness_tasks.jsonl",
-    "scripts/live_tasks.jsonl",
-    "docs/evidence/phase14-1000-2026-11-29/cases-trackA.jsonl.gz",
-    "docs/evidence/v21-regression-2026-11-29/cases.jsonl.gz",
-    "docs/evidence/v21-phase3-regression-2026-11-29/cases-trackA.jsonl.gz",
-}
 
 # Pre-policy report traces kept as historical baselines. New report dumps must
 # stay local or be attached to a release.
@@ -195,11 +179,6 @@ def check_tracked_artifacts(root: Path) -> list[str]:
         path = root / rel
         if not path.is_file():
             continue
-        limit = FILE_SIZE_OVERRIDES.get(rel, MAX_TRACKED_BYTES)
-        if path.stat().st_size > limit and rel not in LARGE_FILE_WHITELIST:
-            violations.append(
-                f"[repo-size] {rel}: over {limit // 1024} KiB; keep raw data local or attach it to a release"
-            )
         if rel.startswith("reports/") and rel.endswith((".jsonl", ".csv")) and rel not in REPORT_TRACE_WHITELIST:
             violations.append(
                 f"[raw-trace] {rel}: raw report traces stay local; commit Markdown summaries and provenance"

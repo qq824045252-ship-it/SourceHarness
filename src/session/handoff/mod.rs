@@ -27,6 +27,9 @@ Be concrete and name exact file paths, symbols, error messages, and reasons (avo
 - in_progress: exact file/function/blocker currently being worked on and the immediate next step. \
 - next_reads: up to 4 workspace-relative file paths (plain paths, no line ranges) that will be auto-preloaded into the next window's Working Set.";
 /// Bounds applied to model-written note fields so a runaway answer cannot flood the seed.
+/// Maximum UTF-8 JSON bytes of verbatim recent turns preserved after compaction
+/// (Pi-style sliding-window compaction so the model keeps hot working context).
+const VERBATIM_TAIL_MAX_BYTES: usize = 96 * 1024;
 const MAX_NOTE_ITEMS: usize = 30;
 const MAX_NOTE_TEXT: usize = 1200;
 
@@ -136,6 +139,66 @@ fn perform(session: &mut Session, note: Option<&str>) -> Result<HandoffInfo, Str
     record(session, &cp, HandoffTrigger::Manual, semantics, false, None, None).map(|(info, _)| info)
 }
 
+/// Retain the most recent complete turn groups from `input` (excluding index 0,
+/// which is the initial prompt or prior handoff seed already represented in `seed`)
+/// up to `max_bytes`, preserving paired `function_call` / `function_call_output` items.
+fn retain_recent_tail(input: &[serde_json::Value], max_bytes: usize) -> Vec<serde_json::Value> {
+    if input.len() <= 1 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let slice = &input[1..];
+    let mut groups: Vec<&[serde_json::Value]> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..slice.len() {
+        let cur = &slice[i];
+        let prev = &slice[i - 1];
+        let cur_type = cur["type"].as_str().unwrap_or("");
+        let prev_type = prev["type"].as_str().unwrap_or("");
+        let cur_role = cur["role"].as_str().unwrap_or("");
+        let starts_new_group = if cur_type == "function_call_output" {
+            false
+        } else if cur_role == "user" || cur_type == "reasoning" {
+            true
+        } else if cur_type == "function_call" || cur_type == "message" || cur_role == "assistant" {
+            !matches!(prev_type, "reasoning" | "function_call" | "message") && prev["role"].as_str() != Some("assistant")
+        } else {
+            true
+        };
+        if starts_new_group {
+            groups.push(&slice[start..i]);
+            start = i;
+        }
+    }
+    groups.push(&slice[start..]);
+
+    let mut kept_rev: Vec<&[serde_json::Value]> = Vec::new();
+    let mut used = 0usize;
+    for group in groups.into_iter().rev() {
+        let group_bytes: usize = group.iter().map(crate::budget::json_byte_len).sum();
+        if used + group_bytes > max_bytes {
+            break;
+        }
+        used += group_bytes;
+        kept_rev.push(group);
+    }
+    kept_rev.reverse();
+    let mut out: Vec<serde_json::Value> = kept_rev.into_iter().flatten().cloned().collect();
+    // Safety invariant: every function_call_output in the retained tail must have its matching function_call.
+    let call_ids: std::collections::HashSet<&str> = out
+        .iter()
+        .filter(|v| v["type"].as_str() == Some("function_call"))
+        .filter_map(|v| v["call_id"].as_str())
+        .collect();
+    let has_orphan = out
+        .iter()
+        .filter(|v| v["type"].as_str() == Some("function_call_output"))
+        .any(|v| v["call_id"].as_str().is_none_or(|id| !call_ids.contains(id)));
+    if has_orphan {
+        out.clear();
+    }
+    out
+}
+
 fn record(
     session: &mut Session, cp: &Checkpoint, trigger: HandoffTrigger, semantics: Option<SemanticNote>, degraded: bool,
     note_usage: Option<serde_json::Value>, rot_gc_pct: Option<usize>,
@@ -161,8 +224,18 @@ fn record(
     };
     let packet_hash = session.journal.store_json(&serde_json::to_value(&packet).map_err(|e| e.to_string())?)?;
     let seed = render_seed(&packet);
-    let seed_bytes = seed.len();
-    let seed_input = json!([{"role":"user","content":seed}]);
+    let tail = retain_recent_tail(&cp.input, VERBATIM_TAIL_MAX_BYTES);
+    let mut seed_items = Vec::with_capacity(1 + tail.len());
+    seed_items.push(json!({"role":"user","content":seed}));
+    seed_items.extend(tail);
+    // Keep this in sync with the replay check in `mod.rs`: it sums every
+    // `content` field in the recorded seed input, including retained tail turns.
+    let seed_bytes: usize = seed_items
+        .iter()
+        .filter_map(|item| item["content"].as_str())
+        .map(str::len)
+        .sum();
+    let seed_input = serde_json::Value::Array(seed_items);
     let seed_hash = session.journal.store_json(&seed_input)?;
     let mut data = json!({
         "epoch": epoch,
@@ -516,7 +589,9 @@ mod tests {
 
         let info = perform(&mut session, Some("Halfway through the parser rewrite.")).unwrap();
         let cp = session.checkpoint().unwrap();
-        assert_eq!(cp.input.len(), 1);
+        // The seed replaces the old window but keeps a bounded verbatim tail
+        // (function_call + its output, plus the intervening user steering).
+        assert_eq!(cp.input.len(), 4, "seed plus retained tail: {:?}", cp.input);
         assert_eq!(cp.epoch, 1);
         assert_eq!(cp.handoff_count, 1);
         assert_eq!(info.run, 1);

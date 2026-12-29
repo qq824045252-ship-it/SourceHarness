@@ -187,7 +187,7 @@ fn soft_handoff_triggers_at_green_verification_exec_and_reuses_new_prefix() {
     assert_eq!(requests.len(), 7, "three plain rounds, verify exec, note turn, then three new-epoch rounds");
     assert_eq!(requests[3]["tools"], requests[0]["tools"], "the note turn must reuse the main loop's tool prefix");
     let seed = seed(&base);
-    assert_eq!(requests[4]["input"].as_array().unwrap().len(), 1, "the new epoch starts from the seed alone");
+    assert_eq!(requests[4]["input"].as_array().unwrap().len(), 7, "the new epoch starts from the seed plus the retained verbatim tail");
     assert_eq!(requests[4]["input"][0]["content"], seed);
     assert_eq!(requests[5]["input"][0]["content"], seed);
     assert_eq!(requests[6]["input"][0]["content"], seed);

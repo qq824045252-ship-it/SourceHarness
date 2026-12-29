@@ -2,8 +2,8 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
-/// Hard 128 KiB response payload budget enforced across tool outputs.
-pub const MAX_RESPONSE_BYTES: usize = 131_072;
+/// Hard 256 KiB response payload budget enforced across tool outputs.
+pub const MAX_RESPONSE_BYTES: usize = 262_144;
 
 /// Maximum byte length of a single hit line snippet in `search_result`.
 pub const MAX_HIT_TEXT_BYTES: usize = 600;

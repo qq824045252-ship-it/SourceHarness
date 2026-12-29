@@ -1,6 +1,6 @@
 # SourceHarness 限制参数修改指南
 
-版本基准：`source_harness 4.0.2`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
+版本基准：`source_harness 4.0.5`（`Cargo.toml`）。所有结论来自本仓库源码，出处见每节「代码位置」。
 
 ## 1. 改哪里
 
@@ -41,7 +41,7 @@
 | `max_file_bytes` | 33554432（32 MiB） | read / edit / write 单文件最大字节数 | `SOURCE_HARNESS_MAX_FILE_BYTES`（>0） | 无 |
 | `max_list_entries` | 100000 | 工作区遍历返回条目上限 | `SOURCE_HARNESS_MAX_LIST_ENTRIES`（>0） | 无 |
 | `max_replay_turns` | 0 | TUI 冷启动回放对话条数，`0` = 全部回放 | `SOURCE_HARNESS_MAX_REPLAY_TURNS` | 无 |
-| `loop_guard_threshold` | 10 | 循环守卫连续失败暂停阈值，`0` = 关闭（`exec` 停顿为 `2x`） | `SOURCE_HARNESS_LOOP_GUARD_THRESHOLD` | 无 |
+| `loop_guard_threshold` | 10 | 重复相同工具调用 + 相同错误指纹连续失败的暂停阈值，`0` = 关闭（只保留真正的死循环熔断） | `SOURCE_HARNESS_LOOP_GUARD_THRESHOLD` | 无 |
 | `skills_inherit_global` | `null`（等同 `true`） | 工作区是否继承全局 skills（设 `false` 仅保留工作区 skills 与白名单） | 无 | 无 |
 | `skills_enable` | `[]` | 全局 skill 白名单（即使 `skills_inherit_global: false` 也启用） | 无 | 无 |
 | `skills_disable` | `[]` | 全局 skill 黑名单（屏蔽指定全局 skill） | 无 | 无 |
@@ -78,10 +78,10 @@
 
 | 限制 | 值 | 位置 |
 | --- | --- | --- |
-| 单次工具响应硬预算 | 131072 字节（128 KiB） | `src/budget.rs` `MAX_RESPONSE_BYTES` |
+| 单次工具响应硬预算 | 262144 字节（256 KiB） | `src/budget.rs` `MAX_RESPONSE_BYTES` |
 | 搜索结果单条摘要 | 600 字节 | `src/budget.rs` `MAX_HIT_TEXT_BYTES` |
-| 大响应折叠阈值（skill/mcp 转 artifact + 截断预览） | 65536 字节（64 KiB） | `src/session/mod.rs` `INLINE_LIMIT` |
-| read 单页内容（盲读 16 KiB，带 outline 时 14 KiB；指定范围精准读 48 KiB；批量读总预算 32 KiB，`paths` 可共享 `start_line`/`end_line`/`force`，每条路径还可加 `:start-end` 指定独立行段） | 16 / 48 / 32 KiB | `src/session/tools.rs` / `src/session/compact.rs` |
+| 大响应折叠阈值（skill/mcp 转 artifact + 截断预览） | 262144 字节（256 KiB） | `src/session/mod.rs` `INLINE_LIMIT` |
+| read 单页内容（盲读 64 KiB，带 outline 时 60 KiB；指定范围精准读 192 KiB；批量读总预算 256 KiB、单文件上限 50 KiB，`paths` 可共享 `start_line`/`end_line`/`force`，每条路径还可加 `:start-end` 指定独立行段） | 64 / 192 / 256 KiB（单文件 50 KiB） | `src/session/tools.rs` / `src/session/compact.rs` |
 | exec 输出预览上限（成功 8 KiB + cargo/pytest 摘要；失败 >6 KiB 触发 L2 提炼，上限 16 KiB） | 8 / 6 / 16 KiB | `src/session/output.rs` |
 | exec 命令字符串上限 | 131072 字节（128 KiB） | `src/session/exec.rs` `MAX_COMMAND_BYTES` |
 | exec stdin 上限 | 1048576 字节（1 MiB） | `src/session/exec.rs` `MAX_STDIN_BYTES` |
@@ -89,11 +89,12 @@
 | `job wait` 的 `timeout_seconds` 上限（schema 与会话 clamp 共用同一常量） | 300 秒 | `src/session/compact.rs` `JOB_WAIT_MAX_SECONDS` |
 | 搜索命中总数 / 单文件命中 / 目录分布文件数 | 500 / 100 / 100 | `src/session/tools.rs` |
 | handoff 种子上限 / 触碰文件数 / 最小间隔轮数 | 64 KiB / 150 / 3 | `src/session/handoff/` |
+| handoff 压缩保留原文尾巴 | 96 KiB | `src/session/handoff/mod.rs` `VERBATIM_TAIL_MAX_BYTES` |
 | handoff ledger / 工作集 / 单文件 / 工作文件数 / 失败预览 | 6 KiB / 16 KiB / 6 KiB / 4 / 6 KiB | `src/session/handoff/` |
 | RotGC 触发下限（输入占比 / 工具输出字节） | 35% / 1024 | `src/session/handoff/` |
 | HTTP 重试次数 / 退避毫秒 | 6 次 / `[1000, 2000, 4000, 8000, 15000]` | `src/transport/mod.rs` |
 | MCP 默认请求超时 | 180 秒 | `src/mcp.rs` `DEFAULT_MCP_TIMEOUT_SECS` |
-| `read` 本地图片内联上限（`.png`/`.jpg`/`.webp`） | 4 MiB | `src/session/tools.rs` `MAX_IMAGE_BYTES` |
+| `read` 本地图片内联上限（`.png`/`.jpg`/`.webp`） | 10 MiB | `src/session/tools.rs` `MAX_IMAGE_BYTES` |
 | 单份 `AGENTS.md` 注入上限（按 UTF-8 截断并产生启动告警） | 32 KiB | `src/agents_md.rs` `MAX_AGENTS_MD_BYTES` |
 | Skill 目录简介截断 / 规范告警线（名称 / 简介 / 正文行 / 正文字节） | 600 字节 / 64 / 1024 / 500 行 / 24 KiB | `src/skills.rs` |
 

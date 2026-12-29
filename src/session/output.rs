@@ -13,11 +13,11 @@
 
 use crate::budget::{truncate_head_tail_utf8, truncate_utf8_bytes};
 
-pub(super) const SUCCESS_PREVIEW_BUDGET: usize = 8192;
-const SUCCESS_HEAD_BYTES: usize = 3072;
-const FAILURE_DISTILL_THRESHOLD: usize = 6144;
-pub(super) const FAILURE_PREVIEW_BUDGET: usize = 16_384;
-const FAILURE_HEAD_BYTES: usize = 3072;
+pub(super) const SUCCESS_PREVIEW_BUDGET: usize = 32_768;
+const SUCCESS_HEAD_BYTES: usize = 8192;
+const FAILURE_DISTILL_THRESHOLD: usize = 32_768;
+pub(super) const FAILURE_PREVIEW_BUDGET: usize = 65_536;
+const FAILURE_HEAD_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolFamily {
@@ -718,7 +718,7 @@ mod tests {
     #[test]
     fn cargo_and_pytest_success_distill_verbose_logs_past_8kib() {
         let mut cargo_log = String::new();
-        for i in 0..160 {
+        for i in 0..600 {
             cargo_log.push_str(&format!("   Compiling crate_{i} v0.1.0 (https://example.com/crate_{i})\n"));
         }
         cargo_log.push_str("    Finished `test` profile in 4.2s\n");
@@ -736,22 +736,22 @@ mod tests {
         assert!(preview.contains("test result: ok. 120 passed"));
         assert!(!preview.contains("test module::case_050 ... ok"), "{preview}");
 
-        let mut pytest_log = String::from("collected 250 items\n");
-        for i in 0..250 {
+        let mut pytest_log = String::from("collected 800 items\n");
+        for i in 0..800 {
             pytest_log.push_str(&format!("tests/test_suite_{i:03}.py::test_behavior PASSED\n"));
         }
-        pytest_log.push_str("=== 250 passed in 2.41s ===\n");
+        pytest_log.push_str("=== 800 passed in 2.41s ===\n");
         let (p_preview, p_clipped) = build_preview(&pytest_log, Some(0), false, ToolFamily::Pytest);
         assert!(p_clipped);
         assert!(p_preview.len() <= SUCCESS_PREVIEW_BUDGET);
-        assert!(p_preview.contains("collected 250 items"));
-        assert!(p_preview.contains("=== 250 passed in 2.41s ==="));
+        assert!(p_preview.contains("collected 800 items"));
+        assert!(p_preview.contains("=== 800 passed in 2.41s ==="));
     }
 
     #[test]
-    fn failure_distillation_triggers_above_6kib_threshold() {
+    fn failure_distillation_triggers_above_threshold() {
         let mut log = String::new();
-        for i in 0..150 {
+        for i in 0..650 {
             log.push_str(&format!("   Compiling dep_{i} v0.1.0 (https://example.com/dep_{i})\n"));
         }
         log.push_str("error[E0308]: mismatched types\n --> src/lib.rs:12:5\n");
@@ -768,7 +768,7 @@ mod tests {
     #[test]
     fn cargo_success_keeps_every_test_result_row_when_context_overflows_the_budget() {
         let mut log = String::new();
-        for i in 0..150 {
+        for i in 0..450 {
             log.push_str(&format!("warning: unused variable `v{i}` in crate_{i}\n"));
             log.push_str(&format!("     Running unittests src/lib.rs (target/debug/deps/crate_{i})\n"));
         }
@@ -786,7 +786,7 @@ mod tests {
             log.push_str(results.last().unwrap());
             log.push('\n');
         }
-        assert!(log.len() > 12 * 1024, "the fixture must overflow the 8 KiB budget: {}", log.len());
+        assert!(log.len() > SUCCESS_PREVIEW_BUDGET, "the fixture must overflow the preview budget: {}", log.len());
 
         let (preview, clipped) = build_preview(&log, Some(0), false, ToolFamily::Cargo);
         assert!(clipped);
@@ -806,11 +806,11 @@ mod tests {
         }
         log.push_str("=== 320 passed, 40 warnings in 6.02s ===\n");
         log.push_str("collected 320 items\n");
-        for i in 0..320 {
+        for i in 0..850 {
             log.push_str(&format!("tests/test_suite_{i:03}.py::test_behavior PASSED\n"));
         }
-        log.push_str("=== 320 passed in 6.02s (0:00:06) ===\n");
-        assert!(log.len() > 12 * 1024, "the fixture must overflow the 8 KiB budget: {}", log.len());
+        log.push_str("=== 850 passed in 6.02s (0:00:06) ===\n");
+        assert!(log.len() > SUCCESS_PREVIEW_BUDGET, "the fixture must overflow the preview budget: {}", log.len());
 
         let (preview, clipped) = build_preview(&log, Some(0), false, ToolFamily::Pytest);
         assert!(clipped);
@@ -827,7 +827,7 @@ mod tests {
     #[test]
     fn tiered_success_preview_is_byte_identical_when_the_selection_fits() {
         let mut log = String::new();
-        for i in 0..200 {
+        for i in 0..600 {
             log.push_str(&format!("   Compiling crate_{i} v0.1.0 (https://example.com/crate_{i})\n"));
         }
         assert!(log.len() > SUCCESS_PREVIEW_BUDGET);
@@ -837,10 +837,10 @@ mod tests {
 
         let (preview, clipped) = build_preview(&log, Some(0), false, ToolFamily::Cargo);
         assert!(clipped);
-        // The last four lines are always context, so `crate_199` stays.
+        // The last four lines are always context, so `crate_599` stays.
         assert_eq!(
             preview,
-            "[... 199 lines omitted ...]\n   Compiling crate_199 v0.1.0 (https://example.com/crate_199)\n    Finished `test` profile in 0.1s\n     Running unittests src/lib.rs\ntest result: ok. 1 passed; 0 failed"
+            "[... 599 lines omitted ...]\n   Compiling crate_599 v0.1.0 (https://example.com/crate_599)\n    Finished `test` profile in 0.1s\n     Running unittests src/lib.rs\ntest result: ok. 1 passed; 0 failed"
         );
     }
 
@@ -875,7 +875,7 @@ mod tests {
     fn oversized_summary_set_keeps_the_newest_rows_instead_of_truncating() {
         let mut log = String::new();
         let mut results = Vec::new();
-        for suite in 0..200 {
+        for suite in 0..550 {
             log.push_str(&format!("     Running unittests src/lib.rs (target/debug/deps/crate_{suite})\n"));
             let row = format!(
                 "test result: ok. {} passed; 0 failed; 0 ignored; measured; finished in 0.{suite:03}s",

@@ -1,5 +1,37 @@
 # Changelog
 
+## v4.0.5 — 2026-12-29
+
+### Changed
+
+- **Edit fallback and argument compatibility**:
+  - `edit` now tries the live anchor before rejecting a stale `observed_revision`:
+    when every `old_text` matches the current file exactly once and the changes do
+    not overlap, the edit is applied instead of returning `REVISION_CONFLICT`.
+    Whole-file `write` keeps the strict revision guard.
+  - Atomic multi-file `edit` preflight collects every failing file and returns it
+    through `failed_files` in one response, still applying all-or-nothing.
+  - Empty placeholder fields (`files: []`, `path: ""`, `changes: []`) are treated as
+    absent; a non-empty `path` without `changes` gets a targeted error.
+  - Removed the dead `exec_receipt.changed` / `workspace_revision` branch from
+    `observed_revision()`.
+- **Pi-style handoff tail**: compaction keeps up to 96 KiB of recent complete turn
+  groups verbatim after the deterministic seed, preserving paired
+  `function_call` / `function_call_output` items and dropping orphaned outputs.
+- **Removed `progress_nudge`**: the read-only streak reminders and their tests are
+  gone; historical `progress_nudge` journal events still replay for old sessions.
+  `guard.rs` now only detects truly repeated identical failures
+  (`REPEATED_FAILURE`); `loop_guard_threshold = 0` still disables it.
+- **Larger output and read budgets**: `MAX_RESPONSE_BYTES` is 256 KiB; MCP/skill
+  folding uses the same 256 KiB budget; `read` pages are 64 KiB / 60 KiB with an
+  outline / 192 KiB for explicit ranges; exec previews are 32 KiB success and
+  64 KiB failure. Inline images are capped at 10 MiB per image and 20 MiB per call.
+- **Path and repository gates relaxed**: `.git` and `.sourceharness` stay
+  write-protected but are readable; `.env`, `.env.local`, and `target` are no longer
+  reserved; relative `..` paths and external directory reads resolve normally
+  (relative symlink escapes remain blocked); read dedup only applies to unranged
+  whole-file reads; the 100 KiB tracked-source size check was removed.
+
 ## v4.0.2 — 2026-12-24
 
 ### Changed
