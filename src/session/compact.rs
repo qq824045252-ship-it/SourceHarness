@@ -539,6 +539,32 @@ fn result_text(tool: &str, result: &Value, budget: usize) -> (String, Option<usi
             if let Some(r) = result["diff_ref"].as_str().or_else(|| result["planned_to_current"]["result_ref"].as_str()) {
                 let _ = write!(text, "\nFull diff: read(result_ref={r:?}).");
             }
+            // Atomic changesets aggregate every failing file in `failed_files`;
+            // the primary failure is already rendered above, so list the rest.
+            if let Some(failures) = result["failed_files"].as_array().filter(|items| items.len() > 1) {
+                let mut lines = String::new();
+                let mut shown = 0usize;
+                for entry in failures.iter().skip(1) {
+                    if shown >= 8 { break; }
+                    let failed_path = entry["failed_path"].as_str()
+                        .or_else(|| entry["path"].as_str())
+                        .unwrap_or("?");
+                    let code = entry["code"].as_str().unwrap_or("TOOL_ERROR");
+                    let reason = entry["reason"].as_str().unwrap_or("").replace('\n', " ");
+                    let _ = write!(lines, "\n  - {failed_path}: {code}");
+                    if !reason.is_empty() {
+                        let _ = write!(lines, ": {}", truncate_utf8_bytes(&reason, 240).0);
+                    }
+                    shown += 1;
+                }
+                if shown > 0 {
+                    let _ = write!(text, "\nOther failed files:{lines}");
+                    let remaining = failures.len().saturating_sub(1).saturating_sub(shown);
+                    if remaining > 0 {
+                        let _ = write!(text, "\n  ... (+{remaining} more)");
+                    }
+                }
+            }
             (text, None)
         }
     };
@@ -1199,5 +1225,27 @@ mod tests {
         let exec_desc = defs[pos("exec")]["description"].as_str().unwrap();
         assert!(!exec_desc.contains("python -"), "{exec_desc}");
         assert!(exec_desc.contains("Use edit or write for direct file changes."), "{exec_desc}");
+    }
+
+    #[test]
+    fn changeset_failed_files_renders_every_secondary_failure() {
+        let result = json!({
+            "status":"error","code":"REVISION_CONFLICT",
+            "reason":"Review the current content before changing this file.",
+            "path":"a.txt","failed_path":"a.txt","failed_index":0,
+            "failed_files":[
+                {"status":"error","code":"REVISION_CONFLICT","reason":"Review the current content before changing this file.","path":"a.txt","failed_path":"a.txt","failed_index":0},
+                {"status":"error","code":"TEXT_NOT_FOUND","reason":"old_text is absent. Read the exact source range.","path":"b.txt","failed_path":"b.txt","failed_index":2},
+                {"status":"error","code":"AMBIGUOUS_MATCH","reason":"old_text matches more than once. Include unique context.","path":"c.txt","failed_path":"c.txt","failed_index":4},
+            ],
+        });
+        let text = present("edit", &result, None);
+        let text = text.as_str().unwrap();
+        assert!(text.starts_with("REVISION_CONFLICT:"), "{text}");
+        assert!(text.contains("File: \"a.txt\""), "{text}");
+        assert!(text.contains("Other failed files:"), "{text}");
+        assert!(text.contains("b.txt: TEXT_NOT_FOUND: old_text is absent."), "{text}");
+        assert!(text.contains("c.txt: AMBIGUOUS_MATCH: old_text matches more than once."), "{text}");
+        assert_eq!(text.matches("\"a.txt\"").count(), 1, "primary failure must not repeat: {text}");
     }
 }

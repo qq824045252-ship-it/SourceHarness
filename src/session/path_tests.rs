@@ -253,3 +253,40 @@ fn edit_files_accepts_json_stringified_array() {
     assert_eq!(result["status"], "ok", "{result}");
     assert_eq!(fs::read_to_string(ctx.root().join("a.txt")).unwrap(), "world\n");
 }
+
+#[test]
+fn stale_revision_does_not_mask_ambiguous_or_missing_anchors() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = WorkspaceContext::new(WorkspaceConfig::with_root(root.path())).unwrap();
+    let mut journal = Journal::open(&root.path().join(".sourceharness")).unwrap();
+    let path = root.path().join("dup.txt");
+    fs::write(&path, "alpha\nneedle\nbeta\nneedle\n").unwrap();
+
+    let observed = read(&ctx, &mut journal, 1, &json!({"path":"dup.txt"})).unwrap();
+    assert_eq!(observed["status"], "ok", "{observed}");
+    journal.append(1, "tool_result", json!({
+        "operation":"1.1.0","round":1,"call_id":"read-1","name":"read","status":"ok",
+        "live_observation":true,
+        "source": observed["source"],
+        "revision": observed["revision"],
+    })).unwrap();
+
+    // A live change after the read makes the observed revision stale.
+    fs::write(&path, "alpha\nneedle\nbeta\nneedle\ngamma\n").unwrap();
+
+    let ambiguous = compact::modify(
+        &ctx, &mut journal, 1, &next_operation(), "edit",
+        &json!({"path":"dup.txt","changes":[{"old_text":"needle","new_text":"pin"}]}),
+    ).unwrap();
+    assert_eq!(ambiguous["code"], "AMBIGUOUS_MATCH", "{ambiguous}");
+    assert_eq!(ambiguous["match_lines"], json!([2, 4]), "{ambiguous}");
+    assert!(ambiguous["current_revision"].is_string(), "{ambiguous}");
+
+    // A genuinely missing anchor under the same stale revision still becomes
+    // REVISION_CONFLICT, not TEXT_NOT_FOUND.
+    let missing = compact::modify(
+        &ctx, &mut journal, 1, &next_operation(), "edit",
+        &json!({"path":"dup.txt","changes":[{"old_text":"absent","new_text":"pin"}]}),
+    ).unwrap();
+    assert_eq!(missing["code"], "REVISION_CONFLICT", "{missing}");
+}

@@ -1516,8 +1516,13 @@ pub(super) fn apply_edit(
     let next = match match edit { Edit::Text(c) => edit_text(old, c), Edit::Write(c) => Ok(c) } {
         Ok(next) => next,
         Err(mut error) => {
-            if let Some(expected) = stale_expected {
-                return conflict(journal, run, &path, &expected, origin.as_deref());
+            // Only an absent anchor is ambiguous with a stale revision. Matching
+            // errors such as AMBIGUOUS_MATCH or OVERLAPPING_EDITS must reach the
+            // model unchanged; otherwise a stale revision masks the real problem.
+            if error["code"] == "TEXT_NOT_FOUND" {
+                if let Some(expected) = stale_expected {
+                    return conflict(journal, run, &path, &expected, origin.as_deref());
+                }
             }
             let artifact = file_snapshot(journal, run, &path, old.as_bytes())?;
             error["source"] = json!(artifact.source);
@@ -1613,12 +1618,14 @@ pub(super) fn apply_changeset(
         let next = match match item.edit { Edit::Text(c) => edit_text(old, c), Edit::Write(c) => Ok(c) } {
             Ok(next) => next,
             Err(mut error) => {
-                if let Some(expected) = stale_expected {
-                    let mut err = conflict(journal, run, &item.path, &expected, origin.as_deref())?;
-                    err["failed_path"] = json!(item.path);
-                    err["failed_index"] = json!(idx);
-                    failures.push(err);
-                    continue;
+                if error["code"] == "TEXT_NOT_FOUND" {
+                    if let Some(expected) = stale_expected {
+                        let mut err = conflict(journal, run, &item.path, &expected, origin.as_deref())?;
+                        err["failed_path"] = json!(item.path);
+                        err["failed_index"] = json!(idx);
+                        failures.push(err);
+                        continue;
+                    }
                 }
                 let artifact = file_snapshot(journal, run, &item.path, old.as_bytes())?;
                 error["source"] = json!(artifact.source);
