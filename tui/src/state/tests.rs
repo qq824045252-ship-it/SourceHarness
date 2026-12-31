@@ -3,14 +3,11 @@ use crate::scrollbar::ScrollbarGeometry;
 use super::*;
 
 #[test]
-fn groups_consecutive_tools_and_updates_timeline() {
+fn groups_consecutive_tools_and_summarizes_them() {
     let mut state = AppState::new();
     state.apply_wire(WireEvent::TurnStart { turn: 1 });
     state.apply_wire(WireEvent::ToolCall {
         turn: 1,
-        event_seq: 10,
-        checkpoint_seq: None,
-        workspace_changed: false,
         name: "read".to_owned(),
         arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
         status: "ok".to_owned(),
@@ -22,9 +19,6 @@ fn groups_consecutive_tools_and_updates_timeline() {
     });
     state.apply_wire(WireEvent::ToolCall {
         turn: 1,
-        event_seq: 12,
-        checkpoint_seq: Some(11),
-        workspace_changed: false,
         name: "exec".to_owned(),
         arguments: r#"{"command":"cargo test"}"#.to_owned(),
         status: "ok".to_owned(),
@@ -40,84 +34,12 @@ fn groups_consecutive_tools_and_updates_timeline() {
     };
     assert_eq!(tools.len(), 2);
     assert!(!expanded);
-    let (breakdown, total_ms, has_fail, _all_pass) = summarize_tool_group(tools);
-    assert_eq!(breakdown, "1 read · 1 exec");
-    assert_eq!(total_ms, 132);
-    assert!(!has_fail);
-    assert_eq!(state.epochs[0].steps, 2);
-    assert_eq!(state.epochs[0].children.len(), 1);
-    assert_eq!(state.epochs[0].children[0].seq, Some(11));
-}
-
-#[test]
-fn timeline_grows_across_edits_and_exec() {
-    let mut state = AppState::new();
-    state.apply_wire(WireEvent::UserCheckpoint {
-        run: 1,
-        checkpoint_seq: 1,
-        summary: "Fix parser".to_owned(),
-    });
-    state.apply_wire(WireEvent::ToolCall {
-        turn: 1,
-        event_seq: 4,
-        checkpoint_seq: Some(3),
-        workspace_changed: true,
-        name: "edit".to_owned(),
-        arguments: r#"{"path":"src/a.rs"}"#.to_owned(),
-        status: "ok".to_owned(),
-        delivery: None,
-        result_ref: None,
-        error_code: None,
-        response_bytes: 40,
-        duration_ms: 5,
-    });
-    state.apply_wire(WireEvent::ToolCall {
-        turn: 1,
-        event_seq: 6,
-        checkpoint_seq: Some(5),
-        workspace_changed: true,
-        name: "edit".to_owned(),
-        arguments: r#"{"path":"src/b.rs"}"#.to_owned(),
-        status: "ok".to_owned(),
-        delivery: None,
-        result_ref: None,
-        error_code: None,
-        response_bytes: 40,
-        duration_ms: 5,
-    });
-    state.apply_wire(WireEvent::ToolCall {
-        turn: 2,
-        event_seq: 8,
-        checkpoint_seq: Some(7),
-        workspace_changed: false,
-        name: "exec".to_owned(),
-        arguments: r#"{"command":"cargo test"}"#.to_owned(),
-        status: "ok".to_owned(),
-        delivery: None,
-        result_ref: Some("r1".to_owned()),
-        error_code: None,
-        response_bytes: 120,
-        duration_ms: 200,
-    });
-    state.apply_wire(WireEvent::ToolCall {
-        turn: 2,
-        event_seq: 10,
-        checkpoint_seq: Some(9),
-        workspace_changed: false,
-        name: "exec".to_owned(),
-        arguments: r#"{"command":"cargo test"}"#.to_owned(),
-        status: "ok".to_owned(),
-        delivery: None,
-        result_ref: Some("r2".to_owned()),
-        error_code: None,
-        response_bytes: 120,
-        duration_ms: 180,
-    });
-    assert_eq!(state.epochs[0].children.len(), 4);
-    assert_eq!(state.epochs[0].children[1].seq, Some(3));
-    assert_eq!(state.epochs[0].children[2].seq, Some(5));
-    assert_eq!(state.epochs[0].children[3].label, "› cargo test ×2");
-    assert_eq!(state.epochs[0].children[3].seq, Some(9));
+    let summary = summarize_tool_group(tools);
+    assert_eq!(summary.label(), "2 tool calls · 1 exec · 1 read");
+    assert_eq!(summary.total_ms, 132);
+    assert_eq!(summary.fail_count, 0);
+    assert!(!summary.has_fail());
+    assert_eq!(state.metrics.total_steps, 2);
 }
 
 #[test]
@@ -144,8 +66,6 @@ fn session_switch_resets_state_while_rename_preserves_conversation() {
         cwd: "/repo".to_owned(),
         model: "m1".to_owned(),
         context_window: 64_000,
-        max_turns: 20,
-        rot_gc_pct: 50,
         title: Some("Alpha".to_owned()),
         parent_session: None,
         renamed_from: None,
@@ -159,8 +79,6 @@ fn session_switch_resets_state_while_rename_preserves_conversation() {
         cwd: "/repo".to_owned(),
         model: "m1".to_owned(),
         context_window: 64_000,
-        max_turns: 20,
-        rot_gc_pct: 50,
         title: Some("Alpha".to_owned()),
         parent_session: None,
         renamed_from: Some("alpha".to_owned()),
@@ -168,15 +86,13 @@ fn session_switch_resets_state_while_rename_preserves_conversation() {
     assert_eq!(state.metrics.task_name, "alpha-renamed");
     assert_eq!(state.entries.len(), 1);
 
-    // Switching to another session resets conversation, timeline, and token counters.
+    // Switching to another session resets conversation and token counters.
     state.metrics.in_tokens = 5000;
     state.apply_wire(WireEvent::SessionReady {
         session: "beta".to_owned(),
         cwd: "/repo".to_owned(),
         model: "m1".to_owned(),
         context_window: 64_000,
-        max_turns: 20,
-        rot_gc_pct: 50,
         title: None,
         parent_session: Some("alpha-renamed".to_owned()),
         renamed_from: None,
@@ -257,87 +173,6 @@ fn scrollbar_drag_follows_the_grabbed_thumb_and_clamps_to_head_and_tail() {
 }
 
 #[test]
-fn timeline_scrollbar_drag_maps_rows_and_takes_over_selection_follow() {
-    let mut state = AppState::new();
-    let track = PaneRect {
-        x: 49,
-        y: 2,
-        width: 1,
-        height: 20,
-    };
-    state.timeline_max_scroll = 60;
-    state.timeline_scrollbar = ScrollbarGeometry::layout(track, 70, 10, 60);
-    state.timeline_follow_selection = true;
-
-    assert!(
-        !state.begin_timeline_scrollbar_drag(40, 20),
-        "a press beside the column is not a drag"
-    );
-    assert!(state.begin_timeline_scrollbar_drag(49, 20));
-    assert!(
-        !state.timeline_follow_selection,
-        "a dragged viewport must not snap back to the selection"
-    );
-
-    // A middle row keeps the pointer on the thumb it grabbed.
-    state.move_timeline_scrollbar_to(11);
-    let start = state.timeline_max_scroll as usize - state.timeline_scroll_from_bottom as usize;
-    assert_eq!(start, 30);
-    let geometry = ScrollbarGeometry::layout(track, 70, 10, start).unwrap();
-    assert!(geometry.holds_thumb(11), "the pointer row must stay on the thumb");
-
-    // The head and tail are reachable and clamp exactly.
-    state.move_timeline_scrollbar_to(track.y);
-    assert_eq!(state.timeline_scroll_from_bottom, 60);
-    state.move_timeline_scrollbar_to(u16::MAX);
-    assert_eq!(state.timeline_scroll_from_bottom, 0);
-
-    assert!(state.end_timeline_scrollbar_drag());
-    assert!(!state.end_timeline_scrollbar_drag());
-    state.move_timeline_scrollbar_to(track.y);
-    assert_eq!(state.timeline_scroll_from_bottom, 0);
-}
-
-#[test]
-fn selecting_a_timeline_node_scrolls_the_log_to_its_step() {
-    fn linked_node(entry_idx: Option<usize>) -> TimelineChildNode {
-        TimelineChildNode {
-            kind: TimelineNodeKind::Edit,
-            label: "✎ src/lib.rs".to_owned(),
-            seq: Some(9),
-            detail: "Modified src/lib.rs".to_owned(),
-            expanded: false,
-            entry_idx,
-        }
-    }
-
-    let mut state = AppState::new();
-    state.convo_max_scroll = 100;
-    state.convo_entry_rows = vec![0, 40, 55];
-    state.epochs = vec![TimelineEpoch {
-        epoch: 0,
-        icon: "◉",
-        turns: 1,
-        steps: 1,
-        ledger_tag: None,
-        active: true,
-        children: vec![linked_node(Some(2))],
-        collapsed: false,
-    }];
-
-    // The node's entry starts at row 55, so the log lands on that step instead of the tail.
-    state.click_timeline_node(0);
-    assert_eq!(state.selected_timeline_idx, 0);
-    assert_eq!(state.convo_scroll_start, 55);
-
-    // Hydrated nodes carry no conversation row: selecting one must leave the log alone.
-    state.epochs[0].children[0] = linked_node(None);
-    state.convo_scroll_start = 0;
-    state.click_timeline_node(0);
-    assert_eq!(state.convo_scroll_start, 0);
-}
-
-#[test]
 fn slash_completion_filters_and_accepts_a_command() {
     let mut state = AppState::new();
     state.input = "/".to_owned();
@@ -408,13 +243,13 @@ fn at_completion_replaces_the_token_and_keeps_the_surrounding_text() {
 }
 
 #[test]
-fn collapsed_group_names_the_edited_files_and_exec_count() {
+fn tool_summary_keeps_totals_neutral_and_names_actual_failures() {
     fn card(tool: &str, target: &str, status: &str) -> ToolCardItem {
         ToolCardItem {
             turn_step: "T1·S1".to_owned(),
             tool: tool.to_owned(),
             target: target.to_owned(),
-            summary: String::new(),
+            summary: if status == "fail" { "FAILED".to_owned() } else { String::new() },
             status: status.to_owned(),
             duration_ms: 5,
             result_ref: None,
@@ -429,18 +264,41 @@ fn collapsed_group_names_the_edited_files_and_exec_count() {
         card("write", "tui/src/format.rs", "pass"),
         card("exec", "cargo test", "pass"),
     ];
-    let (breakdown, _, has_fail, all_pass) = summarize_tool_group(&tools);
-    // What it touched and how it ended, rather than a tally of tool names.
-    assert_eq!(breakdown, "edited text.rs, format.rs · 1 exec");
-    assert!(!has_fail);
-    assert!(all_pass);
+    let summary = summarize_tool_group(&tools);
+    assert_eq!(
+        summary.label(),
+        "4 tool calls · 1 edit · 1 exec · 1 read · 1 write"
+    );
+    assert_eq!(summary.preview.as_deref(), Some("text.rs, format.rs"));
+    assert!(!summary.has_fail());
+    assert!(summary.all_pass());
 
-    // A failed tool still surfaces in the group state.
-    let failed = vec![card("edit", "a.rs", "pass"), card("exec", "cargo test", "fail")];
-    let (breakdown, _, has_fail, all_pass) = summarize_tool_group(&failed);
-    assert_eq!(breakdown, "edited a.rs · 1 exec");
-    assert!(has_fail);
-    assert!(!all_pass);
+    // A single tool kind is named once, without repeating the total twice.
+    let execs = vec![
+        card("exec", "cargo test", "pass"),
+        card("exec", "cargo test", "fail"),
+    ];
+    let summary = summarize_tool_group(&execs);
+    assert_eq!(summary.label(), "2 exec");
+    assert_eq!(summary.total, 2);
+    assert_eq!(summary.fail_count, 1);
+    assert_eq!(summary.preview.as_deref(), Some("cargo test · FAILED"));
+    assert!(summary.has_fail());
+    assert!(!summary.all_pass());
+}
+
+#[test]
+fn duration_format_uses_one_scale_everywhere() {
+    assert_eq!(format_duration_ms(0), "0ms");
+    assert_eq!(format_duration_ms(999), "999ms");
+    assert_eq!(format_duration_ms(1_000), "1.0s");
+    assert_eq!(format_duration_ms(1_200), "1.2s");
+    assert_eq!(format_duration_ms(59_900), "59.9s");
+    assert_eq!(format_duration_ms(60_000), "1m0s");
+    assert_eq!(format_duration_ms(105_000), "1m45s");
+    assert_eq!(format_duration_ms(300_137), "5m0s");
+    assert_eq!(format_duration_secs(1.6), "1.6s");
+    assert_eq!(format_duration_secs(0.5), "500ms");
 }
 
 #[test]
@@ -493,17 +351,17 @@ fn reasoning_delta_starts_collapsed_and_toggles() {
     assert!(*streaming);
     assert_eq!(text, "first line\nsecond line");
 
-    state.toggle_latest_thinking();
+    state.toggle_latest_step();
     let ConversationEntry::Thinking { collapsed, .. } = &state.entries[0] else {
         panic!("expected Thinking entry");
     };
-    assert!(!*collapsed, "toggle_latest_thinking must expand");
+    assert!(!*collapsed, "toggle_latest_step must expand");
 
-    state.toggle_latest_thinking();
+    state.toggle_latest_step();
     let ConversationEntry::Thinking { collapsed, .. } = &state.entries[0] else {
         panic!("expected Thinking entry");
     };
-    assert!(*collapsed, "second toggle_latest_thinking must collapse again");
+    assert!(*collapsed, "second toggle_latest_step must collapse again");
 }
 
 fn process_group_entries() -> Vec<ConversationEntry> {
@@ -558,6 +416,26 @@ fn process_group_entries() -> Vec<ConversationEntry> {
             streaming: false,
         },
     ]
+}
+
+#[test]
+fn unified_step_toggle_opens_tool_groups_too() {
+    let mut state = AppState::new();
+    state.entries = process_group_entries();
+    state.activity = ActivityMode::Thinking;
+    // The newest member is the failed edit group: Ctrl+K/unified toggle opens both the
+    // enclosing Working group and that tool group in one press.
+    state.toggle_latest_step();
+    assert!(state.expanded_process_groups.contains(&1));
+    let ConversationEntry::ToolGroup { expanded, .. } = &state.entries[4] else {
+        panic!("expected tool group");
+    };
+    assert!(*expanded);
+    state.toggle_latest_step();
+    let ConversationEntry::ToolGroup { expanded, .. } = &state.entries[4] else {
+        panic!("expected tool group");
+    };
+    assert!(!*expanded);
 }
 
 #[test]
@@ -634,4 +512,34 @@ fn a_live_run_marks_its_newest_group_as_working() {
     state.activity = ActivityMode::Idle;
     let group = state.process_groups().pop().unwrap();
     assert!(!group.streaming, "an idle view keeps the total instead of the spinner");
+}
+
+#[test]
+fn spinner_frames_are_centered_single_cell_symbols() {
+    for frame in SPINNER_FRAMES {
+        assert!(!frame.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)));
+        assert_eq!(ratatui::text::Span::raw(frame).width(), 1);
+    }
+}
+
+#[test]
+fn tool_progress_keeps_the_full_target_preview_and_unified_duration() {
+    let mut state = AppState::new();
+    let target =
+        "echo \"== old binary date/version:\"; ~/Projects/github/snap/packaging/install-linux.sh";
+    let preview = "Gtk-WARNING **: Use GtkSettings etc etc etc etc etc etc etc etc etc";
+    state.apply_wire(WireEvent::ToolProgress {
+        name: "exec".to_owned(),
+        target: target.to_owned(),
+        elapsed_ms: 105_000,
+        preview: preview.to_owned(),
+    });
+    let progress = state.running_tool_progress.expect("progress label");
+    assert!(progress.contains("1m45s"), "{progress}");
+    assert!(!progress.contains("105s"), "raw seconds leaked: {progress}");
+    assert!(
+        progress.contains(target),
+        "the renderer clips against the live width, so the state keeps the full target: {progress}"
+    );
+    assert!(progress.contains(preview), "{progress}");
 }

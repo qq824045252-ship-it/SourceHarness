@@ -1,10 +1,8 @@
 use super::format::{
-    compact_cwd, estimate_tokens, extract_tool_target, short_tool_name, summarize_tool_call,
+    compact_cwd, estimate_tokens, extract_tool_target, format_duration_ms, short_tool_name,
+    summarize_tool_call,
 };
-use super::{
-    ActivityMode, AppState, ConversationEntry, RunOutcome, TimelineChildNode, TimelineEpoch,
-    TimelineNodeKind, ToolCardItem,
-};
+use super::{ActivityMode, AppState, ConversationEntry, RunOutcome, ToolCardItem};
 use crate::protocol::WireEvent;
 use std::time::Instant;
 
@@ -16,8 +14,6 @@ impl AppState {
                 cwd,
                 model,
                 context_window,
-                max_turns,
-                rot_gc_pct,
                 title,
                 parent_session,
                 renamed_from,
@@ -33,8 +29,6 @@ impl AppState {
                 self.metrics.workspace_dir = compact_cwd(&cwd);
                 self.metrics.model = model;
                 self.metrics.ctx_window = context_window.max(1);
-                self.metrics.max_turns = max_turns;
-                self.metrics.rot_gc_pct = rot_gc_pct;
                 self.metrics.session_title = title;
                 self.metrics.parent_session = parent_session;
             }
@@ -49,7 +43,7 @@ impl AppState {
                     self.metrics.ctx_window = context_window;
                 }
                 self.last_run_outcome = None;
-                self.run_start_turns = self.epochs.iter().map(|e| e.turns).sum();
+                self.run_start_turn = self.metrics.turn;
                 self.run_start_steps = self.metrics.total_steps;
                 self.activity = ActivityMode::Thinking;
                 self.phase_started = Some(Instant::now());
@@ -65,9 +59,6 @@ impl AppState {
                 self.activity = ActivityMode::Thinking;
                 self.phase_started = Some(Instant::now());
                 self.turn_started = Some(Instant::now());
-                if let Some(ep) = self.epochs.iter_mut().find(|e| e.active) {
-                    ep.turns += 1;
-                }
             }
             WireEvent::ReasoningDelta { delta } => {
                 if delta.is_empty() {
@@ -130,9 +121,6 @@ impl AppState {
                     }
                 }
             }
-            WireEvent::TimelineSnapshot { epochs } => {
-                self.hydrate_timeline(&epochs);
-            }
             WireEvent::HistoryReplay { entries } => {
                 for (role, text) in entries {
                     match role.as_str() {
@@ -146,66 +134,32 @@ impl AppState {
                     }
                 }
             }
-            WireEvent::UserCheckpoint {
-                run,
-                checkpoint_seq,
-                summary,
-            } => {
-                if checkpoint_seq == 0 || self.has_timeline_seq(checkpoint_seq) {
-                    return;
-                }
-                self.run_counter = self.run_counter.saturating_add(1);
-                let run_num = self.run_counter;
-                let short: String = summary.chars().take(20).collect();
-                let label = if short.is_empty() {
-                    format!("▶ Run #{run_num}")
-                } else {
-                    format!("▶ R{run_num} {short}")
-                };
-                if let Some(ep) = self.epochs.iter_mut().find(|e| e.active) {
-                    ep.children.push(TimelineChildNode {
-                        kind: TimelineNodeKind::RunStart,
-                        label,
-                        seq: Some(checkpoint_seq),
-                        detail: format!("Run #{run_num} (id {run}) start checkpoint (#{checkpoint_seq})"),
-                        expanded: false,
-                        entry_idx: None,
-                    });
-                }
-                self.select_latest_timeline_if_unfocused();
-            }
             WireEvent::ToolProgress {
                 name,
                 target,
                 elapsed_ms,
                 preview,
             } => {
-                let secs = elapsed_ms / 1000;
-                let elapsed = if secs >= 60 {
-                    format!("{}m{:02}s", secs / 60, secs % 60)
-                } else {
-                    format!("{secs}s")
-                };
-                let short_target: String = target.chars().take(42).collect();
-                let mut label = if short_target.is_empty() {
+                let elapsed = format_duration_ms(elapsed_ms);
+                // Keep the full target and preview here; the conversation renderer clips this
+                // line against the live terminal width so a wide window is not wasted on a
+                // fixed-length pre-clip and every shortened line still ends with an ellipsis.
+                let target = target.trim();
+                let mut label = if target.is_empty() {
                     format!("{name} · {elapsed}")
                 } else {
-                    format!("{name} {short_target} · {elapsed}")
+                    format!("{name} {target} · {elapsed}")
                 };
-                let trimmed = preview.trim();
-                if !trimmed.is_empty() {
-                    let short_preview: String = trimmed.chars().take(72).collect();
+                let preview = preview.trim();
+                if !preview.is_empty() {
                     label.push_str(" · ");
-                    label.push_str(&short_preview);
+                    label.push_str(preview);
                 }
                 self.running_tool_progress = Some(label);
                 self.activity = ActivityMode::Thinking;
             }
             WireEvent::ToolCall {
                 turn,
-                event_seq,
-                checkpoint_seq,
-                workspace_changed,
                 name,
                 arguments,
                 status,
@@ -228,11 +182,11 @@ impl AppState {
                     response_bytes,
                 );
                 let card = ToolCardItem {
-                    turn_step: turn_step.clone(),
+                    turn_step,
                     tool: short_tool_name(&name).to_owned(),
-                    target: target.clone(),
+                    target,
                     summary,
-                    status: card_status.clone(),
+                    status: card_status,
                     duration_ms,
                     result_ref,
                     detail_lines: None,
@@ -250,24 +204,9 @@ impl AppState {
                         });
                     }
                 }
-                // The group the card landed in is the entry this step lives in, so a timeline
-                // node can scroll the log back to its own row.
-                let entry_idx = self.entries.len().saturating_sub(1);
                 self.running_tool_progress = None;
-                self.running_tool_label = format!("[{turn_step}] {name} {target}");
                 self.activity = ActivityMode::Thinking;
                 self.phase_started = Some(Instant::now());
-                self.record_timeline_tool(
-                    &name,
-                    &target,
-                    &status,
-                    &card_status,
-                    checkpoint_seq,
-                    workspace_changed,
-                    event_seq,
-                    duration_ms,
-                    entry_idx,
-                );
             }
             WireEvent::Handoff {
                 epoch,
@@ -277,30 +216,6 @@ impl AppState {
                 ledger_tag,
             } => {
                 self.finish_streaming_entries();
-                for ep in &mut self.epochs {
-                    if ep.active {
-                        ep.active = false;
-                        if ep.icon == "◉" {
-                            ep.icon = "●";
-                        }
-                    }
-                }
-                if !self.epochs.iter().any(|e| e.epoch == epoch) {
-                    self.epochs.push(TimelineEpoch {
-                        epoch,
-                        icon: "✂",
-                        turns: 0,
-                        steps: 0,
-                        ledger_tag: ledger_tag.clone(),
-                        active: true,
-                        children: Vec::new(),
-                        collapsed: false,
-                    });
-                } else if let Some(ep) = self.epochs.iter_mut().find(|e| e.epoch == epoch) {
-                    ep.active = true;
-                }
-                self.metrics.epoch = epoch;
-                self.metrics.active_ledger = ledger_tag.clone();
                 // Approximate seed token occupancy immediately after epoch reset.
                 self.metrics.ctx_tokens = (seed_bytes as u64 / 3).max(1);
                 let tag = ledger_tag.as_deref().unwrap_or("empty");
@@ -354,8 +269,7 @@ impl AppState {
                 self.activity = ActivityMode::Idle;
                 self.phase_started = None;
                 if status == "ok" {
-                    let total_turns: usize = self.epochs.iter().map(|e| e.turns).sum();
-                    let turns = total_turns.saturating_sub(self.run_start_turns).max(1);
+                    let turns = self.metrics.turn.saturating_sub(self.run_start_turn).max(1);
                     let steps = self.metrics.total_steps.saturating_sub(self.run_start_steps);
                     self.last_run_outcome = Some(RunOutcome::Done {
                         wall_ms,
@@ -363,15 +277,18 @@ impl AppState {
                         steps,
                     });
                     self.push_system(format!(
-                        "✓ Done · {:.1}s · {turns}T · {steps}S",
-                        wall_ms as f64 / 1000.0
+                        "✓ Done · {} · {turns}T · {steps}S",
+                        format_duration_ms(wall_ms)
                     ));
                 } else {
                     let msg = reason.unwrap_or_else(|| status.clone());
                     if !matches!(self.last_run_outcome, Some(RunOutcome::Paused { .. })) {
                         self.last_run_outcome = Some(RunOutcome::Failed { wall_ms });
                     }
-                    self.push_system(format!("✗ Run ended ({status}, {}ms): {msg}", wall_ms));
+                    self.push_system(format!(
+                        "✗ Run ended ({status}, {}): {msg}",
+                        format_duration_ms(wall_ms)
+                    ));
                 }
             }
             WireEvent::InspectResult {
@@ -414,19 +331,7 @@ impl AppState {
                 status,
                 detail,
             } => {
-                if status == "ok" {
-                    if action.as_str() == "handoff" {
-                        let epoch = detail["epoch"].as_u64().unwrap_or(self.metrics.epoch as u64 + 1) as usize;
-                        let seed_bytes = detail["seed_bytes"].as_u64().unwrap_or(0) as usize;
-                        self.apply_wire(WireEvent::Handoff {
-                            epoch,
-                            trigger: "manual".to_owned(),
-                            degraded: false,
-                            seed_bytes,
-                            ledger_tag: self.metrics.active_ledger.clone(),
-                        });
-                    }
-                } else {
+                if status != "ok" {
                     let err = detail["error"]
                         .as_str()
                         .or_else(|| detail["reason"].as_str())

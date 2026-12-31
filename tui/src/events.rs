@@ -87,23 +87,6 @@ pub(crate) fn handle_key(
             }
         }
     }
-    if ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
-        state.toggle_sidebar();
-        return KeyOutcome::Continue;
-    }
-    if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-        if !state.sidebar_open {
-            state.toggle_sidebar();
-        }
-        state.focus = if state.focus == FocusPane::Timeline {
-            FocusPane::Input
-        } else {
-            FocusPane::Timeline
-        };
-        // Reveal the selected node when the pane takes focus, not on the first arrow key.
-        state.timeline_follow_selection = state.focus == FocusPane::Timeline;
-        return KeyOutcome::Continue;
-    }
     if ctrl && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) {
         if let Some(reference) = state.toggle_selected_tool_detail() {
             let _ = backend.send_inspect(&reference);
@@ -111,7 +94,7 @@ pub(crate) fn handle_key(
         return KeyOutcome::Continue;
     }
     if ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
-        state.toggle_latest_thinking();
+        state.toggle_latest_step();
         return KeyOutcome::Continue;
     }
     if ctrl && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
@@ -143,28 +126,10 @@ pub(crate) fn handle_key(
         return KeyOutcome::Continue;
     }
     if key.code == KeyCode::Tab && !ctrl && !alt {
-        // A `:` or `@` completion popup owns Tab while it is open (it was handled above), and
-        // Ctrl+T owns the timeline focus; this reaches the last folded thinking+tools block in
-        // every other case, whether the prompt line holds text or not.
+        // A `:` or `@` completion popup owns Tab while it is open; this reaches the last
+        // folded thinking+tools block in every other case, whether the prompt line holds text
+        // or not.
         state.toggle_latest_process_group();
-        return KeyOutcome::Continue;
-    }
-
-    if state.focus == FocusPane::Timeline {
-        match key.code {
-            KeyCode::Esc => {
-                state.focus = FocusPane::Input;
-            }
-            KeyCode::Up => state.move_timeline_selection(-1),
-            KeyCode::Down => state.move_timeline_selection(1),
-            KeyCode::Enter | KeyCode::Char(' ') => state.toggle_selected_timeline_node_expanded(),
-            KeyCode::Char('h') => {
-                if let Err(err) = backend.send_handoff(Some("Manual checkpoint from TUI")) {
-                    state.push_system(format!("✗ handoff failed: {err}"));
-                }
-            }
-            _ => {}
-        }
         return KeyOutcome::Continue;
     }
 
@@ -390,7 +355,6 @@ pub(crate) fn handle_mouse(
 
     match m.kind {
         MouseEventKind::ScrollUp => match state.pointer_pane(m.column, m.row) {
-            PointerPane::Sidebar => state.scroll_timeline(3),
             PointerPane::Input => state.scroll_input(-2),
             _ => {
                 state.scroll_convo(3);
@@ -405,7 +369,6 @@ pub(crate) fn handle_mouse(
             }
         },
         MouseEventKind::ScrollDown => match state.pointer_pane(m.column, m.row) {
-            PointerPane::Sidebar => state.scroll_timeline(-3),
             PointerPane::Input => state.scroll_input(2),
             _ => {
                 state.scroll_convo(-3);
@@ -423,21 +386,6 @@ pub(crate) fn handle_mouse(
                 PointerPane::TopBar => {
                     state.selection = None;
                     open_session_picker(state, backend);
-                }
-                PointerPane::Sidebar => {
-                    state.selection = None;
-                    match state.hit_at(m.column, m.row) {
-                        Some(HitTarget::TimelineEpoch(ep_idx)) => {
-                            state.focus = FocusPane::Timeline;
-                            state.toggle_epoch_collapsed(ep_idx);
-                        }
-                        Some(HitTarget::TimelineNode(flat_idx)) => {
-                            state.click_timeline_node(flat_idx);
-                        }
-                        _ => {
-                            state.focus = FocusPane::Timeline;
-                        }
-                    }
                 }
                 PointerPane::Conversation => {
                     state.focus = FocusPane::Input;
@@ -542,11 +490,11 @@ pub(crate) fn handle_mouse(
     }
 }
 
-/// Handles the pane scroll columns before the generic pane dispatch.
+/// Handles the conversation scroll column before the generic pane dispatch.
 ///
-/// The columns own their cells: a press must start a drag instead of a text selection or a
-/// timeline node toggle, and every drag or release that follows must keep tracking the thumb
-/// even after the pointer has left the column. Returns whether the event was consumed.
+/// The column owns its cells: a press must start a drag instead of a text selection, and every
+/// drag or release that follows must keep tracking the thumb even after the pointer has left
+/// the column. Returns whether the event was consumed.
 fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent) -> bool {
     if state.focus == FocusPane::Sessions {
         return false;
@@ -558,14 +506,9 @@ fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent)
                 state.focus = FocusPane::Input;
                 return true;
             }
-            if state.begin_timeline_scrollbar_drag(m.column, m.row) {
-                // Dragging the sidebar is a scrolling gesture; it leaves focus alone.
-                return true;
-            }
             // A release that happened outside the terminal can leave a drag behind; every
             // fresh press starts a new interaction.
             state.convo_scrollbar_drag = None;
-            state.timeline_scrollbar_drag = None;
             false
         }
         MouseEventKind::Drag(MouseButton::Left) => {
@@ -573,21 +516,12 @@ fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent)
                 state.move_convo_scrollbar_to(m.row);
                 return true;
             }
-            if state.timeline_scrollbar_drag.is_some() {
-                state.move_timeline_scrollbar_to(m.row);
-                return true;
-            }
             false
         }
-        MouseEventKind::Up(MouseButton::Left) => {
-            let ended_convo = state.end_convo_scrollbar_drag();
-            let ended_timeline = state.end_timeline_scrollbar_drag();
-            ended_convo || ended_timeline
-        }
+        MouseEventKind::Up(MouseButton::Left) => state.end_convo_scrollbar_drag(),
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             // The wheel takes over from a held thumb instead of dragging against a stale grab.
             state.convo_scrollbar_drag = None;
-            state.timeline_scrollbar_drag = None;
             false
         }
         _ => false,
@@ -597,7 +531,6 @@ fn handle_scrollbar_mouse(state: &mut AppState, m: crossterm::event::MouseEvent)
 fn open_session_picker(state: &mut AppState, backend: &mut BackendClient) {
     state.focus = FocusPane::Sessions;
     state.convo_scrollbar_drag = None;
-    state.timeline_scrollbar_drag = None;
     state.session_picker.mode = SessionModalMode::Browse;
     state.session_picker.filter.clear();
     if let Err(err) = backend.send_list_sessions(state.session_picker.include_archived) {
@@ -927,56 +860,5 @@ mod tests {
             &mut state,
             mouse(MouseEventKind::Down(MouseButton::Left), column.x, 7)
         ));
-    }
-
-    /// 70 timeline rows in a 20-row sidebar track, 10 visible, parked at the tail.
-    fn with_timeline_scrollbar(mut state: AppState) -> AppState {
-        state.timeline_max_scroll = 60;
-        state.timeline_scroll_from_bottom = 0;
-        state.timeline_scrollbar = ScrollbarGeometry::layout(
-            PaneRect {
-                x: 49,
-                y: 2,
-                width: 1,
-                height: 20,
-            },
-            70,
-            10,
-            60,
-        );
-        state
-    }
-
-    #[test]
-    fn sidebar_scroll_column_drags_without_taking_focus() {
-        let mut state = with_timeline_scrollbar(scrollable_state());
-        let column = state
-            .timeline_scrollbar
-            .expect("fixture must overflow")
-            .track;
-        assert_eq!(state.timeline_scrollbar.unwrap().thumb_y, 20);
-
-        // Pressing the thumb starts a drag; the sidebar keeps the keyboard focus it had.
-        let press = mouse(MouseEventKind::Down(MouseButton::Left), column.x, 20);
-        assert!(handle_scrollbar_mouse(&mut state, press));
-        assert!(state.timeline_scrollbar_drag.is_some());
-        assert_eq!(state.focus, FocusPane::Input);
-        assert_eq!(state.timeline_scroll_from_bottom, 0);
-
-        // Dragging to the top row scrolls the tree to its head, and back down to the tail.
-        let to_top = mouse(MouseEventKind::Drag(MouseButton::Left), column.x, column.y);
-        assert!(handle_scrollbar_mouse(&mut state, to_top));
-        assert_eq!(state.timeline_scroll_from_bottom, 60);
-        let to_bottom = mouse(
-            MouseEventKind::Drag(MouseButton::Left),
-            column.x,
-            column.y + column.height - 1,
-        );
-        assert!(handle_scrollbar_mouse(&mut state, to_bottom));
-        assert_eq!(state.timeline_scroll_from_bottom, 0);
-
-        let release = mouse(MouseEventKind::Up(MouseButton::Left), column.x, column.y + 1);
-        assert!(handle_scrollbar_mouse(&mut state, release));
-        assert!(state.timeline_scrollbar_drag.is_none());
     }
 }

@@ -1,5 +1,5 @@
 use crate::state::{ActivityMode, AppState, FocusPane, PaneRect, RunOutcome};
-use super::{BG_TOP, BORDER_SUBTLE, FG_PRIMARY, FG_DIM, FG_FAINT, EMERALD, AMBER, ROSE, BG_SELECT};
+use super::{BG_TOP, BORDER_SUBTLE, FG_PRIMARY, FG_DIM, EMERALD, AMBER, ROSE, BG_SELECT};
 use ratatui::layout::{Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -39,9 +39,13 @@ pub(super) fn render_input(frame: &mut Frame, area: Rect, state: &mut AppState) 
     let mut cursor_vrow: usize = 0;
     let mut cursor_vcol: usize = 0;
     if state.input.is_empty() {
+        // The cursor stays on the cell after the label while the placeholder starts one cell
+        // later, so a block cursor never reverses the placeholder's first letter into looking
+        // like real typed input.
         visual_lines.push(Line::from(vec![
             Span::styled(label, Style::default().fg(label_color).add_modifier(Modifier::BOLD)),
-            Span::styled(placeholder, Style::default().fg(FG_FAINT)),
+            Span::raw(" "),
+            Span::styled(placeholder, Style::default().fg(FG_DIM)),
         ]));
     } else {
         let target_byte = state.cursor_byte.min(state.input.len());

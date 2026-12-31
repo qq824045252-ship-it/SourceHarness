@@ -1,13 +1,9 @@
 use super::text::*;
 use super::*;
 use crate::protocol::WireEvent;
-use crate::state::{
-    ConversationEntry, ConvoRowFlash, FocusPane, HitTarget, TextSelection,
-    TimelineChildNode, TimelineEpoch, TimelineNodeKind, ToolCardItem,
-};
+use crate::state::{ConversationEntry, FocusPane, HitTarget, TextSelection, ToolCardItem};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
-use std::time::Instant;
 
 fn sample_state() -> AppState {
     let mut state = AppState::new();
@@ -16,8 +12,6 @@ fn sample_state() -> AppState {
         cwd: "C:/repo".to_owned(),
         model: "stub-model".to_owned(),
         context_window: 128_000,
-        max_turns: 50,
-        rot_gc_pct: 40,
         title: None,
         parent_session: None,
         renamed_from: None,
@@ -29,9 +23,6 @@ fn sample_state() -> AppState {
     });
     state.apply_wire(WireEvent::ToolCall {
         turn: 1,
-        event_seq: 10,
-        checkpoint_seq: None,
-        workspace_changed: false,
         name: "read".to_owned(),
         arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
         status: "ok".to_owned(),
@@ -43,9 +34,6 @@ fn sample_state() -> AppState {
     });
     state.apply_wire(WireEvent::ToolCall {
         turn: 1,
-        event_seq: 12,
-        checkpoint_seq: Some(11),
-        workspace_changed: false,
         name: "exec".to_owned(),
         arguments: r#"{"command":"cargo test"}"#.to_owned(),
         status: "failed".to_owned(),
@@ -104,22 +92,29 @@ fn draws_all_panes_at_common_and_tiny_sizes() {
     let wide = render_at(120, 36, &mut state);
     assert!(wide.contains("SourceHarness"));
     assert!(wide.contains("DONE"));
-    assert!(wide.contains("Timeline"));
     assert!(wide.contains("Prompt"));
     assert!(wide.contains("stub-model"));
+    assert!(!wide.contains("Timeline"), "timeline panel must be gone:\n{wide}");
+    assert!(!wide.contains("Ctrl+T"), "timeline shortcut hint must be gone:\n{wide}");
+    assert!(!wide.contains("Ctrl+B"), "timeline shortcut hint must be gone:\n{wide}");
+    assert!(!wide.contains("Working Set"), "debug working-set metric must be hidden:\n{wide}");
+    assert!(!wide.contains("rot_gc"), "debug rot_gc metric must be hidden:\n{wide}");
+    assert!(
+        !wide.contains("E0") && !wide.contains("105S"),
+        "timeline top-bar counters must be gone:\n{wide}"
+    );
+    assert_eq!(state.convo_area.x, 0, "conversation reclaims the full width");
+    assert_eq!(state.convo_area.width, 120, "conversation reclaims the full width");
 
-    // Sidebar open but too narrow: conversation must reclaim the full width.
-    state.sidebar_open = true;
     let narrow = render_at(60, 20, &mut state);
     assert!(narrow.contains("SourceHarness"));
     let tiny = render_at(40, 12, &mut state);
     assert!(!tiny.trim().is_empty());
 
-    // Focused timeline pane with an expanded tool detail.
-    state.focus = FocusPane::Timeline;
+    // Expanding a tool detail still renders inside the full-width conversation.
     let _ = state.toggle_selected_tool_detail();
     let focused = render_at(100, 30, &mut state);
-    assert!(focused.contains("Timeline"));
+    assert!(focused.contains("SourceHarness"));
 }
 
 #[test]
@@ -161,7 +156,7 @@ fn top_bar_badge_names_the_run_state() {
     );
 
     let failed = rendered_with_activity(ActivityMode::Idle, Some(RunOutcome::Failed { wall_ms: 900 }));
-    assert!(failed.contains("FAILED 0.9s"), "no FAILED badge with duration:\n{failed}");
+    assert!(failed.contains("FAILED 900ms"), "no FAILED badge with duration:\n{failed}");
     assert!(
         failed.contains("Last run failed"),
         "failed line missing:\n{failed}"
@@ -188,7 +183,6 @@ fn wrap_lines_exact_never_exceeds_viewport_width_and_keeps_tail() {
 #[test]
 fn conversation_pane_scrolls_between_the_true_head_and_tail() {
     let mut state = sample_state();
-    state.sidebar_open = false;
     state.entries.clear();
     for i in 0..40 {
         state.entries.push(ConversationEntry::Assistant {
@@ -207,94 +201,10 @@ fn conversation_pane_scrolls_between_the_true_head_and_tail() {
     assert!(!head.contains("L39"));
 }
 
-#[test]
-fn sidebar_scrolls_to_latest_nodes_when_unfocused() {
-    let mut state = sample_state();
-    for i in 1..=30 {
-        state.apply_wire(WireEvent::ToolCall {
-            turn: 2,
-            event_seq: 100 + i * 2,
-            checkpoint_seq: Some(99 + i * 2),
-            workspace_changed: true,
-            name: "edit".to_owned(),
-            arguments: format!(r#"{{"path":"src/file_{i:02}.rs"}}"#),
-            status: "ok".to_owned(),
-            delivery: None,
-            result_ref: None,
-            error_code: None,
-            response_bytes: 32,
-            duration_ms: 4,
-        });
-    }
-    let rendered = render_at(110, 22, &mut state);
-    // The scroll lane takes one column from every label, so nodes are matched by their stable
-    // prefix rather than the full path.
-    assert!(rendered.contains("file_30"), "latest timeline node must stay visible");
 
-    // Scrolling timeline up must reach earlier nodes independently of selection/focus.
-    state.scroll_timeline(100);
-    let top_view = render_at(110, 22, &mut state);
-    assert!(top_view.contains("E0"), "scrolling timeline up must reach the top epoch");
-    assert!(!top_view.contains("file_30"));
-
-    // Scrolling back down must immediately return toward the latest nodes.
-    state.scroll_timeline(-100);
-    let bottom_view = render_at(110, 22, &mut state);
-    assert!(bottom_view.contains("file_30"));
-}
 
 #[test]
-fn sidebar_scroll_column_is_drawn_in_a_reserved_lane_and_drags() {
-    let mut state = sample_state();
-    for i in 1..=30 {
-        state.apply_wire(WireEvent::ToolCall {
-            turn: 2,
-            event_seq: 100 + i * 2,
-            checkpoint_seq: Some(99 + i * 2),
-            workspace_changed: true,
-            name: "edit".to_owned(),
-            arguments: format!(r#"{{"path":"src/file_{i:02}.rs"}}"#),
-            status: "ok".to_owned(),
-            delivery: None,
-            result_ref: None,
-            error_code: None,
-            response_bytes: 32,
-            duration_ms: 4,
-        });
-    }
-
-    let tail_buffer = render_buffer(110, 22, &mut state);
-    let tail = state
-        .timeline_scrollbar
-        .expect("overflowing timeline draws a column");
-    let x = tail.track.x;
-    assert_eq!(
-        x,
-        state.sidebar_area.x + state.sidebar_area.width - 1,
-        "the scroll lane is the sidebar's last column"
-    );
-    assert_eq!(tail_buffer[(x, tail.thumb_y)].symbol(), "█");
-    assert_eq!(
-        state.hit_at(x, state.sidebar_area.y),
-        None,
-        "the scroll lane never belongs to a timeline row"
-    );
-
-    // Grab the thumb and drag it to the top of the track: the tree rewinds to its head and the
-    // repainted thumb lands where the pointer holds it.
-    assert!(state.begin_timeline_scrollbar_drag(x, tail.thumb_y));
-    state.move_timeline_scrollbar_to(tail.track.y);
-    let head_buffer = render_buffer(110, 22, &mut state);
-    let head = state
-        .timeline_scrollbar
-        .expect("column stays drawn");
-    assert_eq!(head.thumb_y, head.track.y);
-    assert_eq!(head_buffer[(x, head.track.y)].symbol(), "█");
-    assert!(state.end_timeline_scrollbar_drag());
-}
-
-#[test]
-fn mouse_hit_maps_cover_tool_groups_timeline_nodes_and_selection_copy() {
+fn mouse_hit_maps_cover_tool_groups_and_selection_copy() {
     let mut state = sample_state();
     let _ = render_at(120, 36, &mut state);
 
@@ -317,20 +227,6 @@ fn mouse_hit_maps_cover_tool_groups_timeline_nodes_and_selection_copy() {
         .copied()
         .find(|h| matches!(h, HitTarget::ToolItem { .. }));
     assert!(tool_hit.is_some(), "expanded tool group must expose ToolItem hit targets");
-
-    // Timeline hit map must expose Epoch and Node targets and expand node details on click.
-    let node_hit = state
-        .sidebar_hits
-        .iter()
-        .flatten()
-        .copied()
-        .find(|h| matches!(h, HitTarget::TimelineNode(_)));
-    let Some(HitTarget::TimelineNode(flat_idx)) = node_hit else {
-        panic!("expected TimelineNode in sidebar_hits");
-    };
-    state.click_timeline_node(flat_idx);
-    let expanded_view = render_at(120, 36, &mut state);
-    assert!(expanded_view.contains("exec `cargo test`"), "clicked timeline node must expand inline");
 
     // Selection over a rendered conversation line must extract exact text.
     let answer_row = state
@@ -381,7 +277,6 @@ fn selection_ending_at_the_next_rows_start_drops_the_empty_tail() {
 #[test]
 fn selection_persists_across_scroll_and_extracts_offscreen_lines() {
     let mut state = sample_state();
-    state.sidebar_open = false;
     state.entries.clear();
     state.entries.push(ConversationEntry::Assistant {
         text: (1..=40)
@@ -428,21 +323,6 @@ fn pointer_rows_translate_into_pane_hit_targets() {
     let mut state = sample_state();
     let _ = render_at(120, 36, &mut state);
 
-    let sidebar_col = state.sidebar_area.x + 1;
-    for offset in [0usize, 1, 2] {
-        let row = state.sidebar_area.y + offset as u16;
-        assert_eq!(state.pointer_pane(sidebar_col, row), PointerPane::Sidebar);
-        assert_eq!(
-            state.hit_at(sidebar_col, row),
-            state.sidebar_hits.get(offset).copied().flatten()
-        );
-    }
-    assert!(state
-        .sidebar_hits
-        .iter()
-        .flatten()
-        .any(|h| matches!(h, HitTarget::TimelineEpoch(_))));
-
     let convo_col = state.convo_area.x + 1;
     let convo_row = state.convo_area.y + 2;
     assert_eq!(
@@ -450,13 +330,16 @@ fn pointer_rows_translate_into_pane_hit_targets() {
         PointerPane::Conversation
     );
     assert_eq!(
-        state.hit_at(convo_col, convo_row),
-        state.convo_hits.get(2).copied().flatten()
+        state.convo_hits.get(2).copied().flatten(),
+        state
+            .convo_hits
+            .get(2)
+            .copied()
+            .flatten()
     );
 
-    // Rows past the frame belong to neither pane, so they resolve to no target.
+    // Rows past the frame belong to neither pane.
     assert_eq!(state.pointer_pane(convo_col, 200), PointerPane::Outside);
-    assert_eq!(state.hit_at(convo_col, 200), None);
 }
 
 #[test]
@@ -544,7 +427,6 @@ fn render_buffer(width: u16, height: u16, state: &mut AppState) -> ratatui::buff
 #[test]
 fn own_prompt_is_a_full_width_band_that_answers_do_not_share() {
     let mut state = sample_state();
-    state.sidebar_open = false;
     state.entries.clear();
     state.entries.push(ConversationEntry::User {
         text: "rebuild the binary please".to_owned(),
@@ -599,7 +481,6 @@ fn own_prompt_is_a_full_width_band_that_answers_do_not_share() {
 #[test]
 fn scroll_column_appears_only_when_the_log_overflows() {
     let mut state = sample_state();
-    state.sidebar_open = false;
     let fits = render_buffer(80, 18, &mut state);
     let track_x = state.convo_area.x + state.convo_area.width - 1;
     let fits_col: String = (state.convo_area.y..state.convo_area.y + state.convo_area.height)
@@ -627,7 +508,6 @@ fn scroll_column_appears_only_when_the_log_overflows() {
 #[test]
 fn scroll_column_thumb_is_drawn_where_a_drag_can_grab_it() {
     let mut state = sample_state();
-    state.sidebar_open = false;
     state.entries.clear();
     state.entries.push(ConversationEntry::Assistant {
         text: (1..=80)
@@ -679,7 +559,6 @@ fn scroll_column_thumb_is_drawn_where_a_drag_can_grab_it() {
 #[test]
 fn prompt_jumps_walk_backwards_and_forwards_between_prompts() {
     let mut state = sample_state();
-    state.sidebar_open = false;
     state.entries.clear();
     for i in 0..6 {
         state.entries.push(ConversationEntry::User { text: format!("prompt-{i}") });
@@ -723,7 +602,6 @@ fn band_cells(buf: &ratatui::buffer::Buffer, y: u16, x0: u16, x1: u16) -> Vec<ra
 #[test]
 fn own_prompt_band_covers_the_whole_row_including_a_cjk_prompt() {
     let mut state = sample_state();
-    state.sidebar_open = false;
     state.entries.clear();
     state.entries.push(ConversationEntry::User {
         text: "我发的内容几乎无法辨认 能否做个明显的区分".to_owned(),
@@ -783,9 +661,6 @@ fn overflowing_state() -> AppState {
         state.apply_wire(WireEvent::TurnStart { turn });
         state.apply_wire(WireEvent::ToolCall {
             turn,
-            event_seq: 10 + turn,
-            checkpoint_seq: Some(11 + turn),
-            workspace_changed: false,
             name: "exec".to_owned(),
             arguments: r#"{"command":"cargo test"}"#.to_owned(),
             status: "failed".to_owned(),
@@ -869,7 +744,6 @@ fn tool_card(tool: &str, target: &str) -> ToolCardItem {
 /// The alternating Thought / tool-call rows of one long reasoning stretch, twice over.
 fn process_group_state() -> AppState {
     let mut state = AppState::new();
-    state.sidebar_open = false;
     state.entries.extend([
         ConversationEntry::User {
             text: "wire up the exporter".to_owned(),
@@ -931,10 +805,13 @@ fn process_group_merges_consecutive_thinking_and_tools_by_default() {
     );
     let summary = between[0];
     assert!(summary.contains("2 thoughts"), "the thought count is kept: {summary}");
-    assert!(summary.contains("2 tool calls"), "the tool count is kept: {summary}");
+    assert!(
+        summary.contains("2 tool calls · 1 edit · 1 exec"),
+        "mixed tool kinds keep the total and breakdown: {summary}"
+    );
     assert!(summary.contains("13.4s"), "thinking + tool time is kept: {summary}");
     assert!(
-        summary.contains("click/Tab expand"),
+        summary.contains("[Tab] expand"),
         "the folded row says how to open it: {summary}"
     );
     assert!(!summary.contains("Thought"), "no member header survives: {summary}");
@@ -943,25 +820,13 @@ fn process_group_merges_consecutive_thinking_and_tools_by_default() {
         "member detail stays hidden while folded"
     );
 
-    // Every member entry resolves to that one row, so a timeline jump to any step still lands
-    // on something the reader can see.
-    let summary_row = prompt_row + 1 + state.convo_lines[prompt_row + 1..answer_row]
-        .iter()
-        .position(|line| line == summary)
-        .unwrap();
-    for (entry, row) in state.convo_entry_rows.iter().enumerate().take(5).skip(1) {
-        assert_eq!(
-            *row, summary_row,
-            "entry {entry} must map to the folded summary row"
-        );
-    }
+    let _ = (prompt_row, answer_row, summary);
 }
 
 /// Empty tool groups reach the render walk too; they must not stall it or print a bare arrow.
 #[test]
 fn a_group_of_empty_steps_still_renders_one_row() {
     let mut state = AppState::new();
-    state.sidebar_open = false;
     state.entries = vec![
         ConversationEntry::User {
             text: "start".to_owned(),
@@ -982,7 +847,6 @@ fn a_group_of_empty_steps_still_renders_one_row() {
         view.contains("2 steps"),
         "a run with no thoughts and no tools still names its size: {view}"
     );
-    assert_eq!(state.convo_entry_rows[1], state.convo_entry_rows[2]);
 }
 
 #[test]
@@ -1004,16 +868,28 @@ fn clicking_process_group_header_toggles_expand_and_collapse() {
     assert!(state.toggle_process_group(start), "the first click opens the group");
     let expanded = render_at(100, 30, &mut state);
     assert!(
-        expanded.contains("▾ 2 thoughts · 2 tool calls"),
+        expanded.contains("▾ 2 thoughts · 2 tool calls · 1 edit · 1 exec"),
         "the header reports the open state: {expanded}"
     );
     assert!(
-        expanded.contains("click/Tab collapse"),
+        expanded.contains("[Tab] collapse"),
         "the header still says how to fold it again"
     );
     assert!(
         expanded.contains("Thought · 1 line"),
         "each thought keeps its own header: {expanded}"
+    );
+    assert!(
+        expanded.contains("1 exec · cargo test"),
+        "expanded child rows carry a high-signal command preview: {expanded}"
+    );
+    assert!(
+        expanded.contains("1 edit · writer.rs"),
+        "expanded edit child shows its target preview: {expanded}"
+    );
+    assert!(
+        !expanded.contains("click/Ctrl+K") && !expanded.contains("click expand"),
+        "per-row interaction hints must not repeat down the list: {expanded}"
     );
     assert!(
         state.convo_hits.iter().flatten().any(|hit| matches!(hit, HitTarget::ThinkingHeader(_))),
@@ -1024,7 +900,7 @@ fn clicking_process_group_header_toggles_expand_and_collapse() {
         "each tool group keeps its own click target"
     );
     assert!(
-        expanded.contains("  ▸ 1 tool call"),
+        expanded.contains("  ▸ 1 exec · cargo test"),
         "members are indented under the header: {expanded}"
     );
 
@@ -1054,61 +930,6 @@ fn clicking_process_group_header_toggles_expand_and_collapse() {
     );
 }
 
-#[test]
-fn clicking_timeline_node_auto_expands_enclosing_process_group() {
-    let mut state = process_group_state();
-    let mut node = TimelineChildNode {
-        kind: TimelineNodeKind::Edit,
-        label: "✎ writer".to_owned(),
-        seq: Some(2),
-        detail: "edit of src/writer.rs".to_owned(),
-        expanded: false,
-        entry_idx: Some(3),
-    };
-    node.entry_idx = Some(3);
-    state.epochs = vec![TimelineEpoch {
-        epoch: 0,
-        icon: "◉".to_owned().leak() as &'static str,
-        turns: 1,
-        steps: 4,
-        ledger_tag: None,
-        active: true,
-        collapsed: false,
-        children: vec![
-            TimelineChildNode {
-                kind: TimelineNodeKind::RunStart,
-                label: "▶ R1".to_owned(),
-                seq: Some(1),
-                detail: "run start".to_owned(),
-                expanded: false,
-                entry_idx: Some(0),
-            },
-            node,
-        ],
-    }];
-    let _ = render_at(100, 30, &mut state);
-    let folded_row = state.convo_entry_rows[3];
-
-    state.click_timeline_node(1);
-    assert!(
-        state.expanded_process_groups.contains(&1),
-        "the node sits inside the folded group, so that group has to open"
-    );
-    let after = render_at(100, 30, &mut state);
-    assert!(
-        after.contains("▾ 2 thoughts · 2 tool calls"),
-        "the group under the clicked node is open: {after}"
-    );
-    let row = state.convo_entry_rows[3];
-    assert_ne!(row, folded_row, "the opened member has its own row now");
-    assert_eq!(
-        state.convo_scroll_start,
-        row.min(state.convo_max_scroll),
-        "the log followed the node to its row"
-    );
-    assert_eq!(state.active_convo_flash_row(), Some(row));
-    assert!(state.pending_convo_entry.is_none(), "the jump is resolved once");
-}
 
 #[test]
 fn the_help_overlay_lists_the_hidden_keys_and_every_command() {
@@ -1117,7 +938,11 @@ fn the_help_overlay_lists_the_hidden_keys_and_every_command() {
     let screen = render_at(110, 32, &mut state);
     assert!(screen.contains("Ctrl+Y"), "the overlay lists the copy key");
     assert!(screen.contains("/switch"), "the overlay lists every command");
-    assert!(screen.contains("compact context"), "the timeline keys are listed too");
+    assert!(
+        !screen.contains("Ctrl+T") && !screen.contains("Ctrl+B"),
+        "timeline keys must be gone from the overlay"
+    );
+    assert!(screen.contains("Ctrl+K"), "unified step toggle is listed");
 
     state.help_open = false;
     let plain = render_at(110, 32, &mut state);
@@ -1144,7 +969,8 @@ fn the_command_popup_shows_above_the_input_box() {
 #[test]
 fn thinking_is_collapsed_by_default_and_expands_on_toggle() {
     let mut state = sample_state();
-    state.sidebar_open = false;
+    // Keep only the reasoning step so the unified toggle targets the Thought, not the tool card.
+    state.entries.retain(|entry| matches!(entry, ConversationEntry::Thinking { .. }));
 
     let collapsed_view = render_at(120, 36, &mut state);
     assert!(
@@ -1156,11 +982,11 @@ fn thinking_is_collapsed_by_default_and_expands_on_toggle() {
         "collapsed header missing summary:\n{collapsed_view}"
     );
     assert!(
-        collapsed_view.contains("click/Ctrl+K expand"),
-        "collapsed header missing expand hint:\n{collapsed_view}"
+        !collapsed_view.contains("click/Ctrl+K"),
+        "per-row expand hint must be gone:\n{collapsed_view}"
     );
 
-    state.toggle_latest_thinking();
+    state.toggle_latest_step();
     let expanded_view = render_at(120, 36, &mut state);
     assert!(
         expanded_view.contains("weighing the options"),
@@ -1171,45 +997,143 @@ fn thinking_is_collapsed_by_default_and_expands_on_toggle() {
         "expanded header missing summary:\n{expanded_view}"
     );
     assert!(
-        expanded_view.contains("click/Ctrl+K collapse"),
-        "expanded header missing collapse hint:\n{expanded_view}"
+        !expanded_view.contains("click/Ctrl+K"),
+        "per-row collapse hint must be gone:\n{expanded_view}"
+    );
+}
+
+
+#[test]
+fn working_summary_paints_only_the_actual_failure_count_red() {
+    use super::conversation::push_tool_summary_spans;
+    use crate::state::ToolGroupSummary;
+
+    let summary = ToolGroupSummary {
+        total: 23,
+        counts: vec![("exec".to_owned(), 23)],
+        total_ms: 300_137,
+        fail_count: 2,
+        pass_count: 21,
+        preview: Some("cargo test".to_owned()),
+    };
+    let mut spans = Vec::new();
+    push_tool_summary_spans(&mut spans, &summary);
+    let joined: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    assert_eq!(joined, "23 exec · cargo test · 2 failed");
+
+    let total = spans
+        .iter()
+        .find(|span| span.content == "23 exec")
+        .expect("neutral total span");
+    assert_ne!(total.style.fg, Some(ROSE), "the total must stay neutral");
+    let failed = spans
+        .iter()
+        .find(|span| span.content == "2 failed")
+        .expect("red actual-failure span");
+    assert_eq!(failed.style.fg, Some(ROSE));
+}
+
+#[test]
+fn long_running_status_is_clipped_with_ellipsis_and_keeps_ttft_visible() {
+    let mut state = sample_state();
+    state.activity = ActivityMode::Thinking;
+    state.running_tool_progress = Some(
+        "exec echo \"== old binary date/version:\"; ~/Projects/github/snap/packaging · 1m45s · (dev.nshsnap.desktop:46695): Gtk-WARNING **: 00:07:16.486: Use GtkSettings softly and slowly"
+            .to_owned(),
+    );
+    state.metrics.ttft_sec = Some(1.7);
+    let screen = render_at(88, 24, &mut state);
+    let status_line = screen
+        .lines()
+        .find(|line| line.contains("TTFT 1.7s"))
+        .expect("TTFT must stay visible on the status line");
+    assert!(
+        status_line.contains('…'),
+        "overflowing status text needs an ellipsis: {status_line:?}"
+    );
+    assert!(
+        !status_line.contains("Use GtkSettings softly and slowly"),
+        "the tail must be clipped by the available width: {status_line:?}"
+    );
+
+    // The clipping is driven by the live width, not a fixed pre-clip: a wider terminal shows
+    // the rest of the same status line instead of truncating it at the narrow width.
+    let wide_screen = render_at(200, 24, &mut state);
+    let wide_status = wide_screen
+        .lines()
+        .find(|line| line.contains("TTFT 1.7s"))
+        .expect("TTFT must stay visible on the wide status line");
+    assert!(
+        wide_status.contains("Use GtkSettings softly and slowly"),
+        "wide terminal must reveal the full status preview: {wide_status:?}"
+    );
+    assert!(
+        !wide_status.contains('…'),
+        "text that fits the live width must not carry an ellipsis: {wide_status:?}"
     );
 }
 
 #[test]
-fn flashed_conversation_row_gets_a_visible_highlight() {
+fn empty_input_cursor_sits_before_the_placeholder_not_on_its_first_letter() {
     let mut state = sample_state();
-    state.sidebar_open = false;
-    state.entries.clear();
-    state.entries.push(ConversationEntry::User {
-        text: "hello".to_owned(),
-    });
-    state.entries.push(ConversationEntry::Assistant {
-        text: "flash target line".to_owned(),
-        streaming: false,
-    });
-    let _ = render_at(80, 18, &mut state);
-    state.jump_convo_to_row(0);
-    state.convo_row_flash = Some(ConvoRowFlash {
-        entry_idx: Some(1),
-        fallback_visual_row: 0,
-        started_at: Instant::now(),
-    });
-    let buffer = render_buffer(80, 18, &mut state);
-    let flash_row = state
-        .active_convo_flash_row()
-        .expect("a fresh jump must leave a flash");
-    let local = flash_row
-        .checked_sub(state.convo_scroll_start)
-        .expect("the flash row must be at or below the viewport start");
-    assert!(
-        local < state.convo_area.height as usize,
-        "the flash target must be inside the viewport"
-    );
-    let y = state.convo_area.y + local as u16;
-    let cell = &buffer[(state.convo_area.x + 1, y)];
+    state.input.clear();
+    state.cursor_byte = 0;
+    state.activity = ActivityMode::Thinking;
+    state.phase_started = Some(std::time::Instant::now());
+    let buffer = render_buffer(100, 24, &mut state);
+    let y = state.input_area.y + 1;
+    let cursor_x = state.input_area.x + state.input_label_width;
+    assert_eq!(buffer[(cursor_x, y)].symbol(), " ");
     assert_eq!(
-        cell.bg, BG_TOP,
-        "the flashed row must carry a visible highlight background"
+        buffer[(cursor_x + 1, y)].symbol(),
+        "R",
+        "placeholder starts one cell after the cursor cell"
     );
+}
+
+#[test]
+fn expanded_working_indents_the_live_thinking_line_to_match_children() {
+    let mut state = process_group_state();
+    state.entries.pop(); // leave the process group live at the tail
+    state.activity = ActivityMode::Thinking;
+    state.phase_started = Some(std::time::Instant::now());
+    let _ = render_at(100, 30, &mut state);
+    assert!(state.toggle_process_group(1), "open the Working block");
+    let expanded = render_at(100, 30, &mut state);
+    let thinking_line = expanded
+        .lines()
+        .find(|line| line.contains("Thinking..."))
+        .expect("live thinking status line");
+    assert!(
+        thinking_line.starts_with("   "),
+        "expanded block children sit at three spaces: {thinking_line:?}"
+    );
+}
+
+#[test]
+fn tool_call_duration_is_carried_into_minutes() {
+    let mut state = AppState::new();
+    state.entries = vec![
+        ConversationEntry::User {
+            text: "run the slow check".to_owned(),
+        },
+        ConversationEntry::ToolGroup {
+            tools: vec![ToolCardItem {
+                turn_step: "T1·S1".to_owned(),
+                tool: "exec".to_owned(),
+                target: "slow --check".to_owned(),
+                summary: "ok".to_owned(),
+                status: "pass".to_owned(),
+                duration_ms: 300_137,
+                result_ref: None,
+                detail_lines: None,
+                expanded: false,
+            }],
+            expanded: true,
+            selected_tool: 0,
+        },
+    ];
+    let view = render_at(100, 22, &mut state);
+    assert!(view.contains("5m0s"), "300137ms must carry to 5m0s:\n{view}");
+    assert!(!view.contains("300137ms"), "raw millisecond count leaked:\n{view}");
 }

@@ -2,7 +2,48 @@ use super::ToolCardItem;
 use ratatui::text::Span;
 use std::collections::BTreeMap;
 
-pub fn summarize_tool_group(tools: &[ToolCardItem]) -> (String, u64, bool, bool) {
+/// A compact, display-oriented tally of one or more tool calls.
+///
+/// The renderer keeps the total and each tool kind neutral, and paints only the actual
+/// failure count in red so a partial failure can never be mistaken for a failed group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolGroupSummary {
+    pub total: usize,
+    pub counts: Vec<(String, usize)>,
+    pub total_ms: u64,
+    pub fail_count: usize,
+    pub pass_count: usize,
+    pub preview: Option<String>,
+}
+
+impl ToolGroupSummary {
+    pub fn has_fail(&self) -> bool {
+        self.fail_count > 0
+    }
+
+    pub fn all_pass(&self) -> bool {
+        self.fail_count == 0 && self.pass_count > 0
+    }
+
+    /// Collapsed label: a single tool kind is named once, mixed kinds keep the total first.
+    pub fn label(&self) -> String {
+        if self.total == 0 {
+            return "0 tools".to_owned();
+        }
+        if self.counts.len() == 1 {
+            let (kind, count) = &self.counts[0];
+            return format!("{count} {kind}");
+        }
+        let kinds: Vec<String> = self
+            .counts
+            .iter()
+            .map(|(kind, count)| format!("{count} {kind}"))
+            .collect();
+        format!("{} tool calls · {}", self.total, kinds.join(" · "))
+    }
+}
+
+pub fn summarize_tool_group(tools: &[ToolCardItem]) -> ToolGroupSummary {
     summarize_tool_counts(tools.iter())
 }
 
@@ -10,20 +51,33 @@ pub fn summarize_tool_group(tools: &[ToolCardItem]) -> (String, u64, bool, bool)
 /// tools of several groups without cloning them.
 pub fn summarize_tool_counts<'a>(
     tools: impl IntoIterator<Item = &'a ToolCardItem>,
-) -> (String, u64, bool, bool) {
+) -> ToolGroupSummary {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut total = 0usize;
     let mut total_ms = 0u64;
-    let mut has_fail = false;
+    let mut fail_count = 0usize;
     let mut pass_count = 0usize;
-    // What the group actually did, in the order it did it: the collapsed row is the only thing a
-    // reader sees, so file names and the last verification beat a bare tally of tool names.
     let mut edited: Vec<String> = Vec::new();
+    let mut fail_preview: Option<String> = None;
+    let mut first_target: Option<String> = None;
     for t in tools {
+        total += 1;
         *counts.entry(t.tool.as_str()).or_insert(0) += 1;
         total_ms = total_ms.saturating_add(t.duration_ms);
         if t.status == "fail" {
-            has_fail = true;
-        } else if t.status == "pass" {
+            fail_count += 1;
+            if fail_preview.is_none() {
+                let target = t.target.trim();
+                let summary = t.summary.trim();
+                fail_preview = Some(if target.is_empty() {
+                    summary.to_owned()
+                } else if summary.is_empty() {
+                    target.to_owned()
+                } else {
+                    format!("{target} · {summary}")
+                });
+            }
+        } else if matches!(t.status.as_str(), "pass" | "ok" | "folded") {
             pass_count += 1;
         }
         if matches!(t.tool.as_str(), "edit" | "write") {
@@ -33,35 +87,60 @@ pub fn summarize_tool_counts<'a>(
                 }
             }
         }
-    }
-    let mut parts = Vec::new();
-    if !edited.is_empty() {
-        let shown: Vec<String> = edited.iter().take(3).cloned().collect();
-        let mut label = format!("edited {}", shown.join(", "));
-        if edited.len() > shown.len() {
-            label.push_str(&format!(" +{}", edited.len() - shown.len()));
-        }
-        parts.push(label);
-    } else if let Some(&reads) = counts.get("read") {
-        parts.push(format!("{reads} read"));
-    }
-    if let Some(&execs) = counts.get("exec") {
-        parts.push(format!("{execs} exec"));
-    }
-    if parts.is_empty() {
-        for key in ["read", "edit", "write", "exec", "job", "skill"] {
-            if let Some(&n) = counts.get(key) {
-                parts.push(format!("{n} {key}"));
+        if first_target.is_none() {
+            let target = t.target.trim();
+            if !target.is_empty() {
+                first_target = Some(target.to_owned());
             }
         }
     }
-    (parts.join(" · "), total_ms, has_fail, !has_fail && pass_count > 0)
+    let preview = if let Some(fail) = fail_preview {
+        Some(fail)
+    } else if !edited.is_empty() {
+        let shown: Vec<String> = edited.iter().take(3).cloned().collect();
+        let mut label = shown.join(", ");
+        if edited.len() > shown.len() {
+            label.push_str(&format!(" +{}", edited.len() - shown.len()));
+        }
+        Some(label)
+    } else {
+        first_target
+    };
+    let counts = counts
+        .into_iter()
+        .map(|(kind, count)| (kind.to_owned(), count))
+        .collect();
+    ToolGroupSummary {
+        total,
+        counts,
+        total_ms,
+        fail_count,
+        pass_count,
+        preview,
+    }
 }
 
 /// Last path segment of a tool target, so a long path does not crowd the collapsed row out.
 fn file_basename(target: &str) -> Option<String> {
     let name = target.rsplit(['/', '\\']).next().unwrap_or(target).trim();
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// One duration format for every timer in the TUI:
+/// `<1s` is milliseconds, `<60s` is tenths of a second, and longer spans become `XmYs`.
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m{}s", secs / 60, secs % 60)
+    }
+}
+
+pub fn format_duration_secs(secs: f64) -> String {
+    format_duration_ms((secs.max(0.0) * 1_000.0).round() as u64)
 }
 
 pub fn format_compact_tokens(n: u64) -> String {
@@ -110,14 +189,29 @@ pub fn slice_by_display_cols(text: &str, col_start: usize, col_end: usize) -> St
     out
 }
 
-pub(super) fn compact_path_label(path: &str) -> String {
-    let norm = path.replace('\\', "/");
-    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 2 {
-        norm
-    } else {
-        format!("…/{}", parts[parts.len() - 1])
+/// Truncates `text` to at most `max_w` display columns, appending `…` when shortened.
+pub fn truncate_to_display_width(text: &str, max_w: usize) -> String {
+    if Span::raw(text).width() <= max_w {
+        return text.to_owned();
     }
+    if max_w == 0 {
+        return String::new();
+    }
+    let budget = max_w.saturating_sub(1);
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buf);
+        let cw = Span::raw(&*encoded).width().max(1);
+        if w + cw > budget {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
 }
 
 pub(super) fn compact_cwd(cwd: &str) -> String {
@@ -146,7 +240,7 @@ pub(super) fn extract_tool_target(name: &str, raw_args: &str) -> String {
     }
     if let Some(cmd) = val["command"].as_str() {
         let short = cmd.lines().next().unwrap_or(cmd);
-        return short.chars().take(36).collect();
+        return truncate_to_display_width(short, 36);
     }
     if let Some(r) = val["result_ref"].as_str() {
         return r.to_owned();

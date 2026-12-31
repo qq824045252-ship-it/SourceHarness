@@ -1,10 +1,10 @@
-use super::format::summarize_tool_counts;
+use super::format::{summarize_tool_counts, ToolGroupSummary};
 use super::{AppState, ConversationEntry, ToolCardItem};
 
 /// A contiguous run of `Thinking` and `ToolGroup` entries that the log folds into one row.
 ///
 /// The entries themselves are untouched: this is a view over them, recomputed from the log on
-/// every frame, so `entries`, streaming writes and the timeline keep their own indices.
+/// every frame, so `entries` and streaming writes keep their own indices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessGroup {
     /// Entry index of the first member; also the key the expansion set stores.
@@ -15,8 +15,8 @@ pub struct ProcessGroup {
     /// Wall time the member `Thinking` entries reported between their deltas.
     pub thought_sec: f64,
     pub tool_count: usize,
-    /// Tally of what the tools did, e.g. `8 exec · 2 read`.
-    pub breakdown: String,
+    /// Tally of what the tools did, including the actual failure count and a short preview.
+    pub summary: ToolGroupSummary,
     pub total_ms: u64,
     pub has_fail: bool,
     pub all_pass: bool,
@@ -95,9 +95,11 @@ impl AppState {
                 _ => {}
             }
         }
-        let (breakdown, total_ms, has_fail, all_pass) =
-            summarize_tool_counts(tool_slices.iter().flat_map(|tools| tools.iter()));
-        let tool_count = tool_slices.iter().map(|tools| tools.len()).sum();
+        let summary = summarize_tool_counts(tool_slices.iter().flat_map(|tools| tools.iter()));
+        let tool_count = summary.total;
+        let has_fail = summary.has_fail();
+        let all_pass = summary.all_pass();
+        let total_ms = summary.total_ms;
         // A live run whose newest step is a tool group has no streaming `Thinking` entry, yet
         // its group is still the one being worked on.
         streaming |= self.is_running() && end + 1 == self.entries.len();
@@ -107,7 +109,7 @@ impl AppState {
             thought_count,
             thought_sec,
             tool_count,
-            breakdown,
+            summary,
             total_ms,
             has_fail,
             all_pass,

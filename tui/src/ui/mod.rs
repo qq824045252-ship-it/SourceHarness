@@ -1,14 +1,13 @@
 mod conversation;
 mod input;
 mod sessions;
-mod sidebar;
 mod text;
 #[cfg(test)]
 mod tests;
 
 use crate::state::{
-    format_compact_tokens, ActivityMode, AppState, Completion, FocusPane, PaneRect, RunOutcome,
-    COMMAND_TABLE,
+    format_compact_tokens, format_duration_ms, format_duration_secs, ActivityMode, AppState,
+    Completion, FocusPane, PaneRect, RunOutcome, COMMAND_TABLE,
 };
 use crate::scrollbar::ScrollbarGeometry;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -49,8 +48,8 @@ fn to_pane_rect(r: Rect) -> PaneRect {
     }
 }
 
-/// Paints a scroll column straight into the buffer. The conversation and the timeline sidebar
-/// share it so a pane's painted thumb and its hit-tested thumb are always the same cells.
+/// Paints the conversation scroll column straight into the buffer so the painted thumb and
+/// its hit-tested cells are always the same.
 /// Only the symbol and foreground change: the pane's paragraph already owns the background.
 pub(super) fn draw_scroll_column(buf: &mut ratatui::buffer::Buffer, geometry: ScrollbarGeometry) {
     let x = geometry.track.x;
@@ -66,12 +65,7 @@ pub(super) fn draw_scroll_column(buf: &mut ratatui::buffer::Buffer, geometry: Sc
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
-    state.sidebar_pane_area = PaneRect::default();
-    state.sidebar_area = PaneRect::default();
     state.top_session_pill_area = PaneRect::default();
-    state.sidebar_hits.clear();
-    state.timeline_max_scroll = 0;
-    state.timeline_scrollbar = None;
 
     let avail_input_w = area.width.saturating_sub(10).max(16) as usize;
     let visual_input_rows: usize = if state.input.is_empty() {
@@ -91,25 +85,14 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),              // Top Identity Bar (1 line + bottom border)
-            Constraint::Min(8),                 // Middle Split: Main Conversation + Timeline Sidebar
+            Constraint::Min(8),                 // Main Conversation, full width
             Constraint::Length(input_rows + 1), // Full-Width Input Area (top border + 1..3 lines)
             Constraint::Length(3),              // Bottom Telemetry + Quiet Keyhint Baseline
         ])
         .split(area);
 
     render_top_bar(frame, vertical[0], state);
-
-    if state.sidebar_open && area.width >= 70 {
-        let sidebar_w = (area.width / 4).clamp(26, 32);
-        let middle = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(40), Constraint::Length(sidebar_w)])
-            .split(vertical[1]);
-        conversation::render_conversation(frame, middle[0], state);
-        sidebar::render_sidebar(frame, middle[1], state);
-    } else {
-        conversation::render_conversation(frame, vertical[1], state);
-    }
+    conversation::render_conversation(frame, vertical[1], state);
 
     input::render_input(frame, vertical[2], state);
     render_bottom_bar(frame, vertical[3], state);
@@ -139,22 +122,18 @@ fn help_row(key: &str, detail: &str) -> Line<'static> {
 
 /// The cheat sheet lists the keys that never appear in the chrome, next to every `/` command.
 fn render_help_overlay(frame: &mut Frame) {
-    const GLOBAL: [(&str, &str); 6] = [
+    const GLOBAL: [(&str, &str); 7] = [
         ("Ctrl+S", "session picker"),
-        ("Ctrl+T / Ctrl+B", "timeline tree"),
+        ("Ctrl+K", "toggle the latest thought or tool step"),
+        ("Ctrl+O", "inspect the selected tool"),
         ("Ctrl+↑ / Ctrl+↓", "jump between prompts"),
         ("Ctrl+Y", "copy the last answer"),
         ("Tab", "fold/unfold the last steps"),
         ("? / F1", "this cheat sheet"),
     ];
-    const TIMELINE: [(&str, &str); 1] = [
-        ("h", "compact context"),
-    ];
 
-    let mut left: Vec<Line<'static>> =
+    let left: Vec<Line<'static>> =
         GLOBAL.iter().map(|(key, detail)| help_row(key, detail)).collect();
-    left.push(Line::raw(""));
-    left.extend(TIMELINE.iter().map(|(key, detail)| help_row(key, detail)));
     let right: Vec<Line<'static>> = COMMAND_TABLE
         .iter()
         .map(|(name, detail, needs_arg)| {
@@ -277,7 +256,7 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
 
     let (badge_text, badge_style) = match state.activity {
         ActivityMode::Thinking => (
-            format!(" {} RUNNING {:.1}s ", state.spinner(), state.elapsed_sec()),
+            format!(" {} RUNNING {} ", state.spinner(), format_duration_secs(state.elapsed_sec())),
             Style::default()
                 .fg(BG_MAIN)
                 .bg(AMBER)
@@ -299,14 +278,14 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
         ),
         ActivityMode::Idle => match &state.last_run_outcome {
             Some(RunOutcome::Done { wall_ms, .. }) => (
-                format!(" ✓ DONE {:.1}s ", *wall_ms as f64 / 1000.0),
+                format!(" ✓ DONE {} ", format_duration_ms(*wall_ms)),
                 Style::default()
                     .fg(BG_MAIN)
                     .bg(EMERALD)
                     .add_modifier(Modifier::BOLD),
             ),
             Some(RunOutcome::Failed { wall_ms }) => (
-                format!(" ✗ FAILED {:.1}s ", *wall_ms as f64 / 1000.0),
+                format!(" ✗ FAILED {} ", format_duration_ms(*wall_ms)),
                 Style::default()
                     .fg(FG_SELECT)
                     .bg(ROSE)
@@ -326,19 +305,7 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
         },
     };
 
-    let turn_tag = if m.max_turns == 0 {
-        format!("T{}", m.turn)
-    } else {
-        format!("T{}/{}", m.turn, m.max_turns)
-    };
-    let right_text = if state.sidebar_open {
-        format!(" ◆ {} ", m.model)
-    } else {
-        format!(
-            " ◆ {} · E{} · {} · {}S ",
-            m.model, m.epoch, turn_tag, m.total_steps
-        )
-    };
+    let right_text = format!(" ◆ {} ", m.model);
     let left_len: usize = left_spans.iter().map(Span::width).sum();
     let right_len = Span::raw(&badge_text).width() + Span::raw(&right_text).width();
     let pad = (area.width as usize).saturating_sub(left_len + right_len);
@@ -427,11 +394,11 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     // The jump hint sits early in the line so it survives truncation on a narrow terminal;
     // the bar clips rather than wraps, so trailing hints are the ones that drop off.
     let hints = if state.is_running() {
-        " Enter steer · Esc stop · Ctrl+↑↓ jump prompt · Ctrl+S sessions · Ctrl+Y copy · Tab steps (completion first) · Ctrl+T timeline · Ctrl+C quit"
+        " [Enter] steer · [Esc] stop · [Ctrl+↑↓] jump prompt · [Ctrl+S] sessions · [Ctrl+Y] copy · [Tab] fold steps · [Ctrl+K] step · [Ctrl+C] quit"
     } else {
-        " Enter send · Esc stop · Ctrl+↑↓ jump prompt · Ctrl+S sessions · Ctrl+Y copy · Tab steps (completion first) · Ctrl+T timeline · Ctrl+C quit"
+        " [Enter] send · [Esc] stop · [Ctrl+↑↓] jump prompt · [Ctrl+S] sessions · [Ctrl+Y] copy · [Tab] fold steps · [Ctrl+K] step · [Ctrl+C] quit"
     };
-    let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_FAINT)));
+    let row2 = Line::from(Span::styled(hints, Style::default().fg(FG_DIM)));
 
     let bar = Paragraph::new(vec![Line::from(row1), row2])
         .style(Style::default().bg(BG_BOTTOM))

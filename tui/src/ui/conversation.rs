@@ -1,7 +1,16 @@
 use crate::scrollbar::ScrollbarGeometry;
-use crate::state::{summarize_tool_group, ActivityMode, AppState, ConversationEntry, HitTarget, PaneRect, ProcessGroup, RunOutcome};
-use super::{BG_MAIN, BG_TOP, BG_USER, FG_USER, BORDER_SUBTLE, FG_PRIMARY, FG_MUTED, FG_DIM, FG_FAINT, CYAN, EMERALD, SKY, AMBER, ROSE, to_pane_rect};
-use super::text::{clip_chars, render_markdown_lines, line_plain_text, apply_selection_highlight, wrap_lines_exact, DIFF_ADD_BG, DIFF_DEL_BG};
+use crate::state::{
+    format_duration_ms, format_duration_secs, summarize_tool_group, ActivityMode, AppState,
+    ConversationEntry, HitTarget, PaneRect, ProcessGroup, RunOutcome, ToolGroupSummary,
+};
+use super::{
+    to_pane_rect, BG_MAIN, BG_TOP, BG_USER, BORDER_SUBTLE, CYAN, EMERALD, FG_DIM, FG_FAINT,
+    FG_MUTED, FG_PRIMARY, FG_USER, AMBER, ROSE, SKY,
+};
+use super::text::{
+    apply_selection_highlight, fit_display_width, line_plain_text, render_markdown_lines,
+    wrap_lines_exact, DIFF_ADD_BG, DIFF_DEL_BG,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -25,8 +34,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     let mut user_marks: Vec<usize> = Vec::new();
     // `tagged` index ranges whose wrapped rows carry the prompt band background.
     let mut band_ranges: Vec<(usize, usize)> = Vec::new();
-    // First `tagged` line of every entry, so a timeline node can find its own row.
-    let mut entry_starts: Vec<(usize, usize)> = Vec::new();
     let entry_count = state.entries.len();
     if state.entries.is_empty() {
         tagged.push((Line::raw(""), None));
@@ -44,6 +51,18 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     // entry index stops naming the same group as soon as the log is rebuilt.
     let group_list = state.process_groups();
     state.reconcile_process_groups(&group_list);
+    let live_group_indent = group_list
+        .iter()
+        .rev()
+        .find(|group| group.streaming)
+        .map(|group| {
+            if state.is_process_group_expanded(group.start) {
+                "  "
+            } else {
+                ""
+            }
+        })
+        .unwrap_or("");
     let mut group_indent: Vec<&'static str> = vec![""; entry_count];
     for group in &group_list {
         if state.is_process_group_expanded(group.start) {
@@ -65,21 +84,16 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         if let Some(group) = group_iter.next_if(|group| group.start == idx) {
             let expanded = state.is_process_group_expanded(group.start);
             tagged.push((Line::raw(""), None));
-            let header_at = tagged.len();
             tagged.push((
                 process_group_line(group, expanded, state.spinner()),
                 Some(HitTarget::ProcessGroupHeader(group.start)),
             ));
             if !expanded {
-                for member in group.start..=group.end {
-                    entry_starts.push((member, header_at));
-                }
                 entry_idx = group.end + 1;
                 continue;
             }
         }
         let indent = group_indent[idx];
-        entry_starts.push((idx, tagged.len()));
         match entry {
             ConversationEntry::User { text } => {
                 // Own prompts get a filled band plus a gutter bar so the eye can find them while
@@ -128,11 +142,6 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                 } else {
                     ("Thought".to_owned(), FG_MUTED)
                 };
-                let hint = if *collapsed {
-                    "click/Ctrl+K expand"
-                } else {
-                    "click/Ctrl+K collapse"
-                };
                 tagged.push((
                     Line::from(vec![
                         Span::styled(format!("{indent} {arrow} "), Style::default().fg(FG_DIM)),
@@ -140,8 +149,8 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                         Span::styled(" · ", Style::default().fg(FG_FAINT)),
                         Span::styled(lines_label, Style::default().fg(FG_DIM)),
                         Span::styled(
-                            format!("   {hint}  {duration_sec:.1}s"),
-                            Style::default().fg(FG_FAINT),
+                            format!("  {}", format_duration_secs(*duration_sec)),
+                            Style::default().fg(FG_DIM),
                         ),
                     ]),
                     Some(HitTarget::ThinkingHeader(idx)),
@@ -169,49 +178,39 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                     continue;
                 }
                 tagged.push((Line::raw(""), None));
-                let (breakdown, total_ms, has_fail, all_pass) = summarize_tool_group(tools);
+                let summary = summarize_tool_group(tools);
                 let arrow = if *expanded { "▾" } else { "▸" };
-                let count_label = if tools.len() == 1 {
-                    "1 tool call".to_owned()
-                } else {
-                    format!("{} tool calls", tools.len())
-                };
-                let summary_color = if has_fail {
-                    ROSE
-                } else if all_pass {
-                    EMERALD
-                } else {
-                    FG_DIM
-                };
-                // Tab folds the enclosing thinking + tool block, so this row only points at
-                // the click that still toggles this step on its own.
-                let hint = if *expanded { "click collapse" } else { "click expand" };
+                let mut header_spans = vec![Span::styled(
+                    format!("{indent} {arrow} "),
+                    Style::default().fg(FG_DIM),
+                )];
+                push_tool_summary_spans(&mut header_spans, &summary);
+                header_spans.push(Span::styled(
+                    format!("  {}", format_duration_ms(summary.total_ms)),
+                    Style::default().fg(FG_DIM),
+                ));
                 tagged.push((
-                    Line::from(vec![
-                        Span::styled(format!("{indent} {arrow} "), Style::default().fg(FG_DIM)),
-                        Span::styled(count_label, Style::default().fg(FG_PRIMARY)),
-                        Span::styled(" · ", Style::default().fg(FG_FAINT)),
-                        Span::styled(breakdown, Style::default().fg(summary_color)),
-                        Span::styled(format!("   {hint}  {total_ms}ms"), Style::default().fg(FG_DIM)),
-                    ]),
+                    Line::from(header_spans),
                     Some(HitTarget::ToolGroupHeader(idx)),
                 ));
 
                 if *expanded {
                     for (tool_pos, t) in tools.iter().enumerate() {
                         let is_sel = tool_pos == *selected_tool;
-                        let glyph = if t.status == "pass" {
+                        let passed = card_is_pass(&t.status);
+                        let failed = t.status == "fail";
+                        let glyph = if passed {
                             "✓"
-                        } else if t.status == "fail" {
+                        } else if failed {
                             "✗"
                         } else if t.expanded {
                             "▾"
                         } else {
                             "▸"
                         };
-                        let glyph_color = if t.status == "pass" {
+                        let glyph_color = if passed {
                             EMERALD
-                        } else if t.status == "fail" {
+                        } else if failed {
                             ROSE
                         } else {
                             FG_DIM
@@ -229,12 +228,18 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
                             Span::styled(t.target.clone(), Style::default().fg(FG_PRIMARY).bg(row_bg)),
                             Span::styled(
                                 format!(" ({}) ", t.summary),
-                                Style::default().fg(if t.status == "pass" { EMERALD } else if t.status == "fail" { ROSE } else { FG_DIM }).bg(row_bg),
+                                Style::default().fg(if passed { EMERALD } else if failed { ROSE } else { FG_DIM }).bg(row_bg),
                             ),
-                            Span::styled(format!("{}ms", t.duration_ms), Style::default().fg(FG_DIM).bg(row_bg)),
+                            Span::styled(
+                                format_duration_ms(t.duration_ms),
+                                Style::default().fg(FG_DIM).bg(row_bg),
+                            ),
                         ];
                         if is_sel && t.result_ref.is_some() {
-                            spans.push(Span::styled(" [click/Ctrl+O]", Style::default().fg(FG_FAINT).bg(row_bg)));
+                            spans.push(Span::styled(
+                                " [click/Ctrl+O]",
+                                Style::default().fg(FG_DIM).bg(row_bg),
+                            ));
                         }
                         let item_hit = Some(HitTarget::ToolItem {
                             entry_idx: idx,
@@ -328,18 +333,11 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     // Parallel to `visual_tagged`: whether that wrapped row belongs to a prompt band.
     let mut band_rows: Vec<bool> = Vec::with_capacity(tagged.len());
     let mut next_mark = user_marks.iter().copied().peekable();
-    let mut next_entry = entry_starts.into_iter().peekable();
-    let mut entry_rows = vec![0usize; entry_count];
     for (idx, (line, hit)) in tagged.into_iter().enumerate() {
         let row = visual_tagged.len();
         if next_mark.peek() == Some(&idx) {
             next_mark.next();
             user_rows.push(row);
-        }
-        while next_entry.peek().is_some_and(|&(_, at)| at == idx) {
-            if let Some((entry, _)) = next_entry.next() {
-                entry_rows[entry] = row;
-            }
         }
         let in_band = band_ranges.iter().any(|(from, to)| idx >= *from && idx < *to);
         for wrapped in wrap_lines_exact(vec![line], band_w.max(1) as u16) {
@@ -348,18 +346,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         }
     }
     let total_lines = visual_tagged.len();
-    // A jump to a specific entry can only be resolved here: the row it names exists only now
-    // that this frame has laid the log out, and an open process group changes it.
-    let jump_to = state
-        .pending_convo_entry
-        .take()
-        .and_then(|entry_idx| entry_rows.get(entry_idx).copied());
     let max_scroll = total_lines.saturating_sub(visible_height);
-    if let Some(row) = jump_to {
-        state.convo_scroll_start = row.min(max_scroll);
-        state.scroll_from_bottom =
-            max_scroll.saturating_sub(state.convo_scroll_start).min(u16::MAX as usize) as u16;
-    }
     let offset_from_bottom = (state.scroll_from_bottom as usize).min(max_scroll);
     let start = max_scroll.saturating_sub(offset_from_bottom);
     let end = (start + visible_height).min(total_lines);
@@ -380,35 +367,10 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
     }
     // Absolute wrapped rows that head an own-prompt band, used by Ctrl+Up / Ctrl+Down.
     state.convo_user_rows = user_rows;
-    // Absolute wrapped rows of every entry, used by the timeline tree to locate a step.
-    state.convo_entry_rows = entry_rows;
     let mut page: Vec<Line<'static>> = Vec::with_capacity(end - start);
     for (line, hit) in &visual_tagged[start..end] {
         state.convo_hits.push(*hit);
         page.push(line.clone());
-    }
-    // A timeline jump leaves a brief highlight on the row it landed on, including when
-    // the viewport was already clamped at the bottom and could not scroll any further.
-    let flash_page_row = state
-        .active_convo_flash_row()
-        .filter(|row| *row >= start && *row < end)
-        .map(|row| row - start);
-    if let Some(offset) = flash_page_row {
-        let line = &mut page[offset];
-        let flash_style = Style::default()
-            .bg(BG_TOP)
-            .fg(FG_PRIMARY)
-            .add_modifier(Modifier::BOLD);
-        for span in &mut line.spans {
-            span.style = span.style.bg(BG_TOP).add_modifier(Modifier::BOLD);
-        }
-        let pad = band_w.saturating_sub(line.width());
-        if pad > 0 {
-            line.spans.push(Span::styled(" ".repeat(pad), flash_style));
-        }
-        // A prompt band would otherwise repaint the row in its own background on top of the
-        // flash, so let the flash win for this one frame.
-        band_rows[start + offset] = false;
     }
     if let Some(sel) = state.selection {
         if !sel.is_empty() {
@@ -437,22 +399,30 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
         }
     }
 
-    // Mutually-exclusive inline activity line
+    // Mutually-exclusive inline activity line. The left text is clipped against the actual
+    // terminal width with an ellipsis, leaving the right-side TTFT pinned and visible.
+    let activity_indent = if state.activity == ActivityMode::Thinking {
+        live_group_indent
+    } else {
+        ""
+    };
     let left_act = if let Some(toast) = state.active_copy_toast() {
         Span::styled(format!(" {toast}"), Style::default().fg(EMERALD))
     } else {
         match state.activity {
             ActivityMode::Thinking => {
                 if let Some(progress) = &state.running_tool_progress {
-                    let max_chars = (chunks[1].width as usize).saturating_sub(14).max(16);
-                    let clipped = clip_chars(progress, max_chars);
                     Span::styled(
-                        format!(" {} {}", state.spinner(), clipped),
+                        format!("{activity_indent} {} {}", state.spinner(), progress),
                         Style::default().fg(SKY),
                     )
                 } else {
                     Span::styled(
-                        format!(" {} Thinking... {:.1}s", state.spinner(), state.elapsed_sec()),
+                        format!(
+                            "{activity_indent} {} Thinking... {}",
+                            state.spinner(),
+                            format_duration_secs(state.elapsed_sec())
+                        ),
                         Style::default().fg(AMBER),
                     )
                 }
@@ -463,7 +433,10 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
             ),
             ActivityMode::Idle => match &state.last_run_outcome {
                 Some(RunOutcome::Done { wall_ms, turns, steps }) => Span::styled(
-                    format!(" ✓ Finished in {:.1}s ({turns}T · {steps}S) · Ready", *wall_ms as f64 / 1000.0),
+                    format!(
+                        " ✓ Finished in {} ({turns}T · {steps}S) · Ready",
+                        format_duration_ms(*wall_ms)
+                    ),
                     Style::default().fg(EMERALD),
                 ),
                 Some(RunOutcome::Failed { .. }) => Span::styled(
@@ -479,19 +452,43 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
             ActivityMode::Exited => Span::styled(" Session exited", Style::default().fg(FG_DIM)),
         }
     };
+    let total_w = chunks[1].width as usize;
     let ttft_text = match state.metrics.ttft_sec {
         Some(s) => format!("TTFT {s:.1}s "),
         None => "TTFT -- ".to_owned(),
     };
-    let pad = (chunks[1].width as usize)
-        .saturating_sub(left_act.width() + Span::raw(&ttft_text).width());
+    let ttft_w = Span::raw(&ttft_text).width();
+    let max_left = total_w.saturating_sub(ttft_w + 1).max(1);
+    let clipped_left = fit_display_width(left_act.content.as_ref(), max_left);
+    let left_span = Span::styled(clipped_left, left_act.style);
+    let pad = total_w.saturating_sub(left_span.width() + ttft_w);
     let act_line = Paragraph::new(Line::from(vec![
-        left_act,
+        left_span,
         Span::raw(" ".repeat(pad)),
         Span::styled(ttft_text, Style::default().fg(FG_DIM)),
     ]))
     .style(Style::default().bg(BG_MAIN));
     frame.render_widget(act_line, chunks[1]);
+}
+
+/// Pushes the neutral tool tally, its short high-signal preview, and only the actual failure
+/// count in red, so a partial failure never paints the whole total red.
+pub(super) fn push_tool_summary_spans(
+    spans: &mut Vec<Span<'static>>,
+    summary: &ToolGroupSummary,
+) {
+    spans.push(Span::styled(summary.label(), Style::default().fg(FG_PRIMARY)));
+    if let Some(preview) = &summary.preview {
+        spans.push(Span::styled(" · ", Style::default().fg(FG_FAINT)));
+        spans.push(Span::styled(preview.clone(), Style::default().fg(FG_MUTED)));
+    }
+    if summary.fail_count > 0 {
+        spans.push(Span::styled(" · ", Style::default().fg(FG_FAINT)));
+        spans.push(Span::styled(
+            format!("{} failed", summary.fail_count),
+            Style::default().fg(ROSE),
+        ));
+    }
 }
 
 /// One row standing in for a folded run of Thinking and tool steps.
@@ -501,11 +498,7 @@ pub(super) fn render_conversation(frame: &mut Frame, area: Rect, state: &mut App
 /// needs before deciding whether the detail is worth opening.
 fn process_group_line(group: &ProcessGroup, expanded: bool, spinner: &str) -> Line<'static> {
     let arrow = if expanded { "▾" } else { "▸" };
-    let hint = if expanded {
-        "click/Tab collapse"
-    } else {
-        "click/Tab expand"
-    };
+    let hint = if expanded { "[Tab] collapse" } else { "[Tab] expand" };
     let mut spans = vec![Span::styled(format!(" {arrow} "), Style::default().fg(FG_DIM))];
     let mut wrote = false;
     if group.streaming {
@@ -529,21 +522,7 @@ fn process_group_line(group: &ProcessGroup, expanded: bool, spinner: &str) -> Li
         if wrote {
             spans.push(Span::styled(" · ", Style::default().fg(FG_FAINT)));
         }
-        spans.push(Span::styled(
-            count_label(group.tool_count, "tool call", "tool calls"),
-            Style::default().fg(FG_PRIMARY),
-        ));
-        let breakdown_color = if group.has_fail {
-            ROSE
-        } else if group.all_pass {
-            EMERALD
-        } else {
-            FG_DIM
-        };
-        spans.push(Span::styled(
-            format!(" ({})", group.breakdown),
-            Style::default().fg(breakdown_color),
-        ));
+        push_tool_summary_spans(&mut spans, &group.summary);
         wrote = true;
     }
     if !wrote {
@@ -555,15 +534,19 @@ fn process_group_line(group: &ProcessGroup, expanded: bool, spinner: &str) -> Li
     }
     if !group.streaming {
         spans.push(Span::styled(
-            format!("   {}", format_spent(group.spent_ms())),
+            format!("  {}", format_duration_ms(group.spent_ms().round() as u64)),
             Style::default().fg(FG_DIM),
         ));
     }
     spans.push(Span::styled(
-        format!("   {hint}"),
-        Style::default().fg(FG_FAINT),
+        format!("  {hint}"),
+        Style::default().fg(FG_DIM),
     ));
     Line::from(spans)
+}
+
+fn card_is_pass(status: &str) -> bool {
+    matches!(status, "pass" | "ok" | "folded")
 }
 
 fn count_label(count: usize, one: &str, many: &str) -> String {
@@ -571,15 +554,6 @@ fn count_label(count: usize, one: &str, many: &str) -> String {
         format!("1 {one}")
     } else {
         format!("{count} {many}")
-    }
-}
-
-/// Seconds once a run passes a second, milliseconds while it is still quick.
-fn format_spent(ms: f64) -> String {
-    if ms < 1000.0 {
-        format!("{}ms", ms.round() as u64)
-    } else {
-        format!("{:.1}s", ms / 1000.0)
     }
 }
 

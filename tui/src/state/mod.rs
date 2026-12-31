@@ -2,20 +2,23 @@ mod conversation;
 mod format;
 mod input;
 mod process;
-mod timeline;
 mod wire;
 #[cfg(test)]
 mod tests;
 
 use crate::scrollbar::{ScrollbarDrag, ScrollbarGeometry};
-pub use format::{format_compact_tokens, slice_by_display_cols, summarize_tool_group};
+pub use format::{
+    format_compact_tokens, format_duration_ms, format_duration_secs, slice_by_display_cols,
+    summarize_tool_group, ToolGroupSummary,
+};
 pub use process::ProcessGroup;
 
 use source_harness::session::{order_session_tree, SessionSummary, SessionTreeRow};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-pub const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Half-filled circles sit on the font's midline, unlike Braille dots that read as superscripts.
+pub const SPINNER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityMode {
@@ -43,7 +46,6 @@ pub enum RunOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
     Input,
-    Timeline,
     Sessions,
 }
 
@@ -122,26 +124,6 @@ pub enum ConversationEntry {
     System { text: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimelineNodeKind {
-    RunStart,
-    Edit,
-    ExecChanged,
-    ExecOk,
-    ExecFail,
-}
-
-#[derive(Debug, Clone)]
-pub struct TimelineChildNode {
-    pub kind: TimelineNodeKind,
-    pub label: String,
-    pub seq: Option<usize>,
-    pub detail: String,
-    pub expanded: bool,
-    /// Conversation entry this node describes, so selecting the node can scroll the log to it.
-    pub entry_idx: Option<usize>,
-}
-
 /// Every `/` command the input line understands, with the argument rule the completion uses.
 ///
 /// One table feeds both the popup and the `?` cheat sheet, so a new command cannot appear in one
@@ -201,40 +183,6 @@ impl Completion {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TimelineEpoch {
-    pub epoch: usize,
-    pub icon: &'static str,
-    pub turns: usize,
-    pub steps: usize,
-    pub ledger_tag: Option<String>,
-    pub active: bool,
-    pub children: Vec<TimelineChildNode>,
-    pub collapsed: bool,
-}
-
-/// One rendered row of the right-hand timeline tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TimelineTreeRow {
-    EpochHeader {
-        epoch_idx: usize,
-    },
-    /// Active trunk node (always aligned in the leftmost main column).
-    TrunkNode {
-        epoch_idx: usize,
-        flat_idx: usize,
-        is_last_in_epoch: bool,
-    },
-}
-
-/// Short-lived row highlight after jumping to a timeline node.
-#[derive(Debug, Clone, Copy)]
-pub struct ConvoRowFlash {
-    pub entry_idx: Option<usize>,
-    pub fallback_visual_row: usize,
-    pub started_at: Instant,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PaneRect {
     pub x: u16,
@@ -259,15 +207,12 @@ pub enum HitTarget {
     ThinkingHeader(usize),
     ToolGroupHeader(usize),
     ToolItem { entry_idx: usize, tool_idx: usize },
-    TimelineEpoch(usize),
-    TimelineNode(usize),
 }
 
 /// Which pane owns a pointer position, in screen coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerPane {
     TopBar,
-    Sidebar,
     Conversation,
     Input,
     Outside,
@@ -277,8 +222,6 @@ impl AppState {
     pub fn pointer_pane(&self, col: u16, row: u16) -> PointerPane {
         if self.top_session_pill_area.contains(col, row) {
             PointerPane::TopBar
-        } else if self.sidebar_pane_area.contains(col, row) {
-            PointerPane::Sidebar
         } else if self.input_area.contains(col, row) {
             PointerPane::Input
         } else if self.convo_area.contains(col, row) {
@@ -288,32 +231,7 @@ impl AppState {
         }
     }
 
-    /// The hit target under the pointer, translating screen rows into the pane's own rows.
-    /// Only the pane viewports carry targets, so clicks on the sidebar header or footer fall
-    /// through to pane focus instead of a row.
-    pub fn hit_at(&self, col: u16, row: u16) -> Option<HitTarget> {
-        if self.sidebar_area.contains(col, row) {
-            // The sidebar's last column is the scroll lane, never content.
-            if col == self.sidebar_area.x.saturating_add(self.sidebar_area.width.saturating_sub(1)) {
-                return None;
-            }
-            self.sidebar_hits
-                .get((row - self.sidebar_area.y) as usize)
-                .copied()
-                .flatten()
-        } else if self.convo_area.contains(col, row) {
-            // The conversation's last column is the scroll lane, never content.
-            if col == self.convo_area.x.saturating_add(self.convo_area.width.saturating_sub(1)) {
-                return None;
-            }
-            self.convo_hits
-                .get((row - self.convo_area.y) as usize)
-                .copied()
-                .flatten()
-        } else {
-            None
-        }
-    }
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,12 +263,8 @@ pub struct StatusMetrics {
     pub task_name: String,
     pub session_title: Option<String>,
     pub parent_session: Option<String>,
-    pub epoch: usize,
     pub turn: usize,
-    pub max_turns: usize,
     pub total_steps: usize,
-    pub active_ledger: Option<String>,
-    pub rot_gc_pct: usize,
     pub in_tokens: u64,
     pub cache_tokens: u64,
     pub out_tokens: u64,
@@ -369,12 +283,8 @@ impl Default for StatusMetrics {
             task_name: "default".to_owned(),
             session_title: None,
             parent_session: None,
-            epoch: 0,
             turn: 0,
-            max_turns: 0,
             total_steps: 0,
-            active_ledger: None,
-            rot_gc_pct: 0,
             in_tokens: 0,
             cache_tokens: 0,
             out_tokens: 0,
@@ -390,21 +300,16 @@ impl Default for StatusMetrics {
 pub struct AppState {
     pub metrics: StatusMetrics,
     pub entries: Vec<ConversationEntry>,
-    pub epochs: Vec<TimelineEpoch>,
     pub activity: ActivityMode,
     pub focus: FocusPane,
-    pub sidebar_open: bool,
-    pub sidebar_user_override: Option<bool>,
     pub spinner_idx: usize,
     pub phase_started: Option<Instant>,
     pub turn_started: Option<Instant>,
-    pub running_tool_label: String,
     pub running_tool_progress: Option<String>,
     pub scroll_from_bottom: u16,
     pub input: String,
     pub cursor_byte: usize,
     pub input_sel_anchor: Option<usize>,
-    pub selected_timeline_idx: usize,
     pub inspect_cache: BTreeMap<String, Vec<String>>,
     pub step_in_turn: usize,
     pub convo_area: PaneRect,
@@ -416,8 +321,6 @@ pub struct AppState {
     pub input_label_width: u16,
     pub input_row_cols: Vec<Vec<(u16, usize)>>,
     pub input_dragging: bool,
-    pub sidebar_pane_area: PaneRect,
-    pub sidebar_area: PaneRect,
     pub convo_hits: Vec<Option<HitTarget>>,
     /// Plain text of every wrapped conversation line, used to copy across screenfuls.
     pub convo_lines: Vec<String>,
@@ -427,14 +330,6 @@ pub struct AppState {
     pub convo_max_scroll: usize,
     /// Absolute visual row of every own-prompt band, for Ctrl+Up / Ctrl+Down jumps.
     pub convo_user_rows: Vec<usize>,
-    /// Absolute visual row of every conversation entry, so a timeline node can scroll to its step.
-    pub convo_entry_rows: Vec<usize>,
-    /// A short-lived highlight on the conversation row a timeline jump landed on.
-    pub convo_row_flash: Option<ConvoRowFlash>,
-    /// Entry the next render must scroll to once it has measured that entry's row. Expanding a
-    /// folded process group reflows the log, so the row a timeline node points at does not
-    /// exist until that reflow has run.
-    pub pending_convo_entry: Option<usize>,
     /// Start entry indices of the process groups the reader has opened. Absent means folded.
     pub expanded_process_groups: HashSet<usize>,
     /// The `?` cheat sheet, which swallows keys while it is up.
@@ -448,22 +343,13 @@ pub struct AppState {
     pub convo_scrollbar: Option<ScrollbarGeometry>,
     /// The conversation scroll-column drag in flight, if any.
     pub convo_scrollbar_drag: Option<ScrollbarDrag>,
-    pub sidebar_hits: Vec<Option<HitTarget>>,
-    pub timeline_scroll_from_bottom: u16,
-    pub timeline_max_scroll: u16,
-    /// Geometry of the sidebar scroll column drawn by the last frame.
-    pub timeline_scrollbar: Option<ScrollbarGeometry>,
-    /// The sidebar scroll-column drag in flight, if any.
-    pub timeline_scrollbar_drag: Option<ScrollbarDrag>,
-    pub timeline_follow_selection: bool,
     pub selection: Option<TextSelection>,
     pub copy_toast: Option<(String, Instant)>,
     pub last_run_outcome: Option<RunOutcome>,
     pub session_picker: SessionPickerState,
     pub(super) session_initialized: bool,
-    run_start_turns: usize,
+    run_start_turn: usize,
     run_start_steps: usize,
-    run_counter: usize,
     stream_samples: VecDeque<(Instant, f64)>,
 }
 
@@ -478,30 +364,16 @@ impl AppState {
         Self {
             metrics: StatusMetrics::default(),
             entries: Vec::new(),
-            epochs: vec![TimelineEpoch {
-                epoch: 0,
-                icon: "◉",
-                turns: 0,
-                steps: 0,
-                ledger_tag: None,
-                active: true,
-                children: Vec::new(),
-                collapsed: false,
-            }],
             activity: ActivityMode::Idle,
             focus: FocusPane::Input,
-            sidebar_open: true,
-            sidebar_user_override: None,
             spinner_idx: 0,
             phase_started: None,
             turn_started: None,
-            running_tool_label: String::new(),
             running_tool_progress: None,
             scroll_from_bottom: 0,
             input: String::new(),
             cursor_byte: 0,
             input_sel_anchor: None,
-            selected_timeline_idx: 0,
             inspect_cache: BTreeMap::new(),
             step_in_turn: 0,
             convo_area: PaneRect::default(),
@@ -513,88 +385,53 @@ impl AppState {
             input_label_width: 0,
             input_row_cols: Vec::new(),
             input_dragging: false,
-            sidebar_pane_area: PaneRect::default(),
-            sidebar_area: PaneRect::default(),
             convo_hits: Vec::new(),
             convo_lines: Vec::new(),
             convo_scroll_start: 0,
             convo_max_scroll: 0,
             convo_user_rows: Vec::new(),
-            convo_entry_rows: Vec::new(),
-            convo_row_flash: None,
-            pending_convo_entry: None,
             expanded_process_groups: HashSet::new(),
             help_open: false,
             completion: None,
             workspace_files: Vec::new(),
             convo_scrollbar: None,
             convo_scrollbar_drag: None,
-            sidebar_hits: Vec::new(),
-            timeline_scroll_from_bottom: 0,
-            timeline_max_scroll: 0,
-            timeline_scrollbar: None,
-            timeline_scrollbar_drag: None,
-            timeline_follow_selection: false,
             selection: None,
             copy_toast: None,
             last_run_outcome: None,
             session_picker: SessionPickerState::default(),
             session_initialized: false,
-            run_start_turns: 0,
+            run_start_turn: 0,
             run_start_steps: 0,
-            run_counter: 0,
             stream_samples: VecDeque::new(),
         }
     }
 
     pub fn reset_for_session_switch(&mut self) {
         self.entries.clear();
-        self.epochs = vec![TimelineEpoch {
-            epoch: 0,
-            icon: "◉",
-            turns: 0,
-            steps: 0,
-            ledger_tag: None,
-            active: true,
-            children: Vec::new(),
-            collapsed: false,
-        }];
         self.inspect_cache.clear();
         self.selection = None;
         self.last_run_outcome = None;
         self.activity = ActivityMode::Idle;
         self.phase_started = None;
         self.turn_started = None;
-        self.running_tool_label.clear();
         self.running_tool_progress = None;
         self.scroll_from_bottom = 0;
         self.convo_lines.clear();
         self.convo_scroll_start = 0;
         self.convo_max_scroll = 0;
         self.convo_user_rows.clear();
-        self.convo_entry_rows.clear();
-        self.convo_row_flash = None;
-        self.pending_convo_entry = None;
         self.expanded_process_groups.clear();
         self.help_open = false;
         self.completion = None;
         self.workspace_files.clear();
         self.convo_scrollbar = None;
         self.convo_scrollbar_drag = None;
-        self.selected_timeline_idx = 0;
-        self.timeline_scroll_from_bottom = 0;
-        self.timeline_scrollbar = None;
-        self.timeline_scrollbar_drag = None;
-        self.timeline_follow_selection = false;
         self.step_in_turn = 0;
-        self.run_start_turns = 0;
+        self.run_start_turn = 0;
         self.run_start_steps = 0;
-        self.run_counter = 0;
         self.stream_samples.clear();
-        self.metrics.epoch = 0;
-        self.metrics.turn = 0;
         self.metrics.total_steps = 0;
-        self.metrics.active_ledger = None;
         self.metrics.in_tokens = 0;
         self.metrics.cache_tokens = 0;
         self.metrics.out_tokens = 0;
@@ -648,26 +485,13 @@ impl AppState {
     }
 
     pub fn spinner(&self) -> &'static str {
-        BRAILLE_FRAMES[self.spinner_idx % BRAILLE_FRAMES.len()]
+        SPINNER_FRAMES[self.spinner_idx % SPINNER_FRAMES.len()]
     }
 
-    pub fn on_resize(&mut self, cols: u16) {
-        if self.sidebar_user_override.is_none() {
-            self.sidebar_open = cols >= 100;
-        }
+    pub fn on_resize(&mut self, _cols: u16) {
         // The track moves and the log rewraps; a drag started against the old layout cannot
         // map rows to content any more.
         self.convo_scrollbar_drag = None;
-        self.timeline_scrollbar_drag = None;
-    }
-
-    pub fn toggle_sidebar(&mut self) {
-        self.sidebar_open = !self.sidebar_open;
-        self.sidebar_user_override = Some(self.sidebar_open);
-        self.timeline_scrollbar_drag = None;
-        if !self.sidebar_open && self.focus == FocusPane::Timeline {
-            self.focus = FocusPane::Input;
-        }
     }
 
     pub fn on_tick(&mut self) {
@@ -675,7 +499,7 @@ impl AppState {
             self.activity,
             ActivityMode::Thinking
         ) {
-            self.spinner_idx = (self.spinner_idx + 1) % BRAILLE_FRAMES.len();
+            self.spinner_idx = (self.spinner_idx + 1) % SPINNER_FRAMES.len();
         }
         if self.activity == ActivityMode::Thinking {
             let elapsed = self.elapsed_sec();
@@ -724,7 +548,7 @@ impl AppState {
         self.entries.push(ConversationEntry::User { text });
         self.scroll_from_bottom = 0;
         self.last_run_outcome = None;
-        self.run_start_turns = self.epochs.iter().map(|e| e.turns).sum();
+        self.run_start_turn = self.metrics.turn;
         self.run_start_steps = self.metrics.total_steps;
         self.activity = ActivityMode::Thinking;
         self.phase_started = Some(Instant::now());
@@ -761,18 +585,23 @@ impl AppState {
         }
     }
 
-    pub fn toggle_latest_thinking(&mut self) {
+    /// Toggles the newest Thought or tool-call step with one key, opening its enclosing
+    /// folded process group first so the row that changes is actually on screen.
+    pub fn toggle_latest_step(&mut self) {
         self.selection = None;
-        let Some(entry_idx) = self
-            .entries
-            .iter()
-            .rposition(|e| matches!(e, ConversationEntry::Thinking { .. }))
-        else {
+        let Some(entry_idx) = self.entries.iter().rposition(|e| {
+            matches!(
+                e,
+                ConversationEntry::Thinking { .. } | ConversationEntry::ToolGroup { .. }
+            )
+        }) else {
             return;
         };
         self.expand_process_group_containing(entry_idx);
-        if let Some(ConversationEntry::Thinking { collapsed, .. }) = self.entries.get_mut(entry_idx) {
-            *collapsed = !*collapsed;
+        match self.entries.get_mut(entry_idx) {
+            Some(ConversationEntry::Thinking { collapsed, .. }) => *collapsed = !*collapsed,
+            Some(ConversationEntry::ToolGroup { expanded, .. }) => *expanded = !*expanded,
+            _ => {}
         }
     }
 

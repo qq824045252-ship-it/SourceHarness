@@ -28,8 +28,6 @@ pub enum WireEvent {
         cwd: String,
         model: String,
         context_window: usize,
-        max_turns: usize,
-        rot_gc_pct: usize,
         title: Option<String>,
         parent_session: Option<String>,
         renamed_from: Option<String>,
@@ -48,14 +46,6 @@ pub enum WireEvent {
     TextDelta {
         delta: String,
     },
-    UserCheckpoint {
-        run: usize,
-        checkpoint_seq: usize,
-        summary: String,
-    },
-    TimelineSnapshot {
-        epochs: Value,
-    },
     HistoryReplay {
         entries: Vec<(String, String)>,
     },
@@ -67,9 +57,6 @@ pub enum WireEvent {
     },
     ToolCall {
         turn: usize,
-        event_seq: usize,
-        checkpoint_seq: Option<usize>,
-        workspace_changed: bool,
         name: String,
         arguments: String,
         status: String,
@@ -137,8 +124,6 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
             cwd: val["cwd"].as_str().unwrap_or(".").to_owned(),
             model: val["model"].as_str().unwrap_or("unknown").to_owned(),
             context_window: val["context_window"].as_u64().unwrap_or(160_000) as usize,
-            max_turns: val["max_turns"].as_u64().unwrap_or(0) as usize,
-            rot_gc_pct: val["rot_gc_pct"].as_u64().unwrap_or(0) as usize,
             title: val["title"].as_str().map(str::to_owned),
             parent_session: val["parent_session"].as_str().map(str::to_owned),
             renamed_from: val["renamed_from"].as_str().map(str::to_owned),
@@ -156,14 +141,6 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
         }),
         "text_delta" => Some(WireEvent::TextDelta {
             delta: val["delta"].as_str().unwrap_or("").to_owned(),
-        }),
-        "user_checkpoint" => Some(WireEvent::UserCheckpoint {
-            run: val["run"].as_u64().unwrap_or(0) as usize,
-            checkpoint_seq: val["checkpoint_seq"].as_u64().unwrap_or(0) as usize,
-            summary: val["summary"].as_str().unwrap_or("").to_owned(),
-        }),
-        "timeline_snapshot" => Some(WireEvent::TimelineSnapshot {
-            epochs: val["epochs"].clone(),
         }),
         "history_replay" => {
             let entries = val["entries"]
@@ -186,9 +163,6 @@ pub fn parse_wire_event(line: &str) -> Option<WireEvent> {
         }),
         "tool_call" => Some(WireEvent::ToolCall {
             turn: val["turn"].as_u64().unwrap_or(0) as usize,
-            event_seq: val["event_seq"].as_u64().unwrap_or(0) as usize,
-            checkpoint_seq: val["checkpoint_seq"].as_u64().map(|n| n as usize),
-            workspace_changed: val["workspace_changed"].as_bool().unwrap_or(false),
             name: val["name"].as_str().unwrap_or("tool").to_owned(),
             arguments: val["arguments"].as_str().unwrap_or("").to_owned(),
             status: val["status"].as_str().unwrap_or("ok").to_owned(),
@@ -381,7 +355,7 @@ mod tests {
             r#"{"schema":"sh.event.v1","ms":12,"event":"session_ready","session":"work","cwd":"/repo","model":"m1","context_window":128000,"max_turns":50,"rot_gc_pct":0}"#,
         )
         .unwrap();
-        assert!(matches!(ev, WireEvent::SessionReady { max_turns: 50, context_window: 128_000, .. }));
+        assert!(matches!(ev, WireEvent::SessionReady { context_window: 128_000, .. }));
 
         let td = parse_wire_event(
             r#"{"schema":"sh.event.v1","ms":99,"event":"text_delta","turn":3,"delta":"hello"}"#,

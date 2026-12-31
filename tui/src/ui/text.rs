@@ -1,4 +1,4 @@
-use crate::state::{HitTarget, TextSelection};
+use crate::state::TextSelection;
 use super::{
     AMBER, BG_SELECT, BORDER_SUBTLE, CYAN, EMERALD, FG_DIM, FG_MUTED, FG_PRIMARY, FG_SELECT, ROSE,
     SKY,
@@ -10,19 +10,12 @@ use ratatui::text::{Line, Span};
 pub(super) const DIFF_ADD_BG: Color = Color::Rgb(16, 42, 32);
 pub(super) const DIFF_DEL_BG: Color = Color::Rgb(46, 20, 26);
 
-pub(super) fn clip_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}…")
-    } else {
-        taken
-    }
-}
-
 pub(super) fn fit_display_width(text: &str, max_w: usize) -> String {
     if Span::raw(text).width() <= max_w {
         return text.to_owned();
+    }
+    if max_w == 0 {
+        return String::new();
     }
     let mut out = String::new();
     let mut w = 0usize;
@@ -37,30 +30,6 @@ pub(super) fn fit_display_width(text: &str, max_w: usize) -> String {
     }
     out.push('…');
     out
-}
-
-pub(super) fn wrap_plain_to_width(text: &str, max_w: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut cur = String::new();
-    let mut w = 0usize;
-    for ch in text.chars() {
-        if ch == '\n' {
-            rows.push(std::mem::take(&mut cur));
-            w = 0;
-            continue;
-        }
-        let cw = Span::raw(ch.to_string()).width().max(1);
-        if w + cw > max_w && !cur.is_empty() {
-            rows.push(std::mem::take(&mut cur));
-            w = 0;
-        }
-        cur.push(ch);
-        w += cw;
-    }
-    if !cur.is_empty() || rows.is_empty() {
-        rows.push(cur);
-    }
-    rows
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,36 +446,20 @@ fn spans_display_width(spans: &[Span<'_>]) -> usize {
 }
 
 fn wrap_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<Vec<Span<'static>>> {
-    let limit = max_w.max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_w = 0usize;
-
-    for span in spans {
-        let style = span.style;
-        let mut chunk = String::new();
-        for ch in span.content.chars() {
-            let mut buf = [0u8; 4];
-            let encoded = ch.encode_utf8(&mut buf);
-            let ch_w = Span::raw(&*encoded).width().max(1);
-            if cur_w + ch_w > limit && (cur_w > 0 || !chunk.is_empty()) {
-                if !chunk.is_empty() {
-                    cur_spans.push(Span::styled(std::mem::take(&mut chunk), style));
-                }
-                rows.push(std::mem::take(&mut cur_spans));
-                cur_w = 0;
+    let chars = chars_from_spans(&spans);
+    if chars.is_empty() {
+        return vec![Vec::new()];
+    }
+    wrap_styled_chars(chars, max_w.max(1))
+        .into_iter()
+        .map(|row| {
+            let mut out = Vec::new();
+            for atom in &row {
+                out.extend(atom_to_spans(atom));
             }
-            chunk.push(ch);
-            cur_w += ch_w;
-        }
-        if !chunk.is_empty() {
-            cur_spans.push(Span::styled(chunk, style));
-        }
-    }
-    if !cur_spans.is_empty() || rows.is_empty() {
-        rows.push(cur_spans);
-    }
-    rows
+            out
+        })
+        .collect()
 }
 
 /// 优先压缩最宽的列，保留短列（如状态/耗时/数字列）不被误伤。
@@ -668,49 +621,133 @@ fn render_narrow_table(
 
 pub(super) fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let next_code = rest.find('`');
-        let next_bold = rest.find("**");
-        let code_first = match (next_code, next_bold) {
-            (Some(c), Some(b)) => c < b,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if code_first {
-            let c = next_code.unwrap_or(0);
-            if c > 0 {
-                spans.push(Span::styled(rest[..c].to_owned(), Style::default().fg(FG_PRIMARY)));
-            }
-            let after = &rest[c + 1..];
-            if let Some(end) = after.find('`') {
-                spans.push(Span::styled(after[..end].to_owned(), Style::default().fg(SKY)));
-                rest = &after[end + 1..];
-            } else {
-                spans.push(Span::styled(rest[c..].to_owned(), Style::default().fg(FG_PRIMARY)));
-                break;
-            }
-        } else if let Some(b) = next_bold {
-            if b > 0 {
-                spans.push(Span::styled(rest[..b].to_owned(), Style::default().fg(FG_PRIMARY)));
-            }
-            let after = &rest[b + 2..];
-            if let Some(end) = after.find("**") {
-                spans.push(Span::styled(
-                    after[..end].to_owned(),
-                    Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-                ));
-                rest = &after[end + 2..];
-            } else {
-                spans.push(Span::styled(rest[b..].to_owned(), Style::default().fg(FG_PRIMARY)));
-                break;
-            }
-        } else {
-            spans.push(Span::styled(rest.to_owned(), Style::default().fg(FG_PRIMARY)));
-            break;
-        }
-    }
+    parse_inline_into(text, Style::default().fg(FG_PRIMARY), &mut spans);
     spans
+}
+
+/// Recursive inline parser so `**bold**` and `*italic*` can contain `` `code` `` (and the
+/// other way round) while every span keeps the combined style.
+fn parse_inline_into(text: &str, style: Style, out: &mut Vec<Span<'static>>) {
+    let mut i = 0usize;
+    let mut plain = String::new();
+    let flush = |plain: &mut String, out: &mut Vec<Span<'static>>| {
+        if !plain.is_empty() {
+            out.push(Span::styled(std::mem::take(plain), style));
+        }
+    };
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(after_tick) = rest.strip_prefix('`') {
+            if let Some(rel_end) = after_tick.find('`') {
+                flush(&mut plain, out);
+                let code = &after_tick[..rel_end];
+                out.push(Span::styled(code.to_owned(), style.fg(SKY)));
+                i += 1 + rel_end + 1;
+                continue;
+            }
+            plain.push('`');
+            i += 1;
+            continue;
+        }
+        if rest.starts_with("**") || rest.starts_with("__") {
+            let marker = &rest[..2];
+            let body = &rest[2..];
+            if let Some(rel_end) = find_closing_marker(body, marker) {
+                flush(&mut plain, out);
+                parse_inline_into(
+                    &body[..rel_end],
+                    style.add_modifier(Modifier::BOLD),
+                    out,
+                );
+                i += 2 + rel_end + 2;
+                continue;
+            }
+            plain.push_str(marker);
+            i += 2;
+            continue;
+        }
+        if rest.starts_with('*') || rest.starts_with('_') {
+            let marker = rest.chars().next().unwrap_or('*');
+            let marker_len = marker.len_utf8();
+            let body = &rest[marker_len..];
+            // Single underscore inside a word (`foo_bar`) is not emphasis.
+            let prev_is_word = text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+            let next_is_word = body.chars().next().is_some_and(|c| c.is_alphanumeric());
+            let intra_word = marker == '_' && prev_is_word && next_is_word;
+            if !intra_word {
+                if let Some(rel_end) = find_closing_single(body, marker) {
+                    flush(&mut plain, out);
+                    parse_inline_into(
+                        &body[..rel_end],
+                        style.add_modifier(Modifier::ITALIC),
+                        out,
+                    );
+                    i += marker_len + rel_end + marker.len_utf8();
+                    continue;
+                }
+            }
+            plain.push(marker);
+            i += marker_len;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut plain, out);
+}
+
+/// Finds a closing inline marker while ignoring anything inside a backtick code span.
+fn find_closing_marker(text: &str, marker: &str) -> Option<usize> {
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(after_tick) = rest.strip_prefix('`') {
+            if let Some(rel) = after_tick.find('`') {
+                i += 1 + rel + 1;
+                continue;
+            }
+            return None;
+        }
+        if rest.starts_with(marker) {
+            return Some(i);
+        }
+        let ch = rest.chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn find_closing_single(text: &str, marker: char) -> Option<usize> {
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(after_tick) = rest.strip_prefix('`') {
+            if let Some(rel) = after_tick.find('`') {
+                i += 1 + rel + 1;
+                continue;
+            }
+            return None;
+        }
+        let ch = rest.chars().next()?;
+        if ch == marker {
+            // Do not close on the first half of a double marker.
+            if marker == '*' && rest.starts_with("**") {
+                i += 2;
+                continue;
+            }
+            if marker == '_' && rest.starts_with("__") {
+                i += 2;
+                continue;
+            }
+            return Some(i);
+        }
+        i += ch.len_utf8();
+    }
+    None
 }
 
 pub(super) fn line_plain_text(line: &Line<'_>) -> String {
@@ -776,17 +813,293 @@ pub(super) fn apply_selection_highlight(
     }
 }
 
-pub(super) fn wrap_tagged_lines_exact(
-    lines: Vec<(Line<'static>, Option<HitTarget>)>,
-    width: u16,
-) -> Vec<(Line<'static>, Option<HitTarget>)> {
-    let mut out = Vec::with_capacity(lines.len());
-    for (line, hit) in lines {
-        for wrapped in wrap_lines_exact(vec![line], width) {
-            out.push((wrapped, hit));
+#[derive(Clone)]
+struct StyledChar {
+    ch: char,
+    style: Style,
+    width: usize,
+}
+
+#[derive(Clone)]
+struct WrapAtom {
+    chars: Vec<StyledChar>,
+    width: usize,
+    forbid_start: bool,
+    forbid_end: bool,
+}
+
+fn char_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    let encoded = ch.encode_utf8(&mut buf);
+    Span::raw(&*encoded).width().max(1)
+}
+
+fn is_closing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '》' | '】' | '」' | '』'
+            | '〉' | '”' | '’' | '…' | ')' | ']' | '}'
+    )
+}
+
+fn is_opening_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '《' | '【' | '「' | '『' | '〈' | '“' | '‘' | '(' | '[' | '{'
+    )
+}
+
+fn is_break_delimiter(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '-')
+}
+
+fn chars_from_spans(spans: &[Span<'_>]) -> Vec<StyledChar> {
+    let mut out = Vec::new();
+    for span in spans {
+        for ch in span.content.chars() {
+            out.push(StyledChar {
+                ch,
+                style: span.style,
+                width: char_width(ch),
+            });
         }
     }
     out
+}
+
+/// Splits styled text into atomic pieces at sensible break opportunities: whitespace (kept with
+/// the preceding word), CJK glyphs, ellipses, and runs ended by path-like delimiters.
+fn tokenize_styled(chars: Vec<StyledChar>) -> Vec<WrapAtom> {
+    let mut atoms: Vec<WrapAtom> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i].ch;
+        if ch.is_whitespace() {
+            let start = i;
+            while i < chars.len() && chars[i].ch.is_whitespace() {
+                i += 1;
+            }
+            let part = chars[start..i].to_vec();
+            let w = part.iter().map(|c| c.width).sum();
+            if let Some(last) = atoms.last_mut() {
+                last.chars.extend(part);
+                last.width += w;
+            } else {
+                atoms.push(WrapAtom {
+                    chars: part,
+                    width: w,
+                    forbid_start: false,
+                    forbid_end: false,
+                });
+            }
+            continue;
+        }
+        if ch == '…' || (ch == '.' && chars.get(i + 1).is_some_and(|c| c.ch == '.')) {
+            let start = i;
+            while i < chars.len() && (chars[i].ch == '.' || chars[i].ch == '…') {
+                i += 1;
+            }
+            let part = chars[start..i].to_vec();
+            let w = part.iter().map(|c| c.width).sum();
+            atoms.push(WrapAtom {
+                chars: part,
+                width: w,
+                forbid_start: false,
+                forbid_end: false,
+            });
+            continue;
+        }
+        if char_width(ch) >= 2 || is_closing_punct(ch) || is_opening_punct(ch) {
+            let part = vec![chars[i].clone()];
+            let w = part[0].width;
+            atoms.push(WrapAtom {
+                chars: part,
+                width: w,
+                forbid_start: is_closing_punct(ch),
+                forbid_end: is_opening_punct(ch),
+            });
+            i += 1;
+            continue;
+        }
+        // Latin word or path segment: break after `/`, `\` or `-`, never mid-word unless the
+        // whole token is wider than the terminal even on a fresh row.
+        let start = i;
+        let mut saw_delim = false;
+        while i < chars.len() {
+            let c = chars[i].ch;
+            if c.is_whitespace() || char_width(c) >= 2 || is_closing_punct(c) || is_opening_punct(c)
+            {
+                break;
+            }
+            if c == '.' && chars.get(i + 1).is_some_and(|next| next.ch == '.') {
+                break;
+            }
+            if c == '…' {
+                break;
+            }
+            i += 1;
+            if is_break_delimiter(c) {
+                saw_delim = true;
+                break;
+            }
+        }
+        if i == start {
+            i += 1;
+        }
+        let part = chars[start..i].to_vec();
+        let w = part.iter().map(|c| c.width).sum();
+        let only_closing = !saw_delim
+            && part.len() == 1
+            && is_closing_punct(part[0].ch);
+        atoms.push(WrapAtom {
+            chars: part,
+            width: w,
+            forbid_start: only_closing,
+            forbid_end: false,
+        });
+    }
+    atoms
+}
+
+fn split_atom(atom: &WrapAtom, max_w: usize) -> Vec<WrapAtom> {
+    let limit = max_w.max(1);
+    let mut pieces = Vec::new();
+    let mut cur: Vec<StyledChar> = Vec::new();
+    let mut cur_w = 0usize;
+    for ch in &atom.chars {
+        if cur_w + ch.width > limit && !cur.is_empty() {
+            pieces.push(WrapAtom {
+                chars: std::mem::take(&mut cur),
+                width: cur_w,
+                forbid_start: false,
+                forbid_end: false,
+            });
+            cur_w = 0;
+        }
+        cur.push(ch.clone());
+        cur_w += ch.width;
+    }
+    if !cur.is_empty() {
+        let mut last = WrapAtom {
+            chars: cur,
+            width: cur_w,
+            forbid_start: false,
+            forbid_end: atom.forbid_end,
+        };
+        if pieces.is_empty() {
+            last.forbid_start = atom.forbid_start;
+        }
+        pieces.push(last);
+    }
+    pieces
+}
+
+fn atom_to_spans(atom: &WrapAtom) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut chunk = String::new();
+    let mut style = Style::default();
+    for ch in &atom.chars {
+        if !chunk.is_empty() && ch.style != style {
+            spans.push(Span::styled(std::mem::take(&mut chunk), style));
+        }
+        style = ch.style;
+        chunk.push(ch.ch);
+    }
+    if !chunk.is_empty() {
+        spans.push(Span::styled(chunk, style));
+    }
+    spans
+}
+
+fn row_to_line(row: Vec<WrapAtom>) -> Line<'static> {
+    let mut spans = Vec::new();
+    for atom in &row {
+        spans.extend(atom_to_spans(atom));
+    }
+    Line::from(spans)
+}
+
+fn wrap_styled_chars(chars: Vec<StyledChar>, max_w: usize) -> Vec<Vec<WrapAtom>> {
+    let limit = max_w.max(1);
+    let mut pieces: Vec<WrapAtom> = Vec::new();
+    for atom in tokenize_styled(chars) {
+        if atom.width > limit {
+            pieces.extend(split_atom(&atom, limit));
+        } else {
+            pieces.push(atom);
+        }
+    }
+    let mut rows: Vec<Vec<WrapAtom>> = Vec::new();
+    let mut cur: Vec<WrapAtom> = Vec::new();
+    let mut cur_w = 0usize;
+    for atom in pieces {
+        if cur_w + atom.width <= limit {
+            cur_w += atom.width;
+            cur.push(atom);
+            continue;
+        }
+        if !cur.is_empty() {
+            let needs_carry = atom.forbid_start
+                || cur.last().is_some_and(|last| last.forbid_end);
+            if needs_carry {
+                let mut carry: Vec<WrapAtom> = Vec::new();
+                let mut carry_w = 0usize;
+                while let Some(last) = cur.pop() {
+                    cur_w = cur_w.saturating_sub(last.width);
+                    carry_w += last.width;
+                    let start_bad = last.forbid_start;
+                    carry.insert(0, last);
+                    let prev_end_bad = cur.last().is_some_and(|prev| prev.forbid_end);
+                    if (!start_bad && !prev_end_bad) || cur.is_empty() {
+                        break;
+                    }
+                }
+                if carry_w + atom.width <= limit {
+                    if !cur.is_empty() {
+                        rows.push(std::mem::take(&mut cur));
+                    }
+                    cur = carry;
+                    cur.push(atom);
+                    cur_w = cur.iter().map(|piece| piece.width).sum();
+                    continue;
+                }
+                // Too wide to keep both together: let the combined run break only as a last
+                // resort, which still keeps the punctuation attached to preceding text.
+                if !cur.is_empty() {
+                    rows.push(std::mem::take(&mut cur));
+                }
+                let mut combined_chars: Vec<StyledChar> = Vec::new();
+                for part in carry {
+                    combined_chars.extend(part.chars);
+                }
+                combined_chars.extend(atom.chars);
+                let combined = WrapAtom {
+                    width: combined_chars.iter().map(|c| c.width).sum(),
+                    chars: combined_chars,
+                    forbid_start: false,
+                    forbid_end: false,
+                };
+                let chunks = split_atom(&combined, limit);
+                let last_chunk = chunks.len().saturating_sub(1);
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    if idx == last_chunk {
+                        cur_w = chunk.width;
+                        cur.push(chunk);
+                    } else {
+                        rows.push(vec![chunk]);
+                    }
+                }
+                continue;
+            }
+            rows.push(std::mem::take(&mut cur));
+        }
+        cur_w = atom.width;
+        cur.push(atom);
+    }
+    if !cur.is_empty() || rows.is_empty() {
+        rows.push(cur);
+    }
+    rows
 }
 
 pub(super) fn wrap_lines_exact(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
@@ -797,33 +1110,13 @@ pub(super) fn wrap_lines_exact(lines: Vec<Line<'static>>, width: u16) -> Vec<Lin
             out.push(Line::raw(""));
             continue;
         }
-        let mut cur_spans: Vec<Span<'static>> = Vec::new();
-        let mut cur_w = 0usize;
-        let mut emitted = false;
-        for span in line.spans {
-            let style = span.style;
-            let mut chunk = String::new();
-            for ch in span.content.chars() {
-                let mut buf = [0u8; 4];
-                let encoded = ch.encode_utf8(&mut buf);
-                let ch_w = Span::raw(&*encoded).width().max(1);
-                if cur_w + ch_w > max_w && (cur_w > 0 || !chunk.is_empty()) {
-                    if !chunk.is_empty() {
-                        cur_spans.push(Span::styled(std::mem::take(&mut chunk), style));
-                    }
-                    out.push(Line::from(std::mem::take(&mut cur_spans)));
-                    cur_w = 0;
-                    emitted = true;
-                }
-                chunk.push(ch);
-                cur_w += ch_w;
-            }
-            if !chunk.is_empty() {
-                cur_spans.push(Span::styled(chunk, style));
-            }
+        let chars = chars_from_spans(&line.spans);
+        if chars.is_empty() {
+            out.push(Line::raw(""));
+            continue;
         }
-        if !cur_spans.is_empty() || !emitted {
-            out.push(Line::from(cur_spans));
+        for row in wrap_styled_chars(chars, max_w) {
+            out.push(row_to_line(row));
         }
     }
     out
@@ -992,5 +1285,88 @@ mod markdown_block_tests {
         assert_eq!(removed.fg, Some(ROSE));
         assert_eq!(line_with("@@ -1 +1 @@").spans[0].style.fg, Some(CYAN));
         assert_eq!(line_with("+++ b/tui/src/lib.rs").spans[0].style.fg, Some(FG_MUTED));
+    }
+}
+
+#[cfg(test)]
+mod inline_wrap_tests {
+    use super::*;
+
+    #[test]
+    fn nested_bold_and_inline_code_keep_both_styles() {
+        let spans = parse_inline_spans(
+            "**systemd-xdg-autostart-generator 并不把 `.disabled` 后缀当作禁用**",
+        );
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!joined.contains('`'), "backticks must be consumed: {joined:?}");
+        assert!(joined.contains(".disabled"));
+        let code = spans
+            .iter()
+            .find(|span| span.content.contains(".disabled"))
+            .expect("code span nested in bold");
+        assert_eq!(code.style.fg, Some(SKY));
+        assert!(
+            code.style.add_modifier.contains(Modifier::BOLD),
+            "nested code keeps the outer bold modifier"
+        );
+
+        let italic = parse_inline_spans("请看 *斜体 `code` 文本*");
+        let code = italic
+            .iter()
+            .find(|span| span.content == "code")
+            .expect("code span nested in italic");
+        assert_eq!(code.style.fg, Some(SKY));
+        assert!(code.style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn wrapping_moves_whole_english_words_and_breaks_paths_at_slashes() {
+        let wrapped = wrap_lines_exact(
+            vec![Line::raw("aaaa bbbb StatusNotifierItem")],
+            20,
+        );
+        let rows: Vec<String> = wrapped.iter().map(line_plain_text).collect();
+        assert_eq!(rows, vec!["aaaa bbbb ", "StatusNotifierItem"]);
+
+        let wrapped = wrap_lines_exact(
+            vec![Line::raw("see ~/Pictures/nshsnap/dir")],
+            18,
+        );
+        let rows: Vec<String> = wrapped.iter().map(line_plain_text).collect();
+        assert_eq!(rows, vec!["see ~/Pictures/", "nshsnap/dir"]);
+        assert!(
+            rows.iter().all(|row| !row.starts_with("res/") && !row.ends_with("~/Pictu")),
+            "paths must break on a slash, not mid-word: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn ellipsis_stays_whole_when_it_wraps() {
+        let wrapped = wrap_lines_exact(vec![Line::raw("abcdef...gh")], 7);
+        let rows: Vec<String> = wrapped.iter().map(line_plain_text).collect();
+        assert_eq!(rows, vec!["abcdef", "...gh"]);
+        assert!(
+            !rows.iter().any(|row| row == ".." || row == "."),
+            "ellipsis must never split across rows: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn kinsoku_keeps_closing_punctuation_off_the_next_line_start() {
+        for punct in ['。', '，', '、', '）', '》', '】', '」'] {
+            let text = format!("一二三四五{punct}");
+            let wrapped = wrap_lines_exact(vec![Line::raw(text.clone())], 10);
+            let rows: Vec<String> = wrapped.iter().map(line_plain_text).collect();
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert_eq!(rows[0], "一二三四", "{rows:?}");
+            assert_eq!(rows[1], format!("五{punct}"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn kinsoku_never_leaves_an_opening_bracket_at_line_end() {
+        let wrapped = wrap_lines_exact(vec![Line::raw("一二三四（六")], 10);
+        let rows: Vec<String> = wrapped.iter().map(line_plain_text).collect();
+        assert_eq!(rows, vec!["一二三四", "（六"]);
     }
 }
